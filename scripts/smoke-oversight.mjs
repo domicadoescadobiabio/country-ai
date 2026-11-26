@@ -124,6 +124,13 @@ async function pardonChecks(check) {
   convict(ctx, 210, 70); convict(ctx, 211, 71);
   check('vandalism: the vandal pays the damage into the damaged city budget, then the fine; one day in jail', S.cities.neura.budget === 120 && byId.vandal.wallet === 20 && byId.vandal.jailUntil === S.day + 1 && S.treasury === t3 + 60 + 50, JSON.stringify({ city: S.cities.neura, wallet: byId.vandal.wallet, jail: byId.vandal.jailUntil }));
   check('disturbance: no restitution, the minimum fine of 50, one day in jail', byId.rioter.wallet === 150 && byId.rioter.jailUntil === S.day + 1 && S.cities.portoken.budget === 0);
+  // a riot that smashed city property (underworld.ts takes the damage from the city budget) pays it back to that city
+  // budget, like vandalism (Security #1252); the riot's city is the incident's, not where the rioter lives
+  citizens.push(mk('smasher', 'native', 'civilian', { wallet: 300, city: 'neura' })); byId.smasher = citizens.at(-1);
+  S.police.incidents.push(inc(212, 'disturbance', ['smasher'], { amount: 80, victim: 'state', city: 'portoken', status: 'trial', strength: 0.9, mischief: true }));
+  const pb = S.cities.portoken.budget, nb = S.cities.neura.budget;
+  convict(ctx, 212, 72);
+  check('disturbance with damage: the rioter pays the damage back into the damaged city budget, then the fine (#1252)', S.cities.portoken.budget === pb + 80 && S.cities.neura.budget === nb && byId.smasher.wallet === 300 - 80 - 50, JSON.stringify({ portoken: S.cities.portoken.budget, neura: S.cities.neura.budget, wallet: byId.smasher.wallet }));
 
   // elections (ticket #284): reputation is on the voter card; a citizen skipping the vote today does not vote today
   const el = await import('../src/elections.ts');

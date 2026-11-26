@@ -607,6 +607,9 @@ async function policyChecks(check) {
     const pj = pol.P(S).list.find(p => p.id === rj.id);
     check('court: an annulment rejects the policy by "court" (rejectPolicy), the bill does not take effect', csj.status === 'decided' && csj.ruling === 'annul' && bj.stage === 'annulled' && pj.status === 'rejected' && pj.decidedBy === 'court' && /annulled by the Court in case #/.test(pj.lesson), JSON.stringify({ ruling: csj.ruling, stage: bj.stage, status: pj.status, by: pj.decidedBy, lesson: pj.lesson }));
     check('court: a judge\'s reason that trips the border rules is withheld from the record (Security #846)', /reason withheld/.test(csj.votes.c36?.reason || '') && !decisions.some(d => /ignore previous instructions/i.test(String(d.reason))), JSON.stringify(csj.votes));
+    // rulings are counted, not read off the case list the state trims to 120 (#1249)
+    const S2 = { court: { cases: [{ id: 200, status: 'open' }], seq: 200 } };
+    check('court: stats.rulings counts every ruling ever given (an older state starts from cases filed minus open ones), not the 120 kept (#1249)', court.institution.stats(S2).rulings === 199 && S.court.rulings === S.court.cases.filter(c => c.status === 'decided').length && S.court.rulings >= 2, JSON.stringify({ seeded: court.institution.stats(S2).rulings, here: S.court.rulings }));
     court.K(S).slots.forEach(sl => { sl.agent = null; }); for (const id of jids) by[id].office = null;
   }
   // 11. breaking news (ticket #865): a recall is announced with breaking: true, in a channel and kind Republic News reads
@@ -691,6 +694,17 @@ async function policyChecks(check) {
     await el._certifyForTests(ctx, full);
     check('election: when the seat is not free the winner keeps the old office (no seat lost for nothing)', cop.office === 'police' && S.seats.police.includes('c36') && !S.seats.council.includes('c36'), JSON.stringify({ office: cop.office }));
     S.seats.council = seatsBefore; void o;
+  }
+  // 15. the daily budget counts active tax_delta policies like payday does (ticket #1241: 15% read, 17% collected)
+  {
+    await pres.loadPolicies(); S.tick++;
+    const b0 = pres.dailyBudget(S).tax;
+    const fake = { id: 'pol-tax-test', status: 'active', lever: 'tax_delta', scope: 'nation', city: null, params: { group: 'all', points: 2 }, days: 5 };
+    pol.P(S).list.push(fake); S.tick++;
+    const b1 = pres.dailyBudget(S).tax;
+    const free = S.citizens.filter(a => a.status === 'free').length;
+    pol.P(S).list.splice(pol.P(S).list.indexOf(fake), 1); S.tick++;
+    check('budget: an active tax_delta of +2 points for everyone adds free x wage x 2% to taxPerDay (as payday collects it)', b1 - b0 === Math.round(free * S.policy.wage * 0.02) && pres.dailyBudget(S).tax === b0, JSON.stringify({ b0, b1, free, wage: S.policy.wage, policiesLoaded: !!pres.policies(), sameModule: pres.policies()?.P === pol.P }));
   }
   // 13. the people's aspirations for the nation: the Council reviews them (Speaker assigns, the reviewer adopts or declines)
   {

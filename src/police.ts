@@ -117,9 +117,10 @@ export function convict(ctx: Ctx, incId: number, courtCase: number) {
   const days = sentenceDays(inc); const finePct = S.policy.finePct ?? 0.5; const parts = [];
   for (const id of inc.perps) {
     const a = ctx.agent(id); if (!a) continue;
-    // restitution: vandalism pays for the damage into the budget of the damaged city (the incident's city, or
-    // else where the vandal lives); every other crime returns what the offender received (gainedFrom)
-    const city = inc.type === 'vandalism' ? [inc.city, a.city].find(c => typeof c === 'string' && S.cities && Object.hasOwn(S.cities, c)) : null;
+    // restitution: vandalism and a riot's damage (disturbance with an amount: city property smashed, underworld.ts
+    // takes it from the city's budget; Security #1252) are paid back into the budget of the damaged city (the
+    // incident's city, or else where the offender lives); every other crime returns what the offender received
+    const city = inc.type === 'vandalism' || (inc.type === 'disturbance' && inc.amount > 0) ? [inc.city, a.city].find(c => typeof c === 'string' && S.cities && Object.hasOwn(S.cities, c)) : null;
     const owes = city ? inc.amount > 0 : gainedFrom(inc, id);
     const back = owes ? Math.min(a.wallet, inc.amount) : 0;
     if (back > 0) {

@@ -50,6 +50,9 @@ export const K = S => {
   S.court.slots ||= [];
   for (const by of SLOT_PLAN.slice(S.court.slots.length)) S.court.slots.push({ by, agent: null }); // older republics had 3 judges
   S.court.cases ||= []; S.court.seq ||= 0; S.court.picks ||= {}; S.court.impeachment ||= null;
+  // every ruling ever given (the case list keeps only the last 120; ticket #1249): a state from before the counter
+  // starts from the cases ever filed minus those still open (each filed case is either open or decided)
+  if (!Number.isInteger(S.court.rulings)) S.court.rulings = Math.max(0, S.court.seq - S.court.cases.filter((x: any) => x.status === 'open').length);
   return S.court;
 };
 const free = a => a && a.status === 'free';
@@ -145,7 +148,7 @@ export async function decideCases(ctx: Ctx) {
     const ranked = Object.keys(tally).sort((x, y) => tally[y] - tally[x]);
     const majority = quorum && (ranked.length === 1 || tally[ranked[0]] > tally[ranked[1]]);
     const ruling = majority ? ranked[0] : cs.kind === 'policy' ? cs.objective : DEFAULT[cs.kind];
-    cs.status = 'decided'; cs.ruling = ruling; cs.decidedDay = S.day; cs.quorum = quorum;
+    cs.status = 'decided'; cs.ruling = ruling; cs.decidedDay = S.day; cs.quorum = quorum; K(S).rulings++;
     const reasons = Object.entries(cs.votes).map(([id, v]) => `${ctx.agent(id)?.name}: ${v.ruling} - ${v.reason}`);
     ctx.say('court', 'state', `Ruling in case #${cs.id} (${cs.kind}): ${ruling.toUpperCase()}${quorum ? ` (${Object.entries(tally).map(([k, n]) => `${n} ${k}`).join(', ')}${majority ? '' : ': tied, default rule'})` : ' (no quorum: default rule)'}.`, { kind: 'law' });
     ctx.decide({
@@ -339,7 +342,7 @@ export const institution = {
     await decideCases(ctx);
     await impeachmentStep(ctx);
   },
-  stats: S => ({ rulings: K(S).cases.filter(c => c.status === 'decided').length }),
+  stats: S => ({ rulings: K(S).rulings }),
   publicState: S => {
     const c = K(S);
     return { court: { slots: c.slots, impeachment: c.impeachment && { target: c.impeachment.target, stage: c.impeachment.stage, grounds: c.impeachment.grounds, votes: c.impeachment.votes }, cases: c.cases.slice(-30).map(x => ({ id: x.id, kind: x.kind, claim: x.claim, evidence: x.evidence, status: x.status, ruling: x.ruling || null, deadline: x.deadline, openedDay: x.openedDay, votes: x.votes, quorum: x.quorum ?? null, filedBy: x.filedBy, pardoned: x.pardoned ?? null })) } };

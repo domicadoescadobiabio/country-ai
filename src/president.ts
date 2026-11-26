@@ -40,9 +40,13 @@ async function loadPeers() {
 }
 // free policies (src/policies.ts, Negara box): loaded on first use like the peers above (it imports cities.ts);
 // without it the government runs as before (no policy action, report cards after 1 day)
-let POL: any = null;
+// (a failed load is tried again a minute later, not given up for good: a peer file mid-edit must not switch
+// policies off until the next restart; ticket #1253)
+let POL: any = null; let polFailedAt = 0;
 export async function loadPolicies() {
-  if (POL === null) { try { POL = await import('./policies.ts'); } catch { POL = false; } }
+  if (POL === null || (POL === false && Date.now() - polFailedAt > 60_000)) {
+    try { POL = await import('./policies.ts'); } catch { POL = false; polFailedAt = Date.now(); }
+  }
   return POL || null;
 }
 export const policies = () => POL || null;
@@ -123,11 +127,27 @@ export function nationMetrics(S: State) {
   factsCache = { key, m };
   return m;
 }
+// tax and basic income a day at today's numbers; the tax counts the active tax_delta policies too (ticket #1241: payday
+// in src/life.ts adds them to each member's rate, so without them the runway read 15% while 17% was collected)
+// (cached per state object, so two states in one process never share a budget; ticket #1253)
+const budgetCache = new WeakMap<object, { key: string; b: { tax: number; ubi: number; net: number } }>();
 export function dailyBudget(S: State) {
   const m = nationMetrics(S);
-  const tax = round(m.nat.free * S.policy.wage * S.policy.taxRate, 0); // wages vary a little by city health
+  const pol = policies();
+  const key = `${S.tick}:${S.day}:${m.nat.free}:${S.policy.taxRate}:${S.policy.ubi}:${S.policy.wage}:${pol ? 'p' : '-'}:${pol ? (pol.P(S).list || []).filter((p: any) => p.status === 'active' && p.lever === 'tax_delta').map((p: any) => `${p.id}/${p.params?.group}/${p.params?.points}`).join(',') : ''}`;
+  const hit = budgetCache.get(S); if (hit && hit.key === key) return hit.b;
+  let tax = m.nat.free * S.policy.wage * S.policy.taxRate; // wages vary a little by city health
+  if (pol && typeof pol.activeEffects === 'function' && typeof pol.groupMembers === 'function') {
+    for (const e of pol.activeEffects(S, 'tax_delta')) {
+      const pts = clamp(Math.round(Number(e.params?.points) || 0), -10, 10); if (!pts || !e.params?.group) continue;
+      try { tax += pol.groupMembers(S, e.params.group, e.scope === 'city' ? e.city : null).length * S.policy.wage * pts / 100; } catch { /* a group the module no longer knows */ }
+    }
+  }
+  tax = Math.max(0, round(tax, 0));
   const ubi = round(m.nat.free * S.policy.ubi, 0);
-  return { tax, ubi, net: tax - ubi };
+  const b = { tax, ubi, net: tax - ubi };
+  budgetCache.set(S, { key, b });
+  return b;
 }
 // days until the treasury is empty at today's tax and basic income (null: not falling at this pace)
 export function runwayDays(S: State) {
