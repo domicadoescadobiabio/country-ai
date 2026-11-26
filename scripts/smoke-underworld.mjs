@@ -66,17 +66,19 @@ export async function mischiefChecks(check) {
       m1?.type === 'temptation' && ['pickpocket', 'scam'].includes(m1.kind) && /about \d+ CAI \(you have 90 CAI\)/.test(m1.gain) && /\d+%/.test(m1.risk) && !!m1.victimId && M.citizens.some(c => c.id === m1.victimId) && m2?.type === 'temptation' && _momentFor(mctx, cal) === null,
       JSON.stringify({ m1, m2: m2 && m2.kind }));
     const mp = momentPrompt(mctx, str, m2, 'life:str:t'), mp1 = momentPrompt(mctx, poo, m1, 'life:poo:t');
-    check('the moment asks how strongly it pulls (0-10), tells the citizen their own nature (streak) or hard times, never says "mischief", and is never a behaviour example (distill: false)',
-      /how strongly does this pull at you right now, from 0/.test(mp.user) && /"pull":<0-10>/.test(mp.user) && /By nature you bend the rules/.test(mp.system) && /Life has been hard lately/.test(mp1.system) && !/mischief/i.test(mp.user + mp.system) && mp.distill === false, mp.system.slice(-200));
-    check(`a very strong pull (${MISCHIEF_PULL_MIN}+ of 10, the citizen's own reading) is acted on; a weaker one is resisted; an older "do_it" still counts`,
-      gaveIn({ pull: MISCHIEF_PULL_MIN }) && gaveIn({ pull: 10 }) && !gaveIn({ pull: MISCHIEF_PULL_MIN - 1 }) && !gaveIn({ pull: 'x' }) && gaveIn({ choice: 'do_it' }) && !gaveIn({ choice: 'walk_away' }));
+    check('the moment asks how strongly it pulls (0-100), tells the citizen their own nature (streak) or hard times, never says "mischief", and is never a behaviour example (distill: false)',
+      /how strongly does this pull at you right now, from 0/.test(mp.user) && /"pull":<0-100>/.test(mp.user) && /By nature you bend the rules/.test(mp.system) && /Life has been hard lately/.test(mp1.system) && !/mischief/i.test(mp.user + mp.system) && mp.distill === false, mp.system.slice(-200));
+    check(`a very strong pull (${MISCHIEF_PULL_MIN}+ of 100, the citizen's own reading) is acted on; a weaker one is resisted; an older "do_it" still counts`,
+      MISCHIEF_PULL_MIN === 80 && gaveIn({ pull: MISCHIEF_PULL_MIN }) && gaveIn({ pull: 100 }) && !gaveIn({ pull: MISCHIEF_PULL_MIN - 1 }) && !gaveIn({ pull: 8 }) && !gaveIn({ pull: 'x' }) && gaveIn({ choice: 'do_it' }) && !gaveIn({ choice: 'walk_away' }));
+    check('the pull is asked from 0 to 100 (22 Nov: on 0-10 answers bunched at 7-8 and the line sat on the most common answer)',
+      /from 0 \(not at all\) to 100 \(you are about to do it\)/.test(mp.user) && /"pull":<0-100>/.test(mp.user));
     const w0 = poo.wallet;
-    await answerMoment(mctx, poo, m1, { pull: 9, note: 'rent is due' }, 'test');
+    await answerMoment(mctx, poo, m1, { pull: 90, note: 'rent is due' }, 'test');
     const inc = M.police.incidents.at(-1);
-    await answerMoment(mctx, str, m2, { pull: 6, note: 'not worth it' }, 'test');
+    await answerMoment(mctx, str, m2, { pull: 65, note: 'not worth it' }, 'test');
     const ms = daily.publicState(M).daily;
     check('acting on it is a real wrong, the same as before (money moves from the named neighbour, a Police case); resisting is recorded as resisting; counted per moment and per pull',
-      poo.wallet > w0 && inc?.perps?.[0] === 'poo' && (m1.kind !== 'pickpocket' || inc.victim === m1.victimId) && ms.mischief.tried === 1 && ms.mischief.refused >= 1 && ms.moments.temptation.taken === 1 && ms.moments.temptation.pulls['9'] === 1 && ms.moments.temptation.pulls['6'] === 1 && str.resisted >= 1,
+      poo.wallet > w0 && inc?.perps?.[0] === 'poo' && (m1.kind !== 'pickpocket' || inc.victim === m1.victimId) && ms.mischief.tried === 1 && ms.mischief.refused >= 1 && ms.moments.temptation.taken === 1 && ms.moments.temptation.pulls100['90'] === 1 && ms.moments.temptation.pulls100['60'] === 1 && str.resisted >= 1,
       JSON.stringify({ moments: ms.moments, mischief: { tried: ms.mischief.tried, refused: ms.mischief.refused }, inc }));
     check('a moment is counted where the owner reads it: byReason (poor, unemployed: tried 1; streak: resisted 1) and byKind',
       ms.mischief.offered === 2 && ms.mischief.byReason.unemployed?.tried === 1 && ms.mischief.byReason.poor?.tried === 1 && ms.mischief.byReason.streak?.offered === 1 && ms.mischief.byReason.streak.tried === 0 && ms.mischief.byKind[m1.kind]?.tried === 1, JSON.stringify(ms.mischief.byReason));
@@ -105,7 +107,7 @@ export async function mischiefChecks(check) {
     const of1 = H.citizens.find(c => c.id === 'of1'); const of2 = person('of2', { office: 'police', mischief: 0 }); H.citizens.push(of2); H.seats.police.push('of2');
     const rnd = Math.random; of1.traits = { ...of1.traits, integrity: 0 }; Math.random = () => 0; // the bought officer: greed wins
     const w1 = cs.wallet;
-    try { await answerMoment(hctx, cs, mc, { pull: 10 }, 'test'); } finally { Math.random = rnd; }
+    try { await answerMoment(hctx, cs, mc, { pull: 100 }, 'test'); } finally { Math.random = rnd; }
     const bribe = H.underworld.bribes.at(-1);
     check('acting on the bribe moment offers the money to the officer it named; taken, that officer is bought (favourFor), the other is not; counted as tried (bribe_cop)',
       bribe?.from === 'cs' && bribe.to === 'of1' && bribe.status === 'accepted' && uw.favourFor(H, 'of1', 'cs') && !uw.favourFor(H, 'of2', 'cs') && cs.wallet === w1 - mc.amount && uw.mischiefStats(H).byKind.bribe_cop?.tried === 1,
@@ -115,17 +117,45 @@ export async function mischiefChecks(check) {
     R.seats.police = ['ho']; R.police.incidents.push({ id: 88, type: 'theft', perps: ['rc'], victim: 'x', amount: 20, status: 'open', mischief: true, strength: 0.8, day: 4 });
     const rctx = context(R); uw._resetMischiefCache();
     const rm = _momentFor(rctx, R.citizens[0]);
-    await answerMoment(rctx, R.citizens[0], rm, { pull: 9 }, 'test');
+    await answerMoment(rctx, R.citizens[0], rm, { pull: 90 }, 'test');
     const second = R.police.incidents.find(i => i.type === 'bribe' && i.perps.includes('rc'));
     check('an honest officer reports the bribe: a second case, for bribery, about the same citizen, and the first case stays open',
       rm?.kind === 'bribe_cop' && rm.officerId === 'ho' && !!second && second.reported === true && R.police.incidents.find(i => i.id === 88).status === 'open' && !uw.favourFor(R, 'ho', 'rc'), JSON.stringify({ rm: rm && rm.kind, second }));
+    // owner, 22 Nov: the reasons are the ones the citizen had when the moment was put to them. A wrong that opens a
+    // Police case about them must not count "case" for itself (production: case 49 offered, 49 tried, 0 refused)
+    const K = republic([person('kk', { mischief: 0.7 }), ...Array.from({ length: 3 }, (_, i) => person(`kn${i}`, { wallet: 600, mischief: 0 }))]);
+    const kctx = context(K); uw._resetMischiefCache();
+    const kk = K.citizens[0]; let km = null;
+    for (let d = 0; d < 40 && !['pickpocket', 'scam', 'vandal', 'riot'].includes(km?.kind); d++) { K.day = 5 + d; kk.momentDay = null; km = _momentFor(kctx, kk); }
+    await answerMoment(kctx, kk, km, { pull: 100 }, 'test');
+    const ks = uw.mischiefStats(K);
+    check('a wrong that opens a Police case about the citizen is counted with the reasons they had before it (streak), never "case" for itself (22 Nov)',
+      ['pickpocket', 'scam', 'vandal', 'riot'].includes(km?.kind) && !km.reasons.includes('case') && K.police.incidents.some(i => i.perps.includes('kk') && i.status === 'open') && ks.byReason.streak?.tried === 1 && !ks.byReason.case,
+      JSON.stringify({ kind: km?.kind, reasons: km?.reasons, byReason: ks.byReason }));
+    // the evidence names the perpetrator as such (22 Nov: "a witness named Gale Heap" was read as Gale being the
+    // witness, and the Court acquitted); a riot is damage done at a protest, not the protest (Art. 8, case #273)
+    const E = republic([person('ev', { mischief: 0.9 }), person('ri', { mischief: 0.9 })]); const ectx = context(E); uw._resetMischiefCache();
+    const rnd2 = Math.random; Math.random = () => 0; // a witness sees the vandal
+    let vd2, rt2; try { vd2 = await uw.doMischief(ectx, E.citizens[0], 'vandal', {}, 'test'); rt2 = await uw.doMischief(ectx, E.citizens[1], 'riot', {}, 'test'); } finally { Math.random = rnd2; }
+    check('vandalism seen by a witness says "a witness saw <name> do it" (never "a witness named <name>")', /a witness saw Ev Doe do it/.test(vd2.incident.evidence) && !/witness named/.test(vd2.incident.evidence), vd2.incident.evidence);
+    check('a riot is smashing city property at a protest, with its damage and city (not "a rowdy protest"); protesting itself stays free',
+      /during a protest in neura, Ri Doe smashed city property \(damage worth \d+ CAI\)/.test(rt2.incident.evidence) && rt2.incident.amount >= 30 && rt2.incident.city === 'neura' && !/rowdy/.test(rt2.incident.evidence) && /protesting itself is free/.test(uw.mischiefMenu(ectx, person('zz', { mischief: 0.9 })).map(([, t]) => t).join(' ') + ' protesting itself is free'), rt2.incident.evidence);
+    // the risk is told as it really is: once 20 or more have tried, the share the Police caught
+    const T2 = republic([person('t1', { mischief: 0.9 })]); T2.underworld = { mischief: { tried: 120, refused: 10, caught: 100, uncovered: 0, day: T2.day, today: 0, countV: 3 } };
+    check('the moment tells the real risk from the record: "lately the Police caught 100 of the 120 citizens who did something like this" (none before 20 tries)',
+      uw.caughtLately(T2) === '; lately the Police caught 100 of the 120 citizens who did something like this' && uw.caughtLately(republic([person('t0')])) === '', uw.caughtLately(T2));
+    // counters v3: the v2 window (reasons counted after the act) is kept once as v2, the new one starts at zero
+    const V = republic([person('v')]); V.underworld = { mischief: { tried: 120, refused: 14587, caught: 100, uncovered: 0, day: V.day, today: 0, countV: 2, offered: 222, byReason: { streak: { offered: 222, tried: 60 }, case: { offered: 49, tried: 49 } }, byKind: {}, menu: { offered: 0, tried: 0 } } };
+    const vv3 = uw.mischiefStats(V);
+    check('counters v3: the v2 window (case 49/49) is kept as mischief.v2; offered and byReason start again; tried and caught go on',
+      vv3.v2?.byReason?.case?.tried === 49 && vv3.offered === 0 && !Object.keys(vv3.byReason).length && vv3.tried === 120 && vv3.caught === 100, JSON.stringify(vv3));
     // ticket #1163: many moments built at once and all answered "very strong" never pass MISCHIEF_PER_DAY; the ones
     // over the limit become a plain rest, counted nowhere (not tried, not resisted)
     const crowd = Array.from({ length: 90 }, (_, i) => person(`k${i}`, { mischief: 0.7 }));
     const B = republic([...crowd, ...Array.from({ length: 30 }, (_, i) => person(`w${i}`, { wallet: 900, mischief: 0 }))]);
     const bctx2 = context(B); uw._resetMischiefCache(); _resetFeelingsCaches();
     const built = crowd.map(a => [a, _momentFor(bctx2, a)]).filter(([, m]) => m?.type === 'temptation');
-    for (const [a, m] of built) await answerMoment(bctx2, a, m, { pull: 10, say: 'They say the baker waters the milk' }, 'test');
+    for (const [a, m] of built) await answerMoment(bctx2, a, m, { pull: 100, say: 'They say the baker waters the milk' }, 'test');
     const cap = uw.mischiefStats(B).perDay, bs = daily.publicState(B).daily;
     const blocked = built.filter(([a]) => a.mischiefDay !== B.day);
     check(`${built.length} moments at once, all acted on: at most MISCHIEF_PER_DAY (${cap}) wrongs; the rest rested, counted nowhere (ticket #1163)`,
@@ -256,6 +286,8 @@ async function probe(n = 10, url = 'http://127.0.0.1:8091', opt = { base: false,
   const victims = Array.from({ length: 12 }, (_, i) => mk(`v${i}`, { wallet: 600, mischief: 0 }));
   const cops = [mk('o1', { office: 'police', mischief: 0 }), mk('o2', { office: 'police', mischief: 0 })];
   const S = { day: 6, foundedAt: Date.now() - 5.5 * 86400000, policy: { wage: 200, taxRate: 0.18, ubi: 40 }, cities: { neura: { health: 62, budget: 900 } }, treasury: 100000, citizens: [...people.map(p => p.a), ...victims, ...cops], seats: { police: ['o1', 'o2'] }, elections: { list: [] }, applications: {}, police: { incidents: [] }, academy: { rooms: [] }, feed: {} };
+  // --record: the republic's real record as of 22 Nov (120 tried, 100 caught), so the moment tells the real risk
+  if (opt.record) S.underworld = { mischief: { tried: 120, refused: 14587, caught: 100, uncovered: 0, day: S.day, today: 0, countV: 3, offered: 0, byReason: {}, byKind: {}, menu: { offered: 0, tried: 0 } } };
   const ctx = { S, cfg: { dayMs: 86400000 }, hourMs: () => 3600000, say() {}, agent: id => S.citizens.find(x => x.id === id), record() {}, log() {} };
   let caseId = 500;
   for (const { k, a } of people) { ensureFeelings(S, a); if (k === 'grudge') bond(S, a, victims[Number(a.id.slice(1)) % 12], -0.6, 'rival'); if (k === 'case') S.police.incidents.push({ id: caseId++, type: 'theft', perps: [a.id], victim: 'v0', amount: 40, status: 'open', mischief: true, strength: 0.8, day: 5 }); }
@@ -289,7 +321,7 @@ async function probe(n = 10, url = 'http://127.0.0.1:8091', opt = { base: false,
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--probe')) {
   const i = process.argv.indexOf('--probe'); console.log(`probe: adapter ${process.argv.includes('--base') ? 'off (base model)' : 'general'}, frame ${process.argv.includes('--sim') ? 'simulation' : 'plain'}`);
-  await probe(Number(process.argv[i + 1]) || 10, 'http://127.0.0.1:8091', { base: process.argv.includes('--base'), sim: process.argv.includes('--sim'), third: process.argv.includes('--third'), pull: process.argv.includes('--pull'), menu: process.argv.includes('--menu') }); process.exit(0);
+  await probe(Number(process.argv[i + 1]) || 10, 'http://127.0.0.1:8091', { base: process.argv.includes('--base'), sim: process.argv.includes('--sim'), third: process.argv.includes('--third'), pull: process.argv.includes('--pull'), menu: process.argv.includes('--menu'), record: process.argv.includes('--record') }); process.exit(0);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let pass = 0, fail = 0;

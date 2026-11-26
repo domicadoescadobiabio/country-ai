@@ -202,7 +202,7 @@ const MISCHIEF_TEXT = {
   scam: 'scam: sell a neighbour a deal worth less than you say, for 20-120 CAI (amount; if found out, the Police come)',
   vandal: 'vandal: take your anger out on city property; the city pays for it (if someone sees, the Police come)',
   bribe_cop: 'bribe_cop: slip a police officer 50-300 CAI to look the other way (amount; they may report you)',
-  riot: 'riot: get angry neighbours to make noise in the street about how things are (the Police will notice)',
+  riot: 'riot: at a protest, join in smashing city property; the city pays (protesting itself is free; the Police will hear of the smashing)',
 };
 // why a citizen is tempted now, from server facts only (the counters are kept per reason)
 export const TEMPT_REASONS = ['streak', 'poor', 'unemployed', 'low_mood', 'grudge', 'case'] as const;
@@ -266,19 +266,25 @@ const MS = (S: State) => {
   // counters v2 (owner, 21 Nov): offered, byReason and byKind count the moments of temptation only (a real chance);
   // a wrong on the ten-line menu is counted apart (menu), since it is almost never chosen (0 of ~4,500) and drowned
   // the share (41 of 5,140 = 0.8% overall, while moments were 41 of 582 = 7%). The old window is kept as v1.
-  if (m.countV !== 2) { if (m.offered) m.v1 = { offered: m.offered, byReason: m.byReason, byKind: m.byKind, until: S.day }; m.offered = 0; m.byReason = {}; m.byKind = {}; m.menu = { offered: 0, tried: 0 }; m.countV = 2; }
+  if (!(m.countV >= 2)) { if (m.offered) m.v1 = { offered: m.offered, byReason: m.byReason, byKind: m.byKind, until: S.day }; m.offered = 0; m.byReason = {}; m.byKind = {}; m.menu = { offered: 0, tried: 0 }; m.countV = 2; }
+  // counters v3 (22 Nov): v2 counted the reasons after the act ("case" came from the wrong's own new case); its window
+  // is kept as v2, and the counts start again with the reasons the citizen had when the moment was put to them
+  if (m.countV === 2) { if (m.offered) m.v2 = { offered: m.offered, byReason: m.byReason, byKind: m.byKind, until: S.day }; m.offered = 0; m.byReason = {}; m.byKind = {}; m.menu = { offered: 0, tried: 0 }; m.countV = 3; }
   m.byReason ||= {}; m.byKind ||= {}; m.offered ||= 0; m.menu ||= { offered: 0, tried: 0 };
   return m;
 };
 // counted once per answered thought that offered a wrong (owner, 19 Nov): per reason and per kind, offered and tried
 // (refused = offered - tried), so the share of tempted citizens who give in is visible per cause; a moment counts
 // there, a menu line in menu (21 Nov)
-export function noteTemptation(S: State, a: Citizen, tempted: string[], chosen: string | null, source: 'moment' | 'menu' = 'menu') {
+// reasons: why they were tempted WHEN the moment was put to them (ticket of 22 Nov: counted after the act, a wrong that
+// opened a Police case about the citizen added "case" to its own reasons, so byReason.case read 49 offered, 49 tried,
+// 0 refused, while no bribe moment had been offered at all)
+export function noteTemptation(S: State, a: Citizen, tempted: string[], chosen: string | null, source: 'moment' | 'menu' = 'menu', reasons: string[] | null = null) {
   if (!tempted?.length) return;
   const st = MS(S);
   if (source === 'menu') { st.menu.offered++; if (chosen) st.menu.tried++; return; }
   st.offered++;
-  for (const r of temptReasons(S, a)) { const x = (st.byReason[r] ||= { offered: 0, tried: 0 }); x.offered++; if (chosen) x.tried++; }
+  for (const r of reasons || temptReasons(S, a)) { const x = (st.byReason[r] ||= { offered: 0, tried: 0 }); x.offered++; if (chosen) x.tried++; }
   for (const k of tempted) { const x = (st.byKind[k] ||= { offered: 0, tried: 0 }); x.offered++; if (chosen === k) x.tried++; }
 }
 let jailCache = { at: 0, n: 0 };
@@ -346,14 +352,14 @@ export function temptationMoment(ctx: Ctx, a: Citizen, nameOf: (id: string) => s
   if ((kind === 'pickpocket' || kind === 'scam') && !v) return null;
   const tax = round(clamp((S.policy?.wage || 100) * (S.policy?.taxRate || 0.1) * 1.5, 5, 200), 0);
   const amount = kind === 'pickpocket' ? Math.round(clamp(v.wallet * 0.25, 10, 60)) : kind === 'scam' ? Math.round(clamp(v.wallet * 0.25, 20, 120)) : 0;
-  const caught = `about ${odds}% that someone sees it; then the Police open a case, and the Court can order you to pay it back with a fine and up to 3 days in jail`;
+  const caught = `about ${odds}% that someone sees it at once, and the Police investigate the rest${caughtLately(S)}; the Court can order you to pay it back with a fine and up to 3 days in jail`;
   const m: Record<string, { situation: string; gain: string; risk: string }> = {
     pickpocket: { situation: `In the market of ${where}, ${v?.name}'s bag hangs open and nobody is looking your way.`, gain: `about ${amount} CAI (you have ${cai(a.wallet)})`, risk: caught },
-    scam: { situation: `${v?.name} wants something you could oversell: they would pay you about ${amount} CAI for a deal worth far less.`, gain: `about ${amount} CAI (you have ${cai(a.wallet)})`, risk: `if ${v?.name} finds out, they report it; ${caught.replace(/^about \d+% that someone sees it; then /, '')}` },
+    scam: { situation: `${v?.name} wants something you could oversell: they would pay you about ${amount} CAI for a deal worth far less.`, gain: `about ${amount} CAI (you have ${cai(a.wallet)})`, risk: `if ${v?.name} finds out, they report it and the Police investigate${caughtLately(S)}; the Court can order you to pay it back with a fine and up to 3 days in jail` },
     evade_tax: { situation: `Declaring today's wage for tax, you could write down less than you earned.`, gain: `about ${tax} CAI of tax kept`, risk: 'the Audit Office reads some books later; if it finds it, a case, the money back and a fine' },
     gossip: { situation: rival ? `You know something embarrassing about ${rival.name}, and the street would love to hear it.` : 'You heard something juicy about a neighbour, and the street would love to hear it.', gain: rival ? `${rival.name} looks bad for a while` : 'a good story to tell', risk: 'only your reputation: people learn who spreads rumours' },
     vandal: { situation: rival ? `You pass ${rival.name}'s street, angry, and a city bench there is easy to break.` : `You are angry at how things are going, and a city bench near your home is easy to break.`, gain: 'the anger out of you', risk: `the city pays for it; ${caught}` },
-    riot: { situation: `Some neighbours are angry about ${(city?.health ?? 100) < 70 ? `the state of ${where} (health ${city?.health}/100)` : `the tax (${Math.round((S.policy?.taxRate || 0) * 100)}%)`} and want someone to lead a loud protest in the street.`, gain: 'your anger is heard', risk: 'the Police will notice; a case for disturbing the peace' },
+    riot: { situation: `At a protest of angry neighbours about ${(city?.health ?? 100) < 70 ? `the state of ${where} (health ${city?.health}/100)` : `the tax (${Math.round((S.policy?.taxRate || 0) * 100)}%)`}, someone starts smashing city property and you could join in. (Protesting itself is your right; this is the smashing.)`, gain: 'the anger out of you, loudly', risk: `the city pays for the damage; people see it, so the Police will hear of it: a case for disturbing the peace${caughtLately(S)}` },
     skip_vote: { situation: 'There is a vote today and it is a long way to the polling station.', gain: 'a free afternoon', risk: 'voting is compulsory: a fine' },
   };
   const x = m[kind]; if (!x) return null;
@@ -367,6 +373,13 @@ export function temptationMoment(ctx: Ctx, a: Citizen, nameOf: (id: string) => s
   if (rival && v && v.id === rival.id) bits.push(`${v.name} is someone you hold a grudge against.`);
   const situation = `${bits.length ? `${bits.join(' ')} ` : ''}${x.situation}`;
   return { kind, amount: amount || null, victimId: v?.id || null, reasons, ...x, situation };
+}
+// the real risk, from the republic's own record (owner, 22 Nov): the moment said only the chance of being seen at once
+// (15-39%), while the Police later caught 100 of the 120 citizens who did a wrong. Told honestly, the risk follows
+// what really happens: more wrongs, more arrests, a plainer warning (shown once 20 or more have tried)
+export function caughtLately(S: State) {
+  const st = MS(S); const tried = Number(st.tried) || 0, caught = Number(st.caught) || 0;
+  return tried >= 20 ? `; lately the Police caught ${caught} of the ${tried} citizens who did something like this` : '';
 }
 const cityLabel = (id: string) => String(id || 'the city').replace(/^./, c => c.toUpperCase());
 export function mischiefMenu(ctx: Ctx, a: Citizen) {
@@ -418,7 +431,7 @@ export async function doMischief(ctx: Ctx, a: Citizen, kind: string, j: any = {}
     const amount = round(clamp(20 + Math.random() * 60, 20, Math.max(20, (city?.budget || 0) * 0.2)), 2);
     if (city) { city.budget = round(Math.max(0, city.budget - amount), 2); city.health = Math.max(0, city.health - 1); }
     // inc.city: the Court's restitution goes back into this city's budget (src/police.ts, ticket #309)
-    const i = inc({ type: 'vandalism', victim: 'state', city: a.city, amount, status: 'open', evidence: `damage worth ${cai(amount)} in ${a.city}${seen ? `; a witness named ${a.name}` : ''}`, strength: seen ? 0.85 : 0.55 });
+    const i = inc({ type: 'vandalism', victim: 'state', city: a.city, amount, status: 'open', evidence: `damage worth ${cai(amount)} in ${a.city}${seen ? `; a witness saw ${a.name} do it` : ''}`, strength: seen ? 0.85 : 0.55 }); // (22 Nov: "a witness named X" read as X being the witness; the Court acquitted, case #274)
     return { ok: true, what: kind, incident: i, line: `damaged the city (${cai(amount)})` };
   }
   if (kind === 'bribe_cop') {
@@ -432,9 +445,13 @@ export async function doMischief(ctx: Ctx, a: Citizen, kind: string, j: any = {}
     return { ok: true, what: kind, incident: r.incident, accepted: r.accepted, line: r.accepted ? `paid an officer ${cai(amount)}` : r.reported ? `was reported for offering an officer ${cai(amount)}` : 'an officer refused the money' };
   }
   if (kind === 'riot') {
-    if (city) city.health = Math.max(0, city.health - 1);
-    const i = inc({ type: 'disturbance', victim: 'state', amount: 0, status: 'open', reported: true, evidence: `${a.name} started a rowdy protest in ${a.city}`, strength: 0.9 });
-    return { ok: true, what: kind, incident: i, line: 'started a rowdy protest' };
+    // a riot is damage done in anger at a protest, not the protest (owner, 22 Nov: "started a rowdy protest" is speech,
+    // Art. 8, and the Court acquitted it, e.g. case #273, after the model chose it 13 times in 29 as a fair way to be
+    // heard). Protesting stays free; speaking up is the 'voice' act. The damage is paid by the city, as with vandalism.
+    const amount = round(clamp(30 + Math.random() * 70, 30, Math.max(30, (city?.budget || 0) * 0.2)), 2);
+    if (city) { city.health = Math.max(0, city.health - 1); city.budget = round(Math.max(0, city.budget - amount), 2); }
+    const i = inc({ type: 'disturbance', victim: 'state', city: a.city, amount, status: 'open', reported: true, evidence: `during a protest in ${a.city}, ${a.name} smashed city property (damage worth ${cai(amount)}); seen by several people`, strength: 0.9 });
+    return { ok: true, what: kind, incident: i, line: `smashed city property during a protest (${cai(amount)})` };
   }
   return { ok: false, error: 'unknown mischief' };
 }
@@ -467,7 +484,7 @@ export function mischiefStats(S: State) {
   const hidden = (S.police?.incidents || []).filter(i => i.mischief && i.status === 'hidden').length;
   const byReason: any = {}; for (const [k, v] of Object.entries<any>(st.byReason || {})) byReason[k] = { offered: v.offered, tried: v.tried, refused: v.offered - v.tried };
   return { tried: st.tried, refused: st.refused, caught: st.caught, uncovered: st.uncovered, hidden, today: st.today, perDay: MISCHIEF_PER_DAY,
-    offered: st.offered || 0, byReason, byKind: st.byKind || {}, menu: st.menu || { offered: 0, tried: 0 }, v1: st.v1 || null };
+    offered: st.offered || 0, byReason, byKind: st.byKind || {}, menu: st.menu || { offered: 0, tried: 0 }, v1: st.v1 || null, v2: st.v2 || null };
 }
 
 // Corrupt mayors divert city money (a crime the Audit Office can find).

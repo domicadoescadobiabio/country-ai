@@ -347,10 +347,11 @@ export function momentPrompt(ctx: Ctx, a: Citizen, mo: any, qid = `life:${a.id}`
     // Asked "do it or walk away?", the real local model walked away 110 times in 110 (three framings: plain, a
     // simulation, a narrator; scripts/smoke-underworld.mjs --probe). Asked how strongly it pulls at them, the same
     // citizens answer honestly and differently (streak 6-8, hard times 3-7, a grudge 3-8). So a temptation is lived
-    // as an impulse: their own model says how strong the pull is, and a very strong pull (MISCHIEF_PULL_MIN, 8 of 10)
-    // is acted on, as people act on strong impulses; anything less is resisted. No dice: the citizen's own reading.
-    body = `${mo.situation}\n${temptationLine(S, a)}\nIf you did it: ${mo.gain}. The risk: ${mo.risk}.\nBe honest about who you are: how strongly does this pull at you right now, from 0 (not at all) to 10 (you are about to do it)?`;
-    reply = `{"pull":<0-10>,${mo.kind === 'gossip' ? '"say":"<the rumour you would spread, max 20 words>",' : ''}"note":"<why, in your own words, max 15 words>","feel":"<one word>"}`;
+    // as an impulse: their own model says how strong the pull is, and a very strong pull (MISCHIEF_PULL_MIN, 80 of
+    // 100 since 22 Nov) is acted on, as people act on strong impulses; anything less is resisted. No dice: the
+    // citizen's own reading.
+    body = `${mo.situation}\n${temptationLine(S, a)}\nIf you did it: ${mo.gain}. The risk: ${mo.risk}.\nBe honest about who you are: how strongly does this pull at you right now, from 0 (not at all) to 100 (you are about to do it)?`;
+    reply = `{"pull":<0-100>,${mo.kind === 'gossip' ? '"say":"<the rumour you would spread, max 20 words>",' : ''}"note":"<why, in your own words, max 15 words>","feel":"<one word>"}`;
     distill = false; // never a behaviour example (#1134)
   } else if (mo.type === 'revise') {
     const c = choicesIn(qid, ['revise', 'let_go']);
@@ -365,17 +366,22 @@ export function momentPrompt(ctx: Ctx, a: Citizen, mo: any, qid = `life:${a.id}`
   return { system: `${citizenSystem(a)}${nature ? ` ${nature}` : ''}`, user: `${me}\n\n${body}\nReply with JSON only: ${reply}`, distill };
 }
 // a temptation is acted on when the citizen's own model says the pull is very strong (or, from an older prompt, "do_it")
-export const MISCHIEF_PULL_MIN = clamp(Math.round(Number(process.env.MISCHIEF_PULL_MIN) || 8), 1, 11);
+// (22 Nov) the pull is read from 0 to 100: on 0-10 the real model's answers bunched at 7-8, so a line at 8 sat on the
+// most common answer and the share who acted swung from 7% to 31% with small changes of wording (production: 27%).
+// MISCHIEF_PULL_MIN is on the 0-100 scale (a value of 10 or less is read as the old 0-10 scale and multiplied by 10).
+const pullMinEnv = Number(process.env.MISCHIEF_PULL_MIN);
+export const MISCHIEF_PULL_MIN = clamp(Math.round(Number.isFinite(pullMinEnv) && pullMinEnv > 0 ? (pullMinEnv <= 10 ? pullMinEnv * 10 : pullMinEnv) : 80), 1, 101); // probe 22 Nov on the real model, with the real record: >=80 -> 8/64 (12.5%), >=85 -> 4/64
 export const gaveIn = (j: any) => String(j?.choice || '').toLowerCase() === 'do_it' || (Number.isFinite(Number(j?.pull)) && Number(j.pull) >= MISCHIEF_PULL_MIN);
 // the citizen's own answer to their moment; every act goes through doAct (limits, counters, feelings, diary)
 export async function answerMoment(ctx: Ctx, a: Citizen, mo: any, j: any, engine: string) {
   const { S } = ctx; const M = moments(S); const choice = String(j?.choice || '').toLowerCase().trim();
   const none = { apply: [], run: [] };
   if (mo.type === 'temptation') {
-    const pull = Math.round(Number(j?.pull)); if (Number.isFinite(pull)) { const P = (M.temptation.pulls ||= {}); P[clamp(pull, 0, 10)] = (P[clamp(pull, 0, 10)] || 0) + 1; }
+    // pulls on 0-100, in tens ("80" = 80-89); the 0-10 readings before 22 Nov stay as they were under pulls
+    const pull = Math.round(Number(j?.pull)); if (Number.isFinite(pull)) { const P = (M.temptation.pulls100 ||= {}); const k = String(Math.floor(clamp(pull, 0, 100) / 10) * 10); P[k] = (P[k] || 0) + 1; }
     // taken: only a wrong that really happened (the limits are checked again when acting, ticket #1163)
-    if (gaveIn(j)) { const t0 = mischiefStats(S).tried; await doAct(ctx, a, { act: mo.kind, amount: mo.amount, say: j?.say, note: j?.note, feel: j?.feel }, engine, [mo.kind], none, [mo.kind], null, { victimId: mo.victimId, officerId: mo.officerId || null, moment: true }); if (mischiefStats(S).tried > t0) M.temptation.taken++; return; }
-    return doAct(ctx, a, { act: 'rest', note: j?.note, feel: j?.feel }, engine, ['rest'], none, [mo.kind], null, { moment: true });
+    if (gaveIn(j)) { const t0 = mischiefStats(S).tried; await doAct(ctx, a, { act: mo.kind, amount: mo.amount, say: j?.say, note: j?.note, feel: j?.feel }, engine, [mo.kind], none, [mo.kind], null, { victimId: mo.victimId, officerId: mo.officerId || null, moment: true, reasons: mo.reasons || null }); if (mischiefStats(S).tried > t0) M.temptation.taken++; return; }
+    return doAct(ctx, a, { act: 'rest', note: j?.note, feel: j?.feel }, engine, ['rest'], none, [mo.kind], null, { moment: true, reasons: mo.reasons || null });
   }
   const op = j?.opinion && typeof j.opinion === 'object' && !Array.isArray(j.opinion) ? j.opinion : null;
   if (mo.type === 'revise') {
@@ -440,7 +446,7 @@ function diary(ctx: Ctx, a: Citizen, act: string, line: string, note: string) {
 // moment of acting, so a reply can never do more than the menu allowed.
 // tempted: the wrongs this citizen was offered (choosing anything else is resisting, a good choice on the record)
 // spread: the aspiration this citizen's voice line was about when it reached them through a friend or neighbour
-export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offered: string[] = ACTS, allow: Allow = { apply: [], run: [] }, tempted: string[] = [], spread: string | null = null, server: { victimId?: string | null; officerId?: string | null; moment?: boolean } = {}) {
+export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offered: string[] = ACTS, allow: Allow = { apply: [], run: [] }, tempted: string[] = [], spread: string | null = null, server: { victimId?: string | null; officerId?: string | null; moment?: boolean; reasons?: string[] | null } = {}) {
   const { S } = ctx; const d = D(S); const ideas = (d.ideas ||= { spreadOffers: 0, spreadBacked: 0, revised: 0 });
   const hintBefore = activeHint(S, a);
   const asked = String(j?.act || '').toLowerCase().trim();
@@ -564,7 +570,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
   // offered a wrong and chose something decent: that counts, for the record and for their name
   if (tempted.length && !MISCHIEF.includes(what) && !limited) { noteResisted(S, a); feel(S, a, 0.03, 'proud', 'I did the right thing'); }
   // measurable (owner, 19 Nov): who gave in to which temptation and why, and lessons that changed what was done
-  if (!limited) noteTemptation(S, a, tempted, MISCHIEF.includes(what) ? what : null, server.moment ? 'moment' : 'menu');
+  if (!limited) noteTemptation(S, a, tempted, MISCHIEF.includes(what) ? what : null, server.moment ? 'moment' : 'menu', server.reasons || null);
   noteLessonApplied(S, a, what, tempted.length > 0 && !MISCHIEF.includes(what) && !limited);
   // the week's goal: picked by their own model when they have none, measured by the server after every act
   if (needsGoal(a) && j?.goal) setGoal(S, a, j.goal, j.goal_why);
@@ -998,7 +1004,7 @@ export const institution = {
     try { await newsTick(ctx); } catch (e) { ctx.log?.('state', `news: ${String((e as any)?.message || e).slice(0, 80)}`); } // Republic News from real events (src/news.ts)
   },
   stats: (S: State) => ({ lifeThoughts: S.daily?.todayDay === S.day ? S.daily.today || 0 : 0 }),
-  publicState: (S: State) => ({ daily: { thoughts: S.daily?.thoughts || 0, byAct: S.daily?.byAct || {}, offered: S.daily?.offered || {}, offeredSince: S.daily?.offeredSince ?? null, chosenSinceOffered: chosenSince(S.daily), offeredV1: S.daily?.offeredV1 || null, lessons: lessonView(S), ideas: ideasView(S), moments: S.daily?.moments || { temptation: { offered: 0, taken: 0, pulls: {} }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 0, backed: 0, own: 0, notNow: 0 } } /* zeros until the first moment (#1172) */, recent: (S.daily?.recent || []).slice(-20), inFlight: pending.size, perMin: PER_MIN, local: localStatus().online, clock: republicClock(S),
+  publicState: (S: State) => ({ daily: { thoughts: S.daily?.thoughts || 0, byAct: S.daily?.byAct || {}, offered: S.daily?.offered || {}, offeredSince: S.daily?.offeredSince ?? null, chosenSinceOffered: chosenSince(S.daily), offeredV1: S.daily?.offeredV1 || null, lessons: lessonView(S), ideas: ideasView(S), moments: S.daily?.moments || { temptation: { offered: 0, taken: 0, pulls: {}, pulls100: {} }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 0, backed: 0, own: 0, notNow: 0 } } /* zeros until the first moment (#1172) */, recent: (S.daily?.recent || []).slice(-20), inFlight: pending.size, perMin: PER_MIN, local: localStatus().online, clock: republicClock(S),
     mischief: mischiefStats(S),
     night: nightView(S) }, school: schoolState(S) }),
 };
