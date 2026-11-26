@@ -319,10 +319,51 @@ class MischiefTest(unittest.TestCase):
         view, _ = watch.mischief(self.st(41), by_day)
         self.assertEqual((view["criminalTrialsToday"], view["trialsFrom"]), (45, "ledger"))
 
+    def test_caught_share_and_cap(self):
+        view, _ = watch.mischief({"day": 13, "daily": {"mischief": {"today": 60, "perDay": 60, "tried": 180, "caught": 147}}})
+        self.assertEqual((view["caughtShare"], view["capReached"]), (0.817, True))
+
+    def test_day_by_day_table(self):
+        memo = {}
+        st = lambda day, today, tried, caught: {"day": day, "daily": {"mischief": {  # noqa: E731
+            "today": today, "perDay": 60, "tried": tried, "caught": caught}}}
+        for s in (st(12, 10, 130, 105), st(12, 60, 180, 147), st(13, 5, 180, 147), st(13, 40, 215, 170)):
+            watch.evaluate(s, None, None, memo)
+        self.assertEqual(memo["mischiefDays"][12], {"today": 60.0, "perDay": 60.0, "tried": 50.0, "caught": 42.0,
+                                                    "caughtShare": 0.84, "capReached": True})
+        self.assertEqual(memo["mischiefDays"][13]["caughtShare"], 0.657)
+        self.assertFalse(memo["mischiefDays"][13]["capReached"])
+
     def test_fields_not_live_yet(self):
         view, a = watch.mischief({"daily": {}})
         self.assertIsNone(a)
         self.assertIsNone(view["temptationTaken"])
+
+
+class TaxCliffTest(unittest.TestCase):
+    POL7 = {"id": "pol-7", "lever": "tax_delta", "scope": "nation", "params": {"group": "all", "points": 2},
+            "status": "active", "endsDay": 37}
+
+    def st(self, day):
+        return {"day": day, "gov": {"runwayDays": 27.0, "netPerDay": -60000}}
+
+    def test_warns_three_days_before_with_nothing_to_follow(self):
+        self.assertIsNone(watch.tax_cliff(self.st(33), [self.POL7]))
+        a = watch.tax_cliff(self.st(34), [self.POL7])
+        self.assertEqual(a["key"], "pemerintah:tax-cliff")
+        self.assertIn("ends on day 37 (3 day(s) left)", a["text"])
+
+    def test_a_renewal_proposed_or_running_longer_silences_it(self):
+        renew = {**self.POL7, "id": "pol-40", "status": "proposed", "endsDay": None}
+        self.assertIsNone(watch.tax_cliff(self.st(35), [self.POL7, renew]))
+        longer = {**self.POL7, "id": "pol-41", "endsDay": 60}
+        self.assertIsNone(watch.tax_cliff(self.st(35), [self.POL7, longer]))
+
+    def test_tax_cuts_city_policies_and_no_data_are_ignored(self):
+        cut = {**self.POL7, "params": {"group": "unemployed", "points": -10}}
+        city = {**self.POL7, "scope": "city"}
+        self.assertIsNone(watch.tax_cliff(self.st(36), [cut, city]))
+        self.assertIsNone(watch.tax_cliff(self.st(36), None))
 
 
 class CourtLoadTest(unittest.TestCase):

@@ -117,7 +117,12 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
         trials = counts
     except Exception as exc:
         obs["ledgerCasesError"] = str(exc)
-    obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials)
+    policies = None
+    try:
+        policies = src.policies()
+    except Exception as exc:
+        obs["policiesError"] = str(exc)
+    obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials, policies=policies)
     try:
         census = src.get("/api/census") or {}
         obs["census"] = (census.get("hours") or [])[-1:] or None

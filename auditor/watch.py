@@ -19,7 +19,8 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-COURT_SURGE = 2.0           # criminal trials today at least this many times the day before is a sharp rise
+TAX_CLIFF_DAYS = 3          # warn this many days before a nation tax rise ends with nothing to follow it
+COURT_SURGE = 2.0          # criminal trials today at least this many times the day before is a sharp rise
 COURT_MIN_TRIALS = 20       # ... and at least this many trials (a quiet day doubling from 2 to 4 is no surge)
 RUNWAY_DAYS = 5.0           # treasury left at the net UBI burn
 REJECTED_SHARE = 0.5        # gov.rejectedShare above this for a whole day
@@ -213,14 +214,66 @@ def mischief(state: dict, trials_by_day: dict | None = None) -> tuple[dict, dict
         trials, source = trials_by_day.get(day, 0), "ledger"
     else:
         trials, source = sum(1 for c in cases if c.get("kind") == "criminal" and c.get("openedDay") == day), "state"
+    tried, caught = _num(m.get("tried")), _num(m.get("caught"))
     view = {"today": today, "perDay": per_day, "temptationTaken": taken, "criminalTrialsToday": trials,
-            "trialsFrom": source,
-            "tried": _num(m.get("tried")), "caught": _num(m.get("caught"))}
+            "trialsFrom": source, "tried": tried, "caught": caught,
+            "caughtShare": round(caught / tried, 3) if tried and caught is not None else None,
+            "capReached": bool(per_day) and today is not None and today >= per_day}
     if today is not None and per_day is not None and today > per_day:
         return view, _alarm("rakyat:mischief-cap", "rakyat",
                             f"daily.mischief.today {today:.0f} is over its cap perDay {per_day:.0f} on day {day} "
                             f"(temptations taken {taken if taken is not None else '-'}, criminal trials today {trials})")
     return view, None
+
+
+def _mischief_by_day(state: dict, memo: dict) -> None:
+    """Per republic day: did mischief reach its cap, and how many of the day's tries were caught.
+
+    `daily.mischief.tried/caught` are running totals; the day's share is the rise since the first observation
+    of that day (the last value seen for a day is kept, so a monitor run builds a day-by-day table)."""
+    m = (state.get("daily") or {}).get("mischief") or {}
+    day = state.get("day")
+    tried, caught = _num(m.get("tried")), _num(m.get("caught"))
+    if not isinstance(day, int) or tried is None or caught is None:
+        return
+    days = memo.setdefault("mischiefByDay", {})
+    row = days.setdefault(day, {"triedStart": tried, "caughtStart": caught})
+    if tried < row["triedStart"] or caught < row["caughtStart"]:
+        row.update(triedStart=tried, caughtStart=caught)  # counters were reset (a new window)
+    d_tried, d_caught = tried - row["triedStart"], caught - row["caughtStart"]
+    row.update(today=_num(m.get("today")), perDay=_num(m.get("perDay")), tried=d_tried, caught=d_caught,
+               caughtShare=round(d_caught / d_tried, 3) if d_tried else None,
+               capReached=bool(m.get("perDay")) and (_num(m.get("today")) or 0) >= (_num(m.get("perDay")) or 0))
+    memo["mischiefDays"] = {d: {k: v for k, v in r.items() if not k.endswith("Start")} for d, r in sorted(days.items())[-7:]}
+
+
+def tax_cliff(state: dict, policies: list[dict] | None) -> dict | None:
+    """A nation tax rise in force is about to end with no other tax rise proposed or in force to follow it.
+
+    `gov.taxPerDay`/`runwayDays` include a `tax_delta` policy while it runs (e.g. pol-7, +2 points until day 37);
+    when it lapses the deficit jumps back. Warn TAX_CLIFF_DAYS before its `endsDay` so the Government can renew it."""
+    day = state.get("day")
+    if not policies or not isinstance(day, int):
+        return None
+    def raises_tax(p):  # noqa: E306
+        return p.get("lever") == "tax_delta" and p.get("scope") == "nation" and \
+            (_num((p.get("params") or {}).get("points")) or 0) > 0
+    live = [p for p in policies if raises_tax(p) and p.get("status") == "active" and isinstance(p.get("endsDay"), int)]
+    for p in live:
+        left = p["endsDay"] - day
+        if not 0 <= left <= TAX_CLIFF_DAYS:
+            continue
+        after = [q for q in policies if raises_tax(q) and q is not p and (q.get("status") == "proposed" or (
+            q.get("status") == "active" and isinstance(q.get("endsDay"), int) and q["endsDay"] > p["endsDay"]))]
+        if after:
+            continue
+        gov = state.get("gov") or {}
+        return _alarm("pemerintah:tax-cliff", "pemerintah",
+                      f"{p.get('id')} (+{(p.get('params') or {}).get('points')} tax points, group "
+                      f"{(p.get('params') or {}).get('group')}) ends on day {p['endsDay']} ({left} day(s) left) with no "
+                      f"tax policy to follow; runway now {gov.get('runwayDays')} days at net {gov.get('netPerDay')}/day "
+                      f"includes it")
+    return None
 
 
 def court_load(state: dict, trials_by_day: dict | None) -> dict | None:
@@ -476,7 +529,8 @@ def ledger_alarm(dup: dict) -> dict | None:
 
 # ---------------------------------------------------------------- all together
 def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo: dict, now: float | None = None,
-             ubi_entries: list[dict] | None = None, trials_by_day: dict | None = None) -> dict:
+             ubi_entries: list[dict] | None = None, trials_by_day: dict | None = None,
+             policies: list[dict] | None = None) -> dict:
     now = time.time() if now is None else now
     alarms: list[dict] = []
     rep = street_repeats(state)
@@ -497,8 +551,11 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
         alarms.append(a)
     if a := court_load(state, trials_by_day):
         alarms.append(a)
+    if a := tax_cliff(state, policies):
+        alarms.append(a)
     if trials_by_day and isinstance(state.get("day"), int):
         memo["mischiefView"]["criminalTrialsYesterday"] = trials_by_day.get(state["day"] - 1, 0)
+    _mischief_by_day(state, memo)
     alarms += llm_errors(state, memo)
     dup = ledger_duplicates(ledger_by_kind) if ledger_by_kind is not None else None
     if dup and (a := ledger_alarm(dup)):
@@ -509,5 +566,5 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     return {"alarms": alarms, "opened": [k for k in keys if k not in before], "closed": sorted(before - set(keys)),
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
             "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"),
-            "mischief": memo.get("mischiefView"), "today": memo.get("today"),
+            "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}

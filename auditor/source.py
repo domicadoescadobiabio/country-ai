@@ -112,6 +112,10 @@ class ApiSource:
                 return
             after = entries[-1]["id"]
 
+    def policies(self) -> list[dict]:
+        body = self.get("/api/policies")
+        return body if isinstance(body, list) else []
+
     def health(self) -> dict:
         return self.get("/api/health") or {}
 
