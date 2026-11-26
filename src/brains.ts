@@ -135,6 +135,10 @@ const TIER_CAP = { leader: 1, official: 0.4, citizen: 0.35 };
 export function budgetState(ctx) {
   const { S } = ctx;
   const B = (S.thinkBudget ||= {});
+  // the finished day is kept as B.last (published as budget.yesterday) so a monitor can still read its spend and its
+  // refusals after the reset (ticket #1242)
+  const r4 = v => Math.round((Number(v) || 0) * 10000) / 10000;
+  if (B.day !== S.day && B.day != null) B.last = { day: B.day, spent: r4(B.spent), leader: r4(B.leader), official: r4(B.official), citizen: r4(B.citizen), calls: { ...B.calls }, denied: { ...B.denied } };
   if (B.day !== S.day) Object.assign(B, { day: S.day, spent: 0, leader: 0, official: 0, citizen: 0, calls: { leader: 0, official: 0, citizen: 0 }, denied: { leader: 0, official: 0, citizen: 0 } });
   B.daily = ctx.cfg?.dailyBudgetUsd ?? 25;
   return B;

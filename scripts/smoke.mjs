@@ -145,7 +145,7 @@ try {
       const port = await freePort();
       const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: RD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REPUBLIC_TZ: 'America/New_York' } });
       const B = `http://127.0.0.1:${port}`;
-      for (let i = 0; i < 100; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
       return { ch, B };
     };
     const changes = async B => { for (let i = 0; i < 40; i++) { const l = await (await fetch(B + '/api/ledger?kind=clock_change&limit=50')).json(); if (l.entries.length) return l.entries; await wait(250); } return []; };
@@ -165,7 +165,8 @@ try {
   }
 
   startServer(); // now, not earlier: see startServer
-  for (let i = 0; i < 50; i++) { try { await get('/api/health'); break; } catch { await wait(100); } }
+  // up to 30 s: on a busy machine (other test suites running) the boot can take longer than 5 s (Security #1254)
+  for (let i = 0; i < 300; i++) { try { await get('/api/health'); break; } catch { await wait(100); } }
   const s0 = await get('/api/state'); // the first look, before anything else asks the server for time
   // Republic News on SSE: a stream open from the start collects every 'news' event of the run (checked further down)
   const newsEvents = [];

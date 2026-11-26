@@ -92,6 +92,7 @@ try {
   check('a free-only thought never calls an agent\'s hosted brain or fills a remote inbox', th.text === null && th.engine === 'offline' && tr.engine === 'offline' && remote.inbox.length === 0, JSON.stringify({ th, tr, inbox: remote.inbox.length }));
   // --- the school's teachers: teach() mixes providers by TRAIN_TEACHER_MIX, has its own paced budget inside the day's total
   check('/api/state publishes budget.train (spent, calls per provider, denied)', s.budget?.train && typeof s.budget.train.spent === 'number' && 'claude' in (s.budget.train.calls || {}) && 'openrouter' in s.budget.train.calls && typeof s.budget.train.denied === 'number', JSON.stringify(s.budget?.train));
+  check('/api/state publishes budget.yesterday (null until a day has finished, #1242)', s.budget && 'yesterday' in s.budget && (s.budget.yesterday === null || typeof s.budget.yesterday.day === 'number'), JSON.stringify(s.budget?.yesterday));
   process.env.ANTHROPIC_BASE_URL = MOCK; // the SDK in this process talks to the same mock
   const { teach, trainBudgetState, budgetState, workerPull, localStatus, saveExample, parseTeacherMix, _resetLocal, trainPaceView, teachRoomNow, questionHash, claudeTotal, behaviorWanted, distillBehavior } = await import('../src/brains.ts');
   const { makeLLM } = await import('../src/llm.ts');
@@ -150,6 +151,17 @@ try {
   check('teach: TRAIN_TEACHER_MIX splits dollars, not calls (90/10 -> ~10% of the dollars to Claude, ~5% of the calls)', dollarShare > 0.08 && dollarShare < 0.12 && callShare < 0.07 && Math.abs(by3.openrouter + by3.claude - T3.spent) < 1e-9, JSON.stringify({ by3, k3, dollarShare, callShare }));
   check('teach: spending stops at the paced allowance (TRAIN_BUDGET_USD x 0.5), OpenRouter over its floor', T3.spent <= 0.1 + 1e-9 && by3.openrouter >= 0.075 && T3.denied >= 1, JSON.stringify({ spent: T3.spent, by3, n3 }));
   check('teach: the leader / official / citizen shares never pay for the teachers', budgetState(c3).spent === 0 && budgetState(c3).leader === 0 && T3.spent > 0);
+  {
+    // the finished day survives the reset as budget.yesterday (ticket #1242)
+    const yc = { S: { day: 12 }, cfg: { dailyBudgetUsd: 25 } };
+    const B0 = budgetState(yc); const noLast = B0.last === undefined;
+    Object.assign(B0, { spent: 1.234567, leader: 1.2, official: 0.034567, citizen: 0 }); B0.calls.leader = 9; B0.denied.leader = 4; B0.denied.official = 2;
+    yc.S.day = 13; const B1 = budgetState(yc);
+    const y = B1.last;
+    check('budget: the finished day is kept as yesterday (day, spend per tier, calls, denied) after the daily reset, today starts at zero (ticket #1242)',
+      noLast && y?.day === 12 && y.spent === 1.2346 && y.leader === 1.2 && y.official === 0.0346 && y.calls.leader === 9 && y.denied.leader === 4 && y.denied.official === 2 && B1.day === 13 && B1.spent === 0 && B1.denied.leader === 0 && budgetState(yc).last.day === 12,
+      JSON.stringify({ y, B1 }));
+  }
   // both teachers move through the day together (owner, 19 Nov: Claude no longer waits for OpenRouter's floor); the
   // floor stays safe because Claude is capped at (budget - floor) x pace (0.05 x 0.5 = 0.025)
   const c3b = tctx({ trainMix: 'claude:100', trainBudgetUsd: 0.2, trainOrMinUsd: 0.15 }, half);
