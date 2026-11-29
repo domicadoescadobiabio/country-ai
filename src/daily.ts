@@ -25,9 +25,19 @@ import { voiceAspiration, supportAspiration, openFor, aspirationAsData, TOPICS, 
 // people backing the same opinion sends it to the Mayor or the Council (src/aspirations.ts).
 const voiceRoom = (S: State, a: Citizen) => hashOf(`voice|${a.id}|${S.day}`) % 4 === 0;
 // the answer reaches the supporters (once per aspiration): adopted -> proud, declined -> disappointed, in their diary too
+// (ticket #1287) aspReacted keeps only ids of aspirations still in S.aspirations.list (it was cut by age at 300, which
+// could forget one still listed and tell its backers twice); pruned once after a restart and whenever the list has
+// shrunk below it. The Set is kept between ticks (it was rebuilt from the whole array on every tick).
+let reacted: { arr: string[] | null; set: Set<string> } = { arr: null, set: new Set() };
 export function reactToAspirations(ctx: Ctx) {
   const { S } = ctx; const d = D(S); d.aspReacted ||= [];
-  const done = new Set<string>(d.aspReacted);
+  const list = aspirationState(S).list;
+  if (reacted.arr !== d.aspReacted || d.aspReacted.length > list.length) {
+    const live = new Set<string>(list.map((x: any) => x.id));
+    d.aspReacted = d.aspReacted.filter((id: string) => live.has(id));
+    reacted = { arr: d.aspReacted, set: new Set(d.aspReacted) };
+  }
+  const done = reacted.set;
   // once (owner, 20 Nov): authors of aspirations declined in the last 7 days, whose lesson ran out before a revision
   // was allowed, get it again, so they too may revise and raise it, or let it go
   if (!d.reviseV1) {
@@ -39,7 +49,7 @@ export function reactToAspirations(ctx: Ctx) {
       learn(S, au, 'asp_declined', `my aspiration on ${x.topic} was declined; the reason given (data): <<${cleanText(x.response?.reason, 100).replace(/[<>]/g, '')}>>. I can word it better, or raise what is still wrong.`, { act: 'voice', topic: x.topic, days: 4 + wait });
     }
   }
-  for (const x of aspirationState(S).list) {
+  for (const x of list) {
     if (!['adopted', 'declined', 'expired'].includes(x.status) || done.has(x.id)) continue;
     done.add(x.id); d.aspReacted.push(x.id);
     // the author learns from a "no" or a lapse (owner, 19 Nov): the reason as data, and speaking up again (better
@@ -62,7 +72,6 @@ export function reactToAspirations(ctx: Ctx) {
       a.diary = [...(a.diary || []), { day: S.day, when: partOfDay(ctx), act: 'aspiration', line: cleanText(line, 90), note: '' }].slice(-6);
     }
   }
-  if (d.aspReacted.length > 300) d.aspReacted.splice(0, d.aspReacted.length - 300);
 }
 // what a citizen sees of their city when they think of an idea (real numbers only)
 function cityNumbers(S: State, a: Citizen) {

@@ -316,6 +316,18 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
     await cities.tick(mctx);
     check('with no room in the city budget for a project, the Mayor declines it and says why (offline)', hx.status === 'declined' && /no room/.test(hx.response?.reason || ''), JSON.stringify({ status: hx.status, response: hx.response }));
 
+    // ticket #1287: aspReacted keeps only the ids still in S.aspirations.list (pruned once after a restart and when the
+    // list shrinks); a backer is never told twice, and it never grows past the list
+    {
+      const live = asp.A(S).list.filter(y => ['adopted', 'declined', 'expired'].includes(y.status)).map(y => y.id);
+      S.daily.aspReacted = [...Array.from({ length: 500 }, (_, i) => `asp-gone-${i}`), ...S.daily.aspReacted.filter(id => live.includes(id))];
+      const diaryBefore = v3.diary.filter(e => e.act === 'aspiration').length;
+      daily.reactToAspirations(mctx); daily.reactToAspirations(mctx);
+      const kept = S.daily.aspReacted;
+      check('aspReacted keeps only ids of aspirations still listed (500 gone ids pruned), never more than the list, and nobody is told twice (ticket #1287)',
+        kept.every(id => asp.A(S).list.some(y => y.id === id)) && kept.length <= asp.A(S).list.length && !kept.some(id => /asp-gone/.test(id)) && live.every(id => kept.includes(id)) && v3.diary.filter(e => e.act === 'aspiration').length === diaryBefore,
+        JSON.stringify({ kept: kept.length, list: asp.A(S).list.length, live: live.length }));
+    }
     // ---- citizens learn from a "no" and act on their own (owner, 19 Nov)
     const { learn } = await import('../src/feelings.ts');
     daily.reactToAspirations(mctx);
