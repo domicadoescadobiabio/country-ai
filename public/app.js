@@ -586,7 +586,9 @@ const PANELS = {
   },
   laws() {
     const out = [];
-    for (const b of (st.bills || []).filter(x => ['timelock', 'referendum'].includes(x.stage))) out.push(h('div', { class: 'card' }, h('h4', { text: `Bill #${b.id} · ${STAGE[b.stage]}` }), h('p', { text: `${b.title}${b.effectiveDay ? ` · effective day ${b.effectiveDay}` : ''} · petition ${(b.petition || []).length} signature(s)` })));
+    // the server sends only the count now (b.petitionCount, ticket #1299); an older server sent the signers' list
+    const signed = b => (Number.isFinite(Number(b.petitionCount)) ? Number(b.petitionCount) : Array.isArray(b.petition) ? b.petition.length : 0);
+    for (const b of (st.bills || []).filter(x => ['timelock', 'referendum'].includes(x.stage))) out.push(h('div', { class: 'card' }, h('h4', { text: `Bill #${b.id} · ${STAGE[b.stage]}` }), h('p', { text: `${b.title}${b.effectiveDay ? ` · effective day ${b.effectiveDay}` : ''} · petition ${signed(b).toLocaleString('en')} signature${signed(b) === 1 ? '' : 's'}` })));
     const live = (st.bills || []).find(b => ['debate', 'vote', 'president', 'override'].includes(b.stage));
     if (live) {
       const card = h('div', { class: 'card' }, h('h4', { text: `Bill #${live.id} · ${STAGE[live.stage]}` }), h('p', { text: live.title }));
