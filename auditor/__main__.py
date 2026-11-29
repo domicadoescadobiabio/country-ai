@@ -47,7 +47,7 @@ def cmd_recount(a) -> int:
 
 
 def cmd_check(a) -> int:
-    res = invariants.run_all(ApiSource(a.url).state())
+    res = invariants.run_all(ApiSource(a.url).state_with_holders())
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["ok"] else 2
 

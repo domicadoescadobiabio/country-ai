@@ -112,6 +112,24 @@ class ApiSource:
                 return
             after = entries[-1]["id"]
 
+    def citizen(self, cid: str) -> dict | None:
+        """One citizen from /api/citizens/<id> (None when the server has no such citizen)."""
+        if not cid or len(cid) > 40 or not all(ch.isalnum() or ch == "-" for ch in cid):
+            return None
+        body = self.get(f"/api/citizens/{urllib.parse.quote(cid)}")
+        return (body or {}).get("citizen")
+
+    def state_with_holders(self) -> dict:
+        """`/api/state` lists only the notable citizens; add every seat holder it leaves out, so the
+        invariants judge holders from their own record instead of calling them "not a citizen"."""
+        st = self.state()
+        listed = {a.get("id") for a in st.get("citizens") or []}
+        missing = sorted({i for ids in (st.get("seats") or {}).values() for i in ids or [] if i not in listed})
+        extra = [c for c in (self.citizen(i) for i in missing) if c]
+        if extra:
+            st = {**st, "citizens": [*(st.get("citizens") or []), *extra]}
+        return st
+
     def policies(self) -> list[dict]:
         body = self.get("/api/policies")
         return body if isinstance(body, list) else []

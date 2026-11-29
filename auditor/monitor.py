@@ -87,7 +87,12 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
         {k: d.get(k) for k in ("id", "day", "agentId", "role", "type", "title", "chosen", "reason", "engine", "outcome")}
         for d in new_decisions[-12:]
     ]
-    obs["invariants"] = run_all(st)
+    try:
+        full = src.state_with_holders()  # the state lists only notable citizens; add the seat holders it omits
+    except Exception as exc:
+        obs["holdersError"] = str(exc)
+        full = st
+    obs["invariants"] = run_all(full)
     health = None
     try:
         health = src.health()
