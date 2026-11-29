@@ -755,6 +755,23 @@ try {
   const dbad = await fetch(BASE + "/api/decisions?type=x'%20OR%201=1");
   const dbad2 = await fetch(BASE + '/api/decisions?agent=../../etc');
   check('/api/decisions rejects a malformed type or agent', dbad.status === 400 && dbad2.status === 400, `${dbad.status} ${dbad2.status}`);
+  // #1315: every seat holder is listed in /api/state.citizens; with more than 600 detainees, candidates and examinees
+  // the seat holders still come first (pure check on 725 picks, then the live server)
+  {
+    const { pickNotable } = await import('../src/util.ts');
+    const many = Array.from({ length: 720 }, (_, i) => ({ id: `d${i}`, status: 'detained', wallet: i }));
+    const synth = { citizens: [...many, { id: 'free1', status: 'free', wallet: 1 }, { id: 'j1', status: 'free', office: 'judge', wallet: 0 }, { id: 'c1', status: 'free', wallet: 0 }, { id: 'pres', status: 'detained', wallet: 0 }, { id: 'nobody', status: 'free', wallet: -5 }],
+      seats: { president: ['pres'], judge: ['j1'], council: 'c1', police: [] }, elections: { list: [{ stage: 'voting', candidates: [{ id: 'free1' }] }] }, academy: { rooms: [] } };
+    const picked = pickNotable(synth, 600), ids = picked.map(a => a.id);
+    check('pickNotable: every seat holder and office holder comes first and is kept under the cap of 600, even with 720 detainees ahead of them in population order',
+      picked.length === 600 && ['pres', 'j1', 'c1'].every(id => ids.includes(id)) && ids.slice(0, 3).sort().join() === 'c1,j1,pres' && !ids.includes('nobody') && new Set(ids).size === ids.length,
+      JSON.stringify({ n: picked.length, head: ids.slice(0, 5) }));
+    const st = await get('/api/state');
+    const listed = new Set((st.citizens || []).map(a => a.id));
+    const seatIds = Object.values(st.seats || {}).flatMap(v => Array.isArray(v) ? v : v ? [v] : []);
+    const missing = seatIds.filter(id => !listed.has(id));
+    check('/api/state.citizens lists every seat holder (all ids in seats)', seatIds.length > 0 && missing.length === 0, JSON.stringify({ seats: seatIds.length, missing: missing.slice(0, 10) }));
+  }
   // #1298: an election that left the list of the newest 60 still answers from the ballot archive and the ledger
   {
     const listed = new Set((await get('/api/state')).elections?.list?.map(e => e.id) || (await get('/api/elections')).elections.map(e => e.id));
@@ -766,6 +783,21 @@ try {
     check('an election no longer in the state list is still served from the archive (archived: true, its anonymised ballots, the ledger result); a never-archived one is 404',
       okAll && (gone.length === 0 || answers.some(a => a.status === 200)) && (await fetch(BASE + '/api/elections/999999')).status === 404,
       JSON.stringify({ gone, answers: answers.map(a => [a.id, a.status, a.body?.election?.ballots]) }));
+    // Security #1327: the parsed archive is cached (the same answer, the second read a cache hit), and recount reads
+    // count against the archive limit per IP (61st in a minute: 429)
+    const allIds = results.map(r => r.data?.election).filter(Number.isInteger);
+    let probe = null;
+    for (const id of allIds) { const r = await fetch(`${BASE}/api/elections/${id}`); if (r.headers.get('x-cache')) { probe = { id, first: r.headers.get('x-cache'), body: await r.text() }; break; } }
+    let second = null;
+    if (probe) { const r2 = await fetch(`${BASE}/api/elections/${probe.id}`); second = { cache: r2.headers.get('x-cache'), body: await r2.text() }; }
+    const sameBallots = probe && second && JSON.stringify(JSON.parse(probe.body).anonymisedBallots) === JSON.stringify(JSON.parse(second.body).anonymisedBallots);
+    check('election archive reads: a ballot archive read from the database is cached (first a miss, then a hit, the same ballots)',
+      probe && probe.first === 'miss' && second.cache === 'hit' && sameBallots && Array.isArray(JSON.parse(second.body).anonymisedBallots),
+      JSON.stringify({ probe: probe && { id: probe.id, first: probe.first }, second: second?.cache, ids: allIds.length }));
+    const eb = []; for (let i = 0; i < 61; i++) eb.push(await fetch(BASE + '/api/elections/999999', { headers: { 'x-forwarded-for': '203.0.113.77' } }));
+    check('election archive reads: counted with the archive reads, the 61st in a minute from one IP is 429 with retry-after (a local caller is not limited)',
+      eb.slice(0, 60).every(r => r.status === 404) && eb[60].status === 429 && Number(eb[60].headers.get('retry-after')) > 0 && (await fetch(BASE + '/api/elections/999999')).status === 404,
+      JSON.stringify(eb.slice(-2).map(r => r.status)));
   }
 
   // the switch on a real server with real days: once on the ledger, the day kept, nothing recorded again after a restart

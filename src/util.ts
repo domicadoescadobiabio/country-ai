@@ -14,6 +14,24 @@ export function loadDotEnv(file: string) {
 // the server also fingerprints its own engine: server.mjs, src/ and db/, files sorted by path, line endings
 // normalised (a Windows checkout and the upload hash the same). Anyone can compute it from a checkout:
 //   node -e "import('./src/util.ts').then(m => console.log(m.codeHash('.')))"
+// The citizens /api/state lists in full (at most max). Every seat holder (all ids in S.seats, a list or one id per
+// office) and every office holder comes first, so the cap never drops the President or a judge however many
+// detainees, candidates or examinees there are (Security #1315: the President fell out once those passed 600 in
+// population order). Then founders, the detained, own brains, running candidates, examinees and the 20 richest.
+export function pickNotable(S: any, max = 600): any[] {
+  const citizens: any[] = Array.isArray(S?.citizens) ? S.citizens : [];
+  const seated = new Set(Object.values(S?.seats || {}).flatMap((v: any) => Array.isArray(v) ? v : v ? [v] : []).map(String));
+  const running = new Set((S?.elections?.list || []).filter((e: any) => !['done', 'failed'].includes(e.stage)).flatMap((e: any) => (e.candidates || []).map((c: any) => c.id)));
+  const examinees = new Set((S?.academy?.rooms || []).map((r: any) => r.agentId));
+  const first = new Set<any>(), rest = new Set<any>();
+  for (const a of citizens) {
+    if (seated.has(a.id) || a.office) first.add(a);
+    else if (a.origin === 'founder' || a.status !== 'free' || a.brain || running.has(a.id) || examinees.has(a.id)) rest.add(a);
+  }
+  for (const a of citizens.slice().sort((x, y) => (y.wallet || 0) - (x.wallet || 0)).slice(0, 20)) if (!first.has(a)) rest.add(a); // the richest
+  return [...first, ...rest].slice(0, Math.max(max, first.size));
+}
+
 export function codeHash(root: string): string {
   const files: string[] = [];
   const walk = (rel: string) => {

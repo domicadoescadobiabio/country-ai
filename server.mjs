@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts } from './src/util.ts';
+import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
@@ -452,13 +452,10 @@ function publicCitizen(a) {
     // (a.mischief, a.lifeLessons, a.skipVoteDay stay out: this list names every public field)
     goal: goalView(a), reputation: reputationOf(a), resisted: a.resisted || 0, goalsDone: a.goalsDone || 0, occupation: occupationOf(a), job: jobView(a) };
 }
-function notableCitizens() {
-  const running = new Set((S.elections?.list || []).filter(e => !['done', 'failed'].includes(e.stage)).flatMap(e => e.candidates.map(c => c.id)));
-  const pick = new Set();
-  for (const a of S.citizens) if (a.origin === 'founder' || a.office || a.status !== 'free' || a.brain || running.has(a.id) || (S.academy.rooms || []).some(r => r.agentId === a.id)) pick.add(a);
-  for (const a of S.citizens.slice().sort((x, y) => y.wallet - x.wallet).slice(0, 20)) pick.add(a); // the richest
-  return [...pick].slice(0, 600);
-}
+// The citizens /api/state lists in full (at most NOTABLE_MAX). Every seat holder (all ids in S.seats) and every office
+// holder comes first, so the cap never drops the President or a judge however many detainees, candidates or
+// examinees there are (Security #1315: the President fell out once those passed 600 in population order).
+function notableCitizens() { return pickNotable(S, 600); }
 let popCache = null;
 function populationSummary() {
   if (popCache && Date.now() - popCache.at < 15000) return popCache.v;
@@ -837,6 +834,23 @@ function archiveLimited(req, res) {
   return true;
 }
 
+// The last few ballot archives read from the database (an archive never changes once written): parsed once and
+// kept BALLOT_CACHE_N = 3 at a time for 5 minutes, with the finished response body of an election that left the
+// list, so repeated requests for a multi-MB archive do not parse and stringify it again (Security #1327).
+const BALLOT_CACHE_N = 3, BALLOT_CACHE_MS = 300000;
+const ballotCache = new Map();
+function cachedBallots(id) {
+  const now = Date.now(), hit = ballotCache.get(id);
+  if (hit && now - hit.at < BALLOT_CACHE_MS) { ballotCache.delete(id); ballotCache.set(id, hit); return { ...hit, cached: true }; }
+  ballotCache.delete(id);
+  const rec = store.ballotsRecord?.(id) || null;
+  if (!rec) return null; // nothing archived (yet): not cached, an election may be archived at certification
+  const v = { at: now, rec, body: null };
+  ballotCache.set(id, v);
+  while (ballotCache.size > BALLOT_CACHE_N) ballotCache.delete(ballotCache.keys().next().value);
+  return { ...v, cached: false };
+}
+
 function clientIp(req) {
   // last hop is the one our proxy (Railway) appended; earlier entries are client-controlled
   return req.headers['x-forwarded-for']?.split(',').pop().trim() || req.socket.remoteAddress || '';
@@ -1144,21 +1158,30 @@ const server = http.createServer(async (req, res) => {
     }
     const em = req.method === 'GET' && p.match(/^\/api\/elections\/(\d{1,6})$/);
     if (em) {
+      // a recount read can be several MB: counted with the other archive reads (Security #1327)
+      if (archiveLimited(req, res)) return;
       const id = Number(em[1]);
       const e = (S.elections?.list || []).find(x => x.id === id);
       if (!e) {
         // an election that has left the state's list (the newest 60 are kept): its anonymised ballots stay in the
         // archive table and its result on the ledger, so it can still be recounted (#1298)
-        const rec = store.ballotsRecord?.(id);
-        if (!rec) return send(res, 404, { error: 'no such election' });
+        const c = cachedBallots(id);
+        if (!c) return send(res, 404, { error: 'no such election' });
+        res.setHeader('x-cache', c.cached && c.body ? 'hit' : 'miss');
+        if (c.cached && c.body) return send(res, 200, c.body);
+        const rec = c.rec;
         const led = store.ledgerFind?.('election_result', { election: id });
         const d = led?.data || {};
-        return send(res, 200, { election: { id, archived: true, office: d.office ?? null, city: d.city ?? null, kind: d.kind ?? null, winners: d.winners ?? null, outcome: d.outcome ?? null,
+        const body = JSON.stringify({ election: { id, archived: true, office: d.office ?? null, city: d.city ?? null, kind: d.kind ?? null, winners: d.winners ?? null, outcome: d.outcome ?? null,
           digest: rec.digest || d.digest || null, ballots: Array.isArray(rec.ballots) ? rec.ballots.length : 0, metrics: d.metrics ?? null, ledgerSeq: led?.seq ?? null, day: led?.day ?? null },
           anonymisedBallots: rec.ballots });
+        const slot = ballotCache.get(id); if (slot) slot.body = body; // the answer for a gone election never changes
+        return send(res, 200, body);
       }
       // anonymised ballots (sorted, no voter ids) so anyone can recount; never the secret ballot box
-      return send(res, 200, { election: publicElection(S, e), anonymisedBallots: e.result?.anonymisedBallots || store.ballotsOf(e.id) || null });
+      let ballots = e.result?.anonymisedBallots || null;
+      if (!ballots) { const c = cachedBallots(e.id); if (c) { res.setHeader('x-cache', c.cached ? 'hit' : 'miss'); ballots = c.rec.ballots; } }
+      return send(res, 200, { election: publicElection(S, e), anonymisedBallots: ballots });
     }
     if (req.method === 'GET' && p === '/api/ledger/verify') {
       if (!verifyCache || Date.now() - verifyCache.at > 10000) verifyCache = { at: Date.now(), result: store.verify() };
