@@ -440,23 +440,32 @@ function enactValue(ctx: Ctx, bill: any, type: any, how: string) {
   ctx.record?.('law', 'council', { bill: bill.id, title: bill.title, type: bill.type, from: bill.from, value: bill.value, how, votes: bill.votes });
 }
 
+// a petition's signatures (ticket #1288): the ids are kept only while the timelock runs (one signature per citizen);
+// once it is decided only the count stays on the bill (old bills are converted on the next tick)
+const petitionCount = (b: any) => (Array.isArray(b.petition) ? b.petition.length : 0) || b.petitionCount || 0;
+function closePetition(b: any) { if (Array.isArray(b.petition)) { b.petitionCount = b.petition.length; delete b.petition; } }
 function timelockTick(ctx: Ctx) {
   const { S } = ctx;
+  for (const b of S.bills) if (b.stage !== 'timelock' && Array.isArray(b.petition)) closePetition(b);
   for (const bill of S.bills.filter(b => b.stage === 'timelock')) {
     const type = typeOf(S, bill);
     if (!type) continue;
+    bill.petition ||= [];
+    const signed = new Set(bill.petition);
     // citizens who strongly dislike the change sign (offline: distance from their own ideal grows a lot)
     for (const a of S.citizens) {
-      if (a.status !== 'free' || bill.petition.includes(a.id) || a.brain) continue;
+      if (a.status !== 'free' || signed.has(a.id) || a.brain) continue;
       const ideal = type.ideal(a); const worse = Math.abs(bill.value - ideal) - Math.abs(bill.from - ideal);
-      if (worse > Math.abs(bill.value - bill.from) * 0.8 && chance(0.5)) bill.petition.push(a.id);
+      if (worse > Math.abs(bill.value - bill.from) * 0.8 && chance(0.5)) { bill.petition.push(a.id); signed.add(a.id); }
     }
     if (S.day < bill.effectiveDay) continue;
     const need = Math.max(3, Math.ceil(S.citizens.length * PETITION_SHARE));
-    if (bill.petition.length >= need) {
+    const signatures = bill.petition.length;
+    closePetition(bill);
+    if (signatures >= need) {
       bill.stage = 'referendum';
-      ctx.say('parliament', 'state', `${bill.petition.length} citizens petitioned against bill #${bill.id} (needed ${need}): it goes to a referendum.`, { kind: 'vote' });
-      ctx.record('petition', 'citizens', { bill: bill.id, signatures: bill.petition.length, needed: need });
+      ctx.say('parliament', 'state', `${signatures} citizens petitioned against bill #${bill.id} (needed ${need}): it goes to a referendum.`, { kind: 'vote' });
+      ctx.record('petition', 'citizens', { bill: bill.id, signatures, needed: need });
       import('./elections.ts').then(m => m.openVote(ctx, { kind: 'referendum', office: 'council', law: { id: bill.id, title: bill.title, type: bill.type, from: bill.from, value: bill.value, what: type.what, fromText: type.fmt(bill.from), toText: type.fmt(bill.value) } }));
     } else { bill.timelockDone = true; enact(ctx, bill, bill.how); }
   }
@@ -534,5 +543,6 @@ export const institution = {
   fresh: () => ({ bills: [], laws: [] }),
   tick: councilTick,
   stats: S => ({ laws: S.laws.length }),
-  publicState: S => ({ bills: S.bills.slice(-20), laws: S.laws.slice(-60) }),
+  // (a petition is shown as its count, never the list of who signed: smaller, and no one's signature is public)
+  publicState: S => ({ bills: S.bills.slice(-20).map(b => { const { petition, ...rest } = b; return { ...rest, petitionCount: petitionCount(b) }; }), laws: S.laws.slice(-60) }),
 };

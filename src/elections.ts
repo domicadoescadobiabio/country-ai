@@ -36,6 +36,18 @@ const VOTE_SAMPLE = Math.max(4, Number(process.env.VOTE_SAMPLE) || 40);
 const PRESIDENT_TERM_LIMIT = 2;
 const SPREAD_SHARE = 0.2;
 const MIN_VOTING_MS = Number(process.env.ELECTION_MIN_VOTING_MS ?? 0); // tests: a real-time floor for remote voters
+// Size limits (ticket #1288: Council election #58 had 1,421 candidates, 10,000 ballots ranking hundreds of names, and the
+// state reached 450 MB). A ballot has room for MAX_CANDIDATES(seats) names, first come first served (4 a seat, at least
+// 10, at most 90: the count and the Audit Office recount stop at 100 rounds, so every seat is filled); a ballot ranks at
+// most BALLOT_MAX_PREFS of them (an optional preferential ballot, as in real STV systems).
+const envInt = (k: string, d: number, lo: number, hi: number) => { const v = Number(process.env[k]); return process.env[k] != null && process.env[k] !== '' && Number.isFinite(v) ? Math.round(clamp(v, lo, hi)) : d; };
+export const MAX_CANDIDATES = (seats: number) => envInt('ELECTION_MAX_CANDIDATES', clamp(Math.max(10, (seats || 1) * 4), 2, 90), 2, 90);
+export const BALLOT_MAX_PREFS = envInt('BALLOT_MAX_PREFS', 10, 3, 90);
+// once an election is final its voter-level data leaves the state (the anonymised ballots stay in the archive table
+// election_ballots for any recount); the list keeps every running election and the last FINAL_KEEP final ones
+export const FINAL_KEEP = envInt('ELECTIONS_FINAL_KEEP', 60, 10, 500);
+const CERTIFY_STUCK_DAYS = 3;
+const FINAL = ['done', 'failed', 'void'];
 
 const E = S => {
   S.elections ||= {};
@@ -118,7 +130,7 @@ function open(ctx, { office, seats, city = null, kind = 'regular', replaces = []
   const e = { id: ++el.seq, office, seats, city, kind, replaces, target, stage, stageDay: S.day, stageAt: Date.now(), openedDay: S.day, founding: S.day <= 2, candidates: candidates || [], ballots: {}, electorate: null, extensions: 0, result: null, excluded: YESNO.includes(kind) ? [] : el.excluded[key] || [] };
   if (!YESNO.includes(kind)) delete el.excluded[key];
   el.list.push(e);
-  if (el.list.length > 60) el.list.splice(0, el.list.length - 60);
+  // (the list is cut by sweepElections: every running election stays, plus the last FINAL_KEEP final ones)
   ctx.say('election', 'state', YESNO.includes(kind)
     ? `${kind === 'referendum' ? 'Referendum' : kind === 'impeachment' ? 'Impeachment vote' : 'Recall vote'} opened${target ? ` on ${ctx.agent(target)?.name}` : ''}. Every voter must vote yes or no.`
     : `Election #${e.id} opened: ${titleOf(e)}, ${seats} seat${seats > 1 ? 's' : ''}. Nominations are open for ${(S.day <= 2 ? FOUNDING_HOURS : HOURS).nomination} hours. Qualified citizens may run (deposit ${cai(DEPOSIT)}).`, { kind: 'law' });
@@ -198,6 +210,8 @@ export async function declare(ctx: Ctx, a: Citizen, electionId: number | string,
   const e = running(S).find(x => x.id === Number(electionId) && x.stage === 'nomination');
   if (!e) return { ok: false, error: 'no election with open nominations by that id' };
   if (e.candidates.some(c => c.id === a.id)) return { ok: false, error: 'already a candidate' };
+  const room = MAX_CANDIDATES(e.seats);
+  if (e.candidates.length >= room) return { ok: false, error: `the ballot is full: ${room} candidates for ${e.seats} seat${e.seats > 1 ? 's' : ''}` };
   const missing = candidacyCheck(S, a, e);
   if (missing.length) return { ok: false, error: 'not eligible to run', missing };
   let manifesto = manifestoIn;
@@ -331,7 +345,7 @@ export function castBallot(S: State, e: Election, voterId: string, b: any) {
   if (e.stage !== 'voting' || !inElectorate(e, voterId)) return { ok: false, error: 'not open for you' };
   const valid = YESNO.includes(e.kind) ? ['yes', 'no'] : e.candidates.map(c => c.id);
   if (b?.abstain) { e.ballots[voterId] = { abstain: true, ts: Date.now() }; return { ok: true }; }
-  const ranking = [...new Set((Array.isArray(b?.ranking) ? b.ranking : []).map(String).filter(id => valid.includes(id)))];
+  const ranking = [...new Set((Array.isArray(b?.ranking) ? b.ranking : []).map(String).filter(id => valid.includes(id)))].slice(0, BALLOT_MAX_PREFS);
   if (YESNO.includes(e.kind) && ranking.length !== 1) return { ok: false, error: 'answer exactly yes or no' };
   if (!ranking.length) return { ok: false, error: 'ranking must contain valid candidate ids' };
   e.ballots[voterId] = { ranking, ts: Date.now() };
@@ -438,6 +452,7 @@ function close(ctx: Ctx, e: Election) {
     for (const c of e.candidates) { const a = ctx.agent(c.id); if (a) a.wallet = round(a.wallet + c.deposit, 2); }
     ctx.say('election', 'state', `${titleOf(e)}: ${e.result.outcome}`, { kind: 'vote' });
     ctx.record('election_void', 'commission', { election: e.id, office: e.office, city: e.city, kind: e.kind, ballots: list.length, electorate: e.electorate.length });
+    trimElection(ctx, e);
     return;
   }
   const m = metrics(S, e, list);
@@ -515,6 +530,74 @@ function finish(ctx: Ctx, e: Election, winners: string[], detail: any, m: any, o
     outcome,
   });
   ctx.record('election_result', 'commission', { election: e.id, office: e.office, city: e.city, kind: e.kind, winners, outcome, digest, ballots: anon.length, metrics: m });
+  // counted: the ballot box and the electorate leave the state now; the anonymised list goes to the archive and stays
+  // in the state only while the Audit Office still has to recount it (certify); a failed count keeps the summary only
+  if (e.stage === 'failed') trimElection(ctx, e); else { shed(e); archive(ctx, e); }
+}
+
+// ---------------------------------------------------------------- keeping the state small (ticket #1288)
+// After the count no voter-by-voter data is needed in the live state: the sanctions, deposits, metrics and the
+// anonymised list are already taken. shed() keeps the counts (voted, electorateSize, sampleSize, noShowCount) and drops
+// the ballot box, the electorate, the thinking sample and the no-show list; archive() writes the anonymised ballots to
+// the archive table (/api/elections/<id> and the auditor's recount read them there). While an election waits for
+// certification its anonymised list stays in the state too (the Audit Office recounts from it); a final election
+// (done, failed, or stuck in certification past CERTIFY_STUCK_DAYS after its audit) keeps only the summary.
+function shed(e: Election) {
+  if (e.ballots && typeof e.ballots === 'object') { const n = Object.keys(e.ballots).length; if (n || e.voted == null) e.voted = n; }
+  e.ballots = {};
+  if (Array.isArray(e.electorate)) { e.electorateSize = e.electorate.length; e.electorate = null; }
+  if (Array.isArray(e.sample)) { e.sampleSize = e.sample.length; delete e.sample; }
+  if (Array.isArray(e.noShow)) { e.noShowCount = e.noShow.length; delete e.noShow; }
+  delete e.noShowReason; delete e.pendingIntents;
+}
+function archive(ctx: Ctx, e: Election) {
+  const r = e.result; if (!r || !Array.isArray(r.anonymisedBallots)) return !!r?.archived;
+  r.ballotCount = r.anonymisedBallots.length; r.hadValid = r.anonymisedBallots.some(b => b !== 'BLANK');
+  if (typeof ctx.archiveBallots !== 'function') return false;
+  if (!r.archived) { ctx.archiveBallots(e.id, r.digest, r.anonymisedBallots); r.archived = true; }
+  return true;
+}
+// rounds of a count kept short in a final election: the ten biggest tallies of each of the last 40 rounds
+function compactRounds(r: any) {
+  const rounds = r?.detail?.rounds; if (!Array.isArray(rounds)) return;
+  r.detail.rounds = rounds.slice(-40).map((x: any) => {
+    if (!x?.tally) return x;
+    const top = Object.entries(x.tally).sort((a: any, b: any) => b[1] - a[1]).slice(0, 10);
+    return { ...x, tally: Object.fromEntries(top), others: Math.max(0, Object.keys(x.tally).length - top.length) };
+  });
+  if (rounds.length > 40) r.detail.roundsTotal = rounds.length;
+}
+export function trimElection(ctx: Ctx, e: Election) {
+  shed(e);
+  if (archive(ctx, e) && e.result) delete e.result.anonymisedBallots;
+  compactRounds(e.result);
+  e.trimmed = true;
+}
+// every tick: final elections not yet trimmed (a Court annulment writes 'failed' directly), elections stuck in
+// certification long after their audit, and the list cut to the running ones plus the last FINAL_KEEP final ones
+export function sweepElections(ctx: Ctx) {
+  const { S } = ctx; const el = E(S);
+  for (const e of el.list) {
+    if (e.trimmed) continue;
+    if (FINAL.includes(e.stage) || (e.stage === 'certify' && e.audit && S.day - (e.stageDay ?? S.day) > CERTIFY_STUCK_DAYS)) trimElection(ctx, e);
+  }
+  const finals = el.list.filter(e => FINAL.includes(e.stage));
+  if (finals.length > FINAL_KEEP) { const drop = new Set(finals.slice(0, finals.length - FINAL_KEEP)); el.list = el.list.filter(e => !drop.has(e)); }
+}
+// once, at the first tick after this release: the same trim on the elections already in the state, on the record
+export function migrateElections(ctx: Ctx) {
+  const { S } = ctx; const el = E(S);
+  if (el.trimVersion >= 1) return null;
+  // (measured one election at a time: the whole list at once was 450 MB on production, past the memory limit)
+  const size = (x: any) => { try { return JSON.stringify(x).length; } catch { return 0; } };
+  const total = () => el.list.reduce((s: number, e: any) => s + size(e), 2);
+  const before = total(); let n = 0;
+  for (const e of el.list) { const was = e.trimmed; if (FINAL.includes(e.stage) || e.stage === 'certify') shed(e); if (FINAL.includes(e.stage)) { trimElection(ctx, e); if (!was) n++; } }
+  sweepElections(ctx);
+  const after = total();
+  el.trimVersion = 1;
+  ctx.record?.('elections_trimmed', 'commission', { elections: n, bytesBefore: before, bytesAfter: after, kept: el.list.length });
+  return { elections: n, bytesBefore: before, bytesAfter: after };
 }
 
 export const _certifyForTests = (ctx: Ctx, e: Election) => certify(ctx, e); // smoke-institutions: seating the winners
@@ -526,13 +609,7 @@ async function certify(ctx: Ctx, e: Election) {
   e.stage = 'done'; e.stageDay = S.day;
   // thousands of ballots leave the live state: the anonymised list goes to the archive (public at
   // /api/elections/<id>), the secret ballot box is emptied, only counts stay
-  if (e.result?.anonymisedBallots) {
-    e.result.ballotCount = e.result.anonymisedBallots.length;
-    e.result.hadValid = e.result.anonymisedBallots.some(b => b !== 'BLANK');
-    ctx.archiveBallots?.(e.id, e.result.digest, e.result.anonymisedBallots);
-    if (ctx.archiveBallots) delete e.result.anonymisedBallots;
-  }
-  e.voted = Object.keys(e.ballots || {}).length; e.ballots = {}; e.electorateSize = e.electorate?.length ?? 0; e.electorate = null;
+  trimElection(ctx, e);
   if (e.kind === 'recall' || e.kind === 'impeachment') {
     const t = ctx.agent(e.target);
     if (e.result.winners[0] === 'yes' && t?.office === e.office) {
@@ -633,7 +710,7 @@ async function advance(ctx: Ctx, e: Election) {
     }
     if (!e.candidates.length) {
       if (++e.extensions <= 3) { e.stageDay = S.day; e.stageAt = Date.now(); ctx.say('election', 'state', `No qualified candidate for ${titleOf(e)} yet: nominations extended by ${H.nomination} hours.`, { kind: 'term' }); return; }
-      e.stage = 'failed'; ctx.say('election', 'state', `${titleOf(e)}: no candidate after 3 extensions. The seat stays as it is until the next window.`, { kind: 'term' }); return;
+      e.stage = 'failed'; trimElection(ctx, e); ctx.say('election', 'state', `${titleOf(e)}: no candidate after 3 extensions. The seat stays as it is until the next window.`, { kind: 'term' }); return;
     }
     if (e.candidates.length <= e.seats) e.kind = 'confirm';
     next('campaign'); ctx.say('election', 'state', `Nominations closed for ${titleOf(e)}: ${e.candidates.map(c => ctx.agent(c.id)?.name).join(', ')}${e.kind === 'confirm' ? ' (uncontested: confirmation vote)' : ''}. Campaign for ${H.campaign} hours.`, { kind: 'vote' });
@@ -657,7 +734,7 @@ export function publicElection(S: State, e: Election) {
     candidates: e.candidates.map(c => ({ id: c.id, manifesto: c.manifesto, card: card(S, citizenById(S, c.id) || { id: c.id, name: c.id }, e.office) })),
     electorate: e.electorate?.length ?? e.electorateSize ?? null, voted: e.voted ?? Object.keys(e.ballots || {}).length,
     result: e.result && { winners: e.result.winners, outcome: e.result.outcome, metrics: e.result.metrics, digest: e.result.digest, rounds: e.result.detail?.rounds || null, spread: e.result.detail?.spread || null, sanctioned: e.result.sanctioned, excused: e.result.excused, ballots: e.result.ballotCount ?? e.result.anonymisedBallots?.length ?? 0, void: !!e.result.void },
-    sampled: e.sample?.length ?? null,
+    sampled: e.sample?.length ?? e.sampleSize ?? null,
   };
 }
 
@@ -677,8 +754,10 @@ export const institution = {
       for (const r of ['president', 'mayor']) for (const id of S.seats[r] || []) { const a = ctx.agent(id); if (a && a.termEnds == null) a.termEnds = S.day + LEAD + 2; }
       el.staggered = true;
     }
+    migrateElections(ctx); // once (trimVersion), on the record
     scheduler(ctx);
     for (const e of running(S)) await advance(ctx, e);
+    sweepElections(ctx);
   },
   stats: S => ({ elections: E(S).list.filter(e => e.stage === 'done').length }),
   publicState: S => ({ elections: E(S).list.slice(-12).map(e => publicElection(S, e)) }),
