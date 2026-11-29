@@ -11,6 +11,15 @@ CREATE TABLE IF NOT EXISTS state (
   saved_at  INTEGER NOT NULL
 );
 
+-- The large parts of that state: a top-level key whose JSON is 1 MB or more gets a row of its own, so the snapshot
+-- is never one giant string (V8 cannot build a string past ~512 MB). The state row keeps the small keys; on load a
+-- part fills in a key the row does not have.
+CREATE TABLE IF NOT EXISTS state_parts (
+  key       TEXT    PRIMARY KEY,
+  json      TEXT    NOT NULL,
+  saved_at  INTEGER NOT NULL
+);
+
 -- The national ledger. Append-only: every row carries the hash of the row before it,
 --   hash = sha256(prev || '|' || canonical_json({seq, ts, day, kind, actor, data}))
 -- so changing or removing any entry breaks every hash after it. The triggers below make the

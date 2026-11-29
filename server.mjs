@@ -123,8 +123,16 @@ let S = freshState();
 // the population seed is the founding instant: it must not move when the clock's anchor (foundedAt) is aligned
 S.seedAt ??= S.foundedAt;
 let dirty = false;
-function flush() { if (!dirty) return; dirty = false; store.saveState(S); }
+// a save never takes the process down: saveState logs what failed and returns false; then it is tried again
+function flush() {
+  if (!dirty) return; dirty = false;
+  let ok = false;
+  try { ok = store.saveState(S) !== false; } catch (e) { console.error('[state] save threw:', e?.message || e); }
+  if (!ok) dirty = true;
+}
 setInterval(flush, 4000).unref();
+// memory in use, numbers only (/api/health)
+function memView() { const m = process.memoryUsage(); return { heapUsedMB: Math.round(m.heapUsed / 1048576), rssMB: Math.round(m.rss / 1048576) }; }
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(); store.close(); } finally { process.exit(0); } });
 
 // ---------------------------------------------------------------- SSE
@@ -1013,7 +1021,7 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
-    if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true, day: S.day, build: BUILD, clock: clockView() });
+    if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true, day: S.day, build: BUILD, clock: clockView(), mem: memView() });
     if (p === '/api/worker/pull' || p === '/api/worker/answer') {
       // the local brain: only with WORKER_TOKEN, compared in constant time; without a token the door is closed
       const want = Buffer.from(CFG.workerToken || ''); const got = Buffer.from(String(req.headers['x-worker-token'] || ''));

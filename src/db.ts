@@ -37,9 +37,77 @@ function matchPairs(match): [string, string | number | boolean | null][] | null 
 const pageSize = limit => Math.min(500, Math.max(1, Math.floor(Number(limit)) || 100));
 export const entryHash = (prev, e) => crypto.createHash('sha256').update(prev + '|' + canon({ seq: e.seq, ts: e.ts, day: e.day, kind: e.kind, actor: e.actor, data: e.data })).digest('hex');
 
-export function openStore(dataDir: string) {
+// The state snapshot is written key by key (never as one string: V8 cannot build a string past ~512 MB, and one
+// runaway key used to take the whole save, and the process, down with it). A key of PART_MIN chars or more gets its
+// own row in state_parts; the rest share the state row. A key that cannot be written is logged and left out of this
+// save; the others are still saved, and saveState never throws.
+const PART_MIN = 1 << 20;
+const WARN_KEY = 64 << 20; // a single key this big is logged (at most once an hour per key)
+const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
+// what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
+function sizeHint(v): string {
+  try {
+    if (Array.isArray(v)) return `${v.length} items`;
+    if (v && typeof v === 'object') return `${Object.keys(v).length} keys`;
+    return typeof v;
+  } catch { return 'unknown'; }
+}
+const lastLog = new Map<string, number>();
+function logOnce(key: string, msg: string, everyMs = 3600000) {
+  const t = Date.now();
+  if (t - (lastLog.get(key) || 0) < everyMs) return;
+  lastLog.set(key, t); console.error(msg);
+}
+// a short fingerprint of a citizen's JSON: enough to know whether it changed, without a second copy of 10,000 strings
+const citHash = (j: string) => crypto.createHash('sha1').update(j).digest('base64').slice(0, 20);
+// split the state into the JSON of each top-level key (citizens apart); sizes sorted largest first
+export function stateParts(rest: Record<string, unknown>) {
+  const small: string[] = [], big: [string, string][] = [], failed: string[] = [], sizes: [string, number][] = [];
+  for (const k of Object.keys(rest)) {
+    let j: string | undefined;
+    try { j = JSON.stringify(rest[k]); } catch (e) {
+      failed.push(k);
+      logOnce(`fail:${k}`, `[state] key "${k}" could not be saved (${sizeHint(rest[k])}): ${(e as Error)?.message || e}; the other keys were saved`, 600000);
+      continue;
+    }
+    if (j === undefined) continue; // a function or undefined: JSON leaves it out, as before
+    sizes.push([k, j.length]);
+    if (j.length >= WARN_KEY) logOnce(`big:${k}`, `[state] key "${k}" is ${mb(j.length)} of JSON`);
+    if (j.length >= PART_MIN) big.push([k, j]); else small.push(JSON.stringify(k) + ':' + j);
+  }
+  sizes.sort((a, b) => b[1] - a[1]);
+  return { small, big, failed, sizes };
+}
+const topSizes = (sizes: [string, number][], n = 10) => sizes.slice(0, n).map(([k, l]) => `${k}=${mb(l)}`).join(', ');
+
+// The ledger of the JSON-file era (before node:sqlite) was kept inside the snapshot as __ledger and never copied into
+// the ledger table. Before it leaves the snapshot it is archived once to a file of its own; it leaves the snapshot only
+// when the file on disk holds every entry (same count, same hash of the last entry). Returns true when archived.
+const eraSummary = (L: any) => ({ n: Array.isArray(L) ? L.length : 0, last: Array.isArray(L) && L.length ? String(L[L.length - 1]?.hash ?? '') : '' });
+function archiveLedger(file: string, L: unknown, json: string): boolean {
+  const want = eraSummary(L);
+  const complete = (f: string) => { try { const s = eraSummary(JSON.parse(fs.readFileSync(f, 'utf8'))); return s.n === want.n && s.last === want.last; } catch { return false; } };
+  try {
+    if (fs.existsSync(file) && complete(file)) return true; // already archived: never written again
+    // a different file already there is never overwritten: this copy goes next to it
+    const target = fs.existsSync(file) ? file.replace(/\.json$/, '') + `.${Date.now()}.json` : file;
+    const tmp = target + '.tmp';
+    fs.writeFileSync(tmp, json);
+    fs.renameSync(tmp, target);
+    if (!complete(target)) { console.error(`[state] the JSON-era ledger archive ${path.basename(target)} reads back incomplete; the ledger stays in the snapshot`); return false; }
+    console.log(`[state] archived the JSON-era ledger (${want.n} entries) to ${path.basename(target)}`);
+    return true;
+  } catch (e) {
+    console.error(`[state] the JSON-era ledger could not be archived (${(e as any)?.code || (e as Error)?.name || 'error'}); it stays in the snapshot`);
+    return false;
+  }
+}
+
+// opts.ledgerArchive: where the JSON-era ledger is archived (default DATA_DIR/ledger-json-era.json; tests change it)
+export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const jsonFile = path.join(dataDir, 'state.json');
+  const ledgerArchive = opts.ledgerArchive || path.join(dataDir, 'ledger-json-era.json');
   if (!sqlite) return jsonStore(jsonFile);
 
   const db = new sqlite.DatabaseSync(path.join(dataDir, 'country.db'));
@@ -69,6 +137,13 @@ export function openStore(dataDir: string) {
     decPageAgent: db.prepare('SELECT json FROM decisions WHERE agent = ? AND id > ? ORDER BY id LIMIT ?'),
     decPageBoth: db.prepare('SELECT json FROM decisions WHERE agent = ? AND type = ? AND id > ? ORDER BY id LIMIT ?'),
     citAll: db.prepare('SELECT json FROM citizens ORDER BY pos'),
+    partAll: db.prepare('SELECT key, json FROM state_parts'),
+    // one key of the saved state row, as JSON text (the -> operator always returns JSON); NULL when absent
+    rowKey: db.prepare('SELECT json -> ? AS v FROM state WHERE id = 1'),
+    partKeys: db.prepare('SELECT key FROM state_parts'),
+    partCount: db.prepare('SELECT COUNT(*) AS n FROM state_parts'),
+    partPut: db.prepare('INSERT INTO state_parts (key, json, saved_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, saved_at = excluded.saved_at'),
+    partDel: db.prepare('DELETE FROM state_parts WHERE key = ?'),
     citPut: db.prepare('INSERT INTO citizens (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
     citCount: db.prepare('SELECT COUNT(*) AS n FROM citizens'),
@@ -90,17 +165,35 @@ export function openStore(dataDir: string) {
     if (!hasQ.has(n)) hasQ.set(n, db.prepare(`SELECT 1 FROM ledger WHERE kind = ?${' AND json_extract(data, ?) IS ?'.repeat(n)} LIMIT 1`));
     return hasQ.get(n);
   };
-  // what was last written for each citizen: only citizens whose JSON changed are written again
+  // a fingerprint of what was last written for each citizen: only citizens whose JSON changed are written again
   const written = new Map<string, string>();
+  const partHash = new Map<string, string>(); // the same for the big parts of the state
   let head = q.last.get() || { seq: 0, hash: GENESIS };
+  let sizesLogged: unknown = Symbol('boot'); // the day whose sizes were last logged
 
   function loadState() {
     const row = q.load.get();
-    if (row) {
-      const s = JSON.parse(row.json);
-      // citizens live in their own table (10,000 of them would make the snapshot huge); older saves kept them inline
+    const parts = q.partCount.get().n;
+    if (row || parts) {
+      const s = row ? JSON.parse(row.json) : {};
+      // the large keys have rows of their own; one that cannot be read is left out (its subsystem starts fresh). The
+      // error names the kind only: a parse message quotes part of the text
+      if (parts) for (const r of q.partAll.iterate()) {
+        if (r.key in s) continue;
+        try { s[r.key] = JSON.parse(r.json); partHash.set(r.key, citHash(r.json)); } catch (e) { console.error(`[state] part "${r.key}" could not be read (${(e as Error)?.name || 'error'}, ${mb(r.json?.length || 0)}); left out`); }
+      }
+      // a republic migrated from the JSON file kept that file's ledger (__ledger) in its snapshot, and those entries are
+      // not in the ledger table: archived once to a file, then dropped from the snapshot (kept there if archiving fails)
+      if (s && '__ledger' in s) {
+        let j = ''; try { j = JSON.stringify(s.__ledger); } catch { /* too big to write: stays */ }
+        console.log(`[state] the snapshot holds the JSON-era ledger: ${sizeHint(s.__ledger)}, ${mb(j.length)}`);
+        if (j && archiveLedger(ledgerArchive, s.__ledger, j)) delete s.__ledger;
+      }
+      // citizens live in their own table (10,000 of them would make the snapshot huge); older saves kept them inline.
+      // One row at a time (no array of 10,000 strings), and only a fingerprint of each is kept
       if (!Array.isArray(s.citizens) || q.citCount.get().n > 0) {
-        s.citizens = q.citAll.all().map(r => { written.set(JSON.parse(r.json).id, r.json); return JSON.parse(r.json); });
+        s.citizens = [];
+        for (const r of q.citAll.iterate()) { const a = JSON.parse(r.json); written.set(a.id, citHash(r.json)); s.citizens.push(a); }
       }
       return s;
     }
@@ -114,20 +207,58 @@ export function openStore(dataDir: string) {
   return {
     kind: 'sqlite',
     loadState,
+    // returns true when saved; never throws (a failed save is logged and the last good save stays on disk)
     saveState(S) {
-      const { citizens, ...rest } = S;
-      db.exec('BEGIN');
       try {
-        q.save.run(JSON.stringify(rest), Date.now());
-        const seen = new Set<string>();
-        citizens.forEach((a, pos) => {
-          const j = JSON.stringify(a); seen.add(a.id);
-          if (written.get(a.id) !== j) { q.citPut.run(a.id, pos, j); written.set(a.id, j); }
-        });
-        for (const id of [...written.keys()]) if (!seen.has(id)) { q.citDel.run(id); written.delete(id); }
-        db.exec('COMMIT');
-      } catch (e) { db.exec('ROLLBACK'); throw e; }
+        const { citizens = [], ...rest } = S || {};
+        const { small, big, failed, sizes } = stateParts(rest);
+        // at boot and once a republic day: the largest keys, so the logs show what grows
+        if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}`); }
+        const now = Date.now();
+        const changed: [string, string][] = [], seen = new Set<string>();
+        db.exec('BEGIN');
+        try {
+          // a small key that could not be written now keeps the copy the state row had (no part row holds it)
+          if (failed.length) {
+            const inParts = new Set(q.partKeys.all().map(r => r.key));
+            for (const k of failed) {
+              if (inParts.has(k) || !/^[A-Za-z_$][\w$]*$/.test(k)) continue;
+              const old = q.rowKey.get(`$.${k}`)?.v;
+              if (typeof old === 'string') small.push(JSON.stringify(k) + ':' + old);
+            }
+          }
+          q.save.run('{' + small.join(',') + '}', now);
+          // a part row stays only for a key that is still big, or one that could not be written now (its last copy)
+          const keep = new Set([...big.map(b => b[0]), ...failed]);
+          // a big part is written only when its JSON changed (a fingerprint per key, as for citizens)
+          const partNow: [string, string][] = [];
+          for (const [k, j] of big) { const h = citHash(j); if (partHash.get(k) !== h) { q.partPut.run(k, j, now); partNow.push([k, h]); } }
+          const partGone: string[] = [];
+          for (const r of q.partKeys.all()) if (!keep.has(r.key)) { q.partDel.run(r.key); partGone.push(r.key); }
+          (Array.isArray(citizens) ? citizens : []).forEach((a, pos) => {
+            if (!a?.id) return;
+            seen.add(a.id);
+            let j: string;
+            try { j = JSON.stringify(a); } catch (e) { logOnce(`cit:${a.id}`, `[state] citizen ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); return; }
+            const h = citHash(j);
+            if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
+          });
+          const gone = [...written.keys()].filter(id => !seen.has(id));
+          for (const id of gone) q.citDel.run(id);
+          db.exec('COMMIT');
+          for (const [k, h] of partNow) partHash.set(k, h);
+          for (const k of partGone) partHash.delete(k);
+          for (const [id, h] of changed) written.set(id, h);
+          for (const id of gone) written.delete(id);
+          return true;
+        } catch (e) { try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ } throw e; }
+      } catch (e) {
+        logOnce('save', `[state] save failed, the last save is kept: ${(e as Error)?.message || e}`, 60000);
+        return false;
+      }
     },
+    // the largest top-level keys of the state (JSON chars), for the boot log and tests
+    stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
     // anonymised ballots of finished elections (thousands per election) live here, not in the snapshot
     archiveBallots(election, digest, list) { q.ballotsPut.run(election, digest || '', JSON.stringify(list)); },
     ballotsOf(election) { const r = q.ballotsGet.get(election); return r ? JSON.parse(r.json) : null; },
@@ -208,7 +339,11 @@ function jsonStore(file: string) {
     loadState() {
       try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); ledger = s.__ledger || []; delete s.__ledger; const l = ledger[ledger.length - 1]; if (l) head = { seq: l.seq, hash: l.hash }; return s; } catch { return null; }
     },
-    saveState(S) { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ ...S, __ledger: ledger })); fs.renameSync(tmp, file); },
+    saveState(S) {
+      try { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ ...S, __ledger: ledger })); fs.renameSync(tmp, file); return true; }
+      catch (e) { logOnce('save', `[state] save failed, the last save is kept: ${(e as Error)?.message || e}`, 60000); return false; }
+    },
+    stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
     append(e) {
       const row = { seq: head.seq + 1, ts: Date.now(), day: e.day ?? 0, kind: String(e.kind), actor: String(e.actor || 'state'), data: JSON.parse(canon(e.data ?? {})) };
       const hash = entryHash(head.hash, row);

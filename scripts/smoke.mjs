@@ -16,6 +16,39 @@ const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-ai-'));
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'smoke-admin-token';
 
+// node scripts/smoke.mjs --weigh [population=2000] [seconds=120] [daySeconds=600]
+// Not a test: runs a republic with long days (many ticks per day, as in production) and prints, every 20 s, how big
+// each top-level state key is in the saved database and how much it grew, to find what grows per tick.
+if (process.argv.includes('--weigh')) {
+  const [pop = 2000, secs = 120, daySec = 600] = process.argv.slice(process.argv.indexOf('--weigh') + 1).map(Number).filter(n => n > 0);
+  const { DatabaseSync } = await import('node:sqlite');
+  const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TICK_SECONDS: '0.05', DAY_SECONDS: String(daySec), POPULATION: String(pop), OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
+  const weigh = () => {
+    const db = new DatabaseSync(path.join(DATA, 'country.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT json FROM state WHERE id = 1').get();
+      const s = row ? JSON.parse(row.json) : {};
+      const out = {};
+      for (const [k, v] of Object.entries(s)) out[k] = JSON.stringify(v).length;
+      try { for (const r of db.prepare('SELECT key, length(json) AS n FROM state_parts').all()) out[r.key] = r.n; } catch { /* no parts yet */ }
+      return { day: s.day, tick: s.tick, sizes: out };
+    } finally { db.close(); }
+  };
+  let prev = null; const t0 = Date.now();
+  for (let i = 0; Date.now() - t0 < secs * 1000; i++) {
+    await new Promise(r => setTimeout(r, 20000));
+    let w; try { w = weigh(); } catch (e) { console.log('weigh failed:', e.message); continue; }
+    const rows = Object.entries(w.sizes).sort((a, b) => b[1] - a[1]).slice(0, 15)
+      .map(([k, n]) => `${k}=${(n / 1024).toFixed(0)}KB${prev ? ` (+${((n - (prev.sizes[k] || 0)) / 1024).toFixed(0)})` : ''}`);
+    console.log(`t=${Math.round((Date.now() - t0) / 1000)}s day=${w.day} tick=${w.tick} total=${(Object.values(w.sizes).reduce((a, b) => a + b, 0) / 1048576).toFixed(2)}MB\n  ${rows.join(', ')}`);
+    prev = w;
+  }
+  ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); });
+  try { fs.rmSync(DATA, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  process.exit(0);
+}
+
 // Mock Anthropic API for agents that bring their own key: a "smart" model that answers from the handbook.
 const mock = http.createServer((req, res) => {
   let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
@@ -42,11 +75,15 @@ function startServer() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stderr.on('data', d => { stderr += d; });
+  child.stdout.on('data', d => { if (stdoutLog.length < 200000) stdoutLog += d; });
 }
+let stdoutLog = '';
 
 let pass = 0, fail = 0;
+const failed = []; // repeated at the end: a long run's output is often cut in the middle
+const QUIET = process.argv.includes('--quiet'); // only failures and the summary
 function check(name, ok, info = '') {
-  if (ok) { pass++; console.log(`  ok   ${name}`); } else { fail++; console.log(`  FAIL ${name} ${info}`); }
+  if (ok) { pass++; if (!QUIET) console.log(`  ok   ${name}`); } else { fail++; failed.push(`${name} ${String(info).slice(0, 400)}`); console.log(`  FAIL ${name} ${info}`); }
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const get = async p => (await fetch(BASE + p)).json();
@@ -108,6 +145,79 @@ try {
     const newId = mig ? mig.trainAdd({ day: 3, purpose: 'school:math', domain: 'math', question: 'new', teacher: 'A', explanation: '', student: '', score: 1, teacherEngine: 'openrouter:z', teacherKind: 'openrouter', studentEngine: '', verified: 'key', qhash: 'h-new' }, 100) : 0;
     check('migration: an older train_examples gets domain, teacher_kind, verified and qhash without losing rows', !err && rows.length === 1 && rows[0].question === 'old question' && rows[0].domain === 'general' && newId > 0 && mig.trainByDomain().math === 1, JSON.stringify({ err, rows, newId }));
     mig?.close(); try { fs.rmSync(OD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+  }
+  // the state is saved key by key (production outage, 29 Nov: one runaway key made JSON.stringify of the whole state
+  // throw "Invalid string length" inside the save timer and the process crash-looped)
+  {
+    const { openStore } = await import('../src/db.ts');
+    const SD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-state-'));
+    const big = Array.from({ length: 30000 }, (_, i) => ({ i, note: 'x'.repeat(40) })); // ~1.6 MB of JSON: its own row
+    const S1 = { v: 1, day: 4, small: { a: 1 }, bigList: big, giant: null, citizens: [{ id: 'c1', cash: 5 }, { id: 'c2', cash: 7 }] };
+    let st = openStore(SD);
+    const giantPad = Array.from({ length: 30000 }, (_, i) => 'g' + i + 'y'.repeat(40)); // first save: giant is big but fine
+    S1.giant = { keep: 'old copy', pad: giantPad };
+    const ok1 = st.saveState(S1);
+    S1.giant = { toJSON() { throw new RangeError('Invalid string length'); } }; // now it cannot be written
+    S1.small.a = 2; S1.citizens[0].cash = 9;
+    const errs = []; const ce = console.error; console.error = m => errs.push(String(m));
+    let threw = null, ok2 = null;
+    try { ok2 = st.saveState(S1); } catch (e) { threw = String(e?.message || e); } finally { console.error = ce; }
+    const sizes = st.stateSizes({ v: 1, bigList: big, small: { a: 1 }, citizens: [] });
+    st.close(); st = openStore(SD);
+    const L = st.loadState();
+    check('saveState never throws: a key that cannot be stringified is logged by name and left out, every other key and the citizens are still saved',
+      ok1 === true && ok2 === true && threw === null && errs.some(m => m.includes('"giant"')) && L?.v === 1 && L.day === 4 && L.small?.a === 2 && L.citizens?.length === 2 && L.citizens.find(c => c.id === 'c1')?.cash === 9,
+      JSON.stringify({ ok1, ok2, threw, errs, small: L?.small, cit: L?.citizens }));
+    check('a key of 1 MB or more is saved in a row of its own and loads back whole; a key that failed keeps its last saved copy',
+      Array.isArray(L?.bigList) && L.bigList.length === 30000 && L.bigList[29999].i === 29999 && L.giant?.keep === 'old copy' && L.giant.pad?.length === 30000,
+      JSON.stringify({ big: L?.bigList?.length, giant: L?.giant?.keep }));
+    check('stateSizes lists the top-level keys largest first (the boot log prints the top 10)', sizes[0]?.[0] === 'bigList' && sizes[0][1] > 1048576 && sizes.every((s, i) => i === 0 || sizes[i - 1][1] >= s[1]), JSON.stringify(sizes));
+    // a key that shrinks below 1 MB leaves state_parts and goes back to the state row; a removed key is gone
+    L.bigList = [1, 2, 3]; delete L.giant; st.saveState(L);
+    st.close(); st = openStore(SD);
+    const L2 = st.loadState();
+    check('a key that shrinks moves back to the state row and a removed key is not loaded again (no stale part)', JSON.stringify(L2?.bigList) === '[1,2,3]' && !('giant' in L2) && L2.citizens.length === 2, JSON.stringify({ b: L2?.bigList, g: 'giant' in (L2 || {}) }));
+    // a small key that cannot be written now keeps the copy the state row had (Security, SEDANG)
+    L2.small = { a: 7 }; st.saveState(L2);
+    L2.small = { toJSON() { throw new RangeError('Invalid string length'); } };
+    { const ce = console.error; console.error = () => {}; try { st.saveState(L2); } finally { console.error = ce; } }
+    st.close(); st = openStore(SD);
+    const Lk = st.loadState();
+    check('a small key that fails to stringify keeps its last saved value from the state row (it is not lost when the row is rewritten)', Lk?.small?.a === 7 && Lk.v === 1 && JSON.stringify(Lk.bigList) === '[1,2,3]', JSON.stringify({ small: Lk?.small }));
+    st.close();
+    // the JSON-era ledger (#1289): archived once to DATA_DIR/ledger-json-era.json, complete, before it leaves the snapshot
+    const era = Array.from({ length: 1200 }, (_, i) => ({ seq: i + 1, kind: 'census', data: { n: i, pad: 'z'.repeat(900) }, hash: 'h' + (i + 1) })); // ~1.2 MB: a part row
+    const ARCH = path.join(SD, 'ledger-json-era.json');
+    // first: the archive cannot be written (its folder does not exist), so __ledger must stay in the snapshot
+    const BAD = path.join(SD, 'no-such-folder', 'ledger-json-era.json');
+    st = openStore(SD, { ledgerArchive: BAD });
+    { const s0 = st.loadState(); s0.__ledger = era; st.saveState(s0); }
+    st.close(); st = openStore(SD, { ledgerArchive: BAD });
+    const logs = []; const cl = console.log, ce2 = console.error; console.log = m => logs.push(String(m)); console.error = m => logs.push(String(m));
+    let Lf; try { Lf = st.loadState(); st.saveState(Lf); } finally { console.log = cl; console.error = ce2; }
+    st.close(); st = openStore(SD, { ledgerArchive: BAD });
+    { const ce = console.error, cl2 = console.log; console.error = () => {}; console.log = () => {}; var Lf2; try { Lf2 = st.loadState(); } finally { console.error = ce; console.log = cl2; } }
+    check('archive write fails: __ledger is not deleted (kept in the snapshot, still there after a save and a restart), and the log names its size',
+      Array.isArray(Lf?.__ledger) && Lf.__ledger.length === 1200 && Array.isArray(Lf2?.__ledger) && Lf2.__ledger.length === 1200 && !fs.existsSync(BAD)
+      && logs.some(m => /JSON-era ledger: 1200 items, 1\.\d MB/.test(m)) && logs.some(m => /could not be archived/.test(m)) && !logs.some(m => m.includes('zzzz')),
+      JSON.stringify({ n: Lf?.__ledger?.length, n2: Lf2?.__ledger?.length, logs }));
+    st.close();
+    // then with a writable archive: written once, complete, and only then dropped from the snapshot
+    st = openStore(SD);
+    const La = st.loadState();
+    const arch = fs.existsSync(ARCH) ? JSON.parse(fs.readFileSync(ARCH, 'utf8')) : null;
+    const mtime1 = fs.existsSync(ARCH) ? fs.statSync(ARCH).mtimeMs : 0;
+    st.saveState(La); st.close(); st = openStore(SD);
+    const Lb = st.loadState();
+    check('JSON-era ledger archived complete (same number of entries, same hash of the last entry), then dropped from the snapshot for good',
+      arch && arch.length === era.length && arch.at(-1).hash === era.at(-1).hash && arch[0].seq === 1 && !('__ledger' in La) && !('__ledger' in Lb) && Lb.v === 1 && Lb.citizens.length === 2 && !fs.existsSync(ARCH + '.tmp'),
+      JSON.stringify({ n: arch?.length, last: arch?.at(-1)?.hash, a: '__ledger' in (La || {}), b: '__ledger' in (Lb || {}) }));
+    // a complete archive already there is not written again (a second snapshot copy of the same ledger)
+    Lb.__ledger = era; st.saveState(Lb); st.close(); st = openStore(SD);
+    const Lc = st.loadState();
+    const others = fs.readdirSync(SD).filter(f => /^ledger-json-era\..+\.json$/.test(f));
+    check('an archive that already holds the whole ledger is not overwritten (same file, no second copy)', !('__ledger' in Lc) && fs.statSync(ARCH).mtimeMs === mtime1 && others.length === 0, JSON.stringify({ others }));
+    st.close(); try { fs.rmSync(SD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
   }
 
   // --- the republic's clock keeps US Eastern time (REPUBLIC_TZ): pure functions with fixed instants
@@ -180,6 +290,10 @@ try {
   const hb = (await get('/api/health')).build;
   const { codeHash, buildInfo } = await import('../src/util.ts');
   check('/api/health names the running code: its fingerprint matches this checkout', hb && hb.code === codeHash(ROOT) && /^[0-9a-f]{16}$/.test(hb.code) && !Number.isNaN(Date.parse(hb.startedAt)), JSON.stringify(hb));
+  const hm = (await get('/api/health')).mem;
+  check('/api/health shows memory in use as numbers only (heapUsedMB, rssMB)', hm && Object.keys(hm).sort().join() === 'heapUsedMB,rssMB' && Number.isInteger(hm.heapUsedMB) && hm.heapUsedMB > 0 && Number.isInteger(hm.rssMB) && hm.rssMB >= hm.heapUsedMB, JSON.stringify(hm));
+  for (let i = 0; i < 60 && !/\[state\] largest keys/.test(stdoutLog); i++) await wait(200); // the first save comes within 4 s
+  check('the boot log names the largest state keys (first save)', /\[state\] largest keys \(JSON\) day \d+: \S+=/.test(stdoutLog), stdoutLog.slice(0, 300));
   const bi = buildInfo(ROOT, { RAILWAY_GIT_COMMIT_SHA: 'ABCDEF1234567', RAILWAY_DEPLOYMENT_ID: '3f5c7652-aa' });
   const bj = buildInfo(ROOT, { BUILD_COMMIT: '<script>', RAILWAY_DEPLOYMENT_ID: 'x y/../z' });
   check('build info shows a commit and deployment id only when they look like one', bi.commit === 'abcdef1234567' && bi.deployment === '3f5c7652-aa' && bj.commit === null && bj.deployment === null, JSON.stringify([bi, bj]));
@@ -644,6 +758,10 @@ try {
   child?.kill(); mock.close();
   if (child && child.exitCode === null && child.signalCode === null) await new Promise(r => { child.once('exit', r); setTimeout(r, 3000); });
   try { fs.rmSync(DATA, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* Windows may keep the db handle a moment; temp dir is harmless */ }
+  // what the republic's state weighs after the run (the save logs its largest keys once a day): first and last day
+  const sizeLines = stdoutLog.match(/\[state\] largest keys[^\n]*/g) || [];
+  if (sizeLines.length) console.log(`\n${sizeLines[0]}\n${sizeLines.at(-1)}`);
+  if (failed.length) console.log(`\nfailed:\n${failed.map(n => '  - ' + n).join('\n')}`);
   console.log(`\nsmoke: ${pass} passed, ${fail} failed`);
   process.exitCode = fail ? 1 : 0;
 }
