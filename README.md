@@ -94,6 +94,8 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `BENCH_HOUR` | `3` | republic hour the daily benchmark may start (0–23) |
 | `BENCH_INFLIGHT` | `8` | benchmark questions out to the local brain at once (1–64) |
 | `BENCH_FILE` | `db/bench.jsonl` | optional path to another question file |
+| `LOCAL_CTX` | `3072` | the local brain's context in tokens; a prompt estimated over it (with the reply) is never queued to the local brain (256–1048576) |
+| `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
 
