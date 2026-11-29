@@ -779,6 +779,21 @@ async function electionsTrimChecks(check) {
   const ev = { id: 60, stage: 'voting', kind: 'regular', seats: 6, electorate: ['x'], ballots: {}, candidates: Array.from({ length: 24 }, (_, k) => ({ id: `c${k}` })) };
   el.castBallot(ctx.S, ev, 'x', { ranking: ev.candidates.map(c => c.id) });
   check(`elections: a ballot ranks at most ${el.BALLOT_MAX_PREFS} names`, ev.ballots.x.ranking.length === el.BALLOT_MAX_PREFS);
+  // follow-up (#1303): the four elections waiting for certification held 1,161 rounds of up to 1,690 tallies
+  {
+    const many = Array.from({ length: 150 }, (_, k) => `k${k}`);
+    const r = el.stv(many.map(id => [id]), many, 21);
+    check('elections: an STV count that stops at its 100-round limit with seats open says so (incomplete), the same winners as before', r.incomplete === true && r.elected.length < 21 && r.rounds.length <= 100, JSON.stringify({ elected: r.elected.length, rounds: r.rounds.length }));
+    const ctx3 = { ...ctx, S: { day: 20, constitutionVersion: 6, elections: { list: [], trimVersion: 1 }, seats: {}, citizens: [] } };
+    const waiting = mkE(70, 'certify'); waiting.result.detail = { rounds: Array.from({ length: 1161 }, (_, i) => ({ tally: Object.fromEntries(many.map(id => [id, i])), eliminated: many[i % 150] })) };
+    const old = mkE(71, 'failed', { trimmed: true }); old.candidates = Array.from({ length: 200 }, (_, k) => ({ id: `z${k}`, manifesto: { statement: 'x'.repeat(200) }, deposit: 100 })); old.result.winners = ['z150'];
+    ctx3.S.elections.list.push(waiting, old);
+    const m2 = el.migrateElections(ctx3);
+    check('elections: the version-2 migration keeps the rounds short on elections still waiting (40 rounds, 10 tallies each) and keeps their anonymised list for the audit', m2 && m2.bytesAfter < m2.bytesBefore / 10 && waiting.stage === 'certify' && waiting.result.detail.rounds.length === 40 && waiting.result.detail.roundsTotal === 1161 && waiting.result.detail.rounds.every(x => Object.keys(x.tally).length <= 10) && Array.isArray(waiting.result.anonymisedBallots), JSON.stringify(m2));
+    check('elections: a final ballot of hundreds keeps every id but the manifesto only of the winners and the first 60', old.candidates.length === 200 && old.candidates.filter(c => c.manifesto).length === 61 && old.candidates.find(c => c.id === 'z150').manifesto, String(old.candidates.filter(c => c.manifesto).length));
+    const pubEl = el.institution.publicState(ctx3.S).elections.find(x => x.id === 71);
+    check('elections: /api/state shows at most 60 candidates of an election with their cards, and the total', pubEl.candidates.length === 60 && pubEl.candidatesTotal === 200, `${pubEl.candidates.length}/${pubEl.candidatesTotal}`);
+  }
   // a petition keeps the signers' ids only while it is open; then only the count (src/council.ts)
   const S2 = { day: 9, bills: [{ id: 901, type: 'tax', stage: 'timelock', from: 0.1, value: 0.12, effectiveDay: 9, petition: ['p1', 'p2'], votes: {}, title: 'Tax Act test' }, { id: 900, type: 'tax', stage: 'enacted', petition: ['q1', 'q2', 'q3'], votes: {} }], laws: [], citizens: [], seats: { council: [] }, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200 }, constitutionVersion: 6, police: { incidents: [] }, cities: {} };
   await council.councilTick({ ...ctx, S: S2, decide() {}, log() {}, rate: () => false, llm: { json: () => null } });
