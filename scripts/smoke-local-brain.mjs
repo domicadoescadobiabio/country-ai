@@ -344,10 +344,14 @@ try {
   check('the runner says which temperatures it uses', /daily-life temperature 0\.9 \(exams 0\.4\)/.test(slog), slog.slice(0, 200));
   // ---- llama.cpp backend (owner, 14 Nov): llama-server with the general LoRA, a mock here
   worker?.kill(); await wait(500);
-  const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0];
+  const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0]; let llamaTooLong = false;
   const llama = http.createServer((req, res) => {
     let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
       if (req.url === '/health') { res.writeHead(llamaHealth === 'ok' ? 200 : 503, { 'content-type': 'application/json' }); return res.end(JSON.stringify(llamaHealth === 'ok' ? { status: 'ok' } : { error: { code: 503, message: 'Loading model' } })); }
+      if (req.url === '/v1/chat/completions' && llamaTooLong) {
+        // llamaTooLong: answer as llama-server does when a prompt does not fit the slot's context
+        llamaBodies.push(JSON.parse(b || '{}'));
+        res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { code: 400, message: 'the request exceeds the available context size, try increasing it', type: 'exceed_context_size_error', n_prompt_tokens: 3500, n_ctx: 3072 } })); }
       res.writeHead(200, { 'content-type': 'application/json' });
       if (req.url === '/lora-adapters') return res.end(JSON.stringify(llamaIds.map(id => ({ id, path: `adapters/a${id}.gguf`, scale: 0 }))));
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end('{}'); }
@@ -398,7 +402,7 @@ try {
     base.kill();
     check('LLAMA_LORA_SCALE=0 rolls back to the base model: every adapter off, label llamacpp/qwen3:8b', llamaBodies.length > 0 && llamaBodies.every(x => JSON.stringify(x.lora) === '[{"id":0,"scale":0},{"id":1,"scale":0}]') && bs.localBrain?.model === 'llamacpp/qwen3:8b', JSON.stringify({ lora: llamaBodies[0]?.lora, model: bs?.localBrain?.model }));
     // the real server keeps what the runner says it is (cleanRunner, ticket #562)
-    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 4, JSON.stringify(ls.localBrain?.runner));
+    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 5, JSON.stringify(ls.localBrain?.runner));
     // ticket #562: each school job carries its field (job.domain); the runner maps it to an adapter it has checked is
     // loaded, else general. A small stand-in republic hands out jobs with known fields, so this never depends on the
     // test republic happening to teach a field lesson in time (ticket #568: 0 field jobs in one run).
@@ -428,7 +432,7 @@ try {
     check('llamacpp: each answer is labelled with the adapter that gave it (+law, else +general)', [0, 4, 5].every(i => labels[i] === 'llamacpp/qwen3:8b+law') && [1, 2, 3].every(i => labels[i] === 'llamacpp/qwen3:8b+general'), JSON.stringify(labels));
     check('llamacpp: the pull carries backend, adapter and scale in runner', fakeRunner?.backend === 'llamacpp' && fakeRunner.adapter === 'general' && fakeRunner.loraScale === 1, JSON.stringify(fakeRunner));
     // owner, 15 Nov: field LoRAs live; the status names every adapter in use and counts the answers of each
-    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 4, JSON.stringify(fakeRunner));
+    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 5, JSON.stringify(fakeRunner));
     // the same stand-in republic, a runner that only pulls: LLAMA_LORA_SCALE=0 (none in use) and more than 32 adapters
     const statusOf = async extra => {
       const before = pulls; pulls = DOMAINS.length; // no more jobs: only the status
@@ -443,6 +447,23 @@ try {
     const many = await statusOf({ LLAMA_LORAS: ['general:0', ...Array.from({ length: 39 }, (_, i) => `f${i + 1}:${i + 1}`)].join(',') });
     check('at most 32 adapters in the status, each a plain name ([a-z0-9_]{1,32}), and the status stays small', many?.adapters?.length === 32 && many.adapters.every(n => /^[a-z0-9_]{1,32}$/.test(n)) && JSON.stringify(many).length < 2000, JSON.stringify({ n: many?.adapters?.length, bytes: JSON.stringify(many || {}).length }));
     fake.close();
+    // owner, 29 Nov: a prompt too long for the context (llama-server 400 "exceeds the available context size") is
+    // reported failed to the republic at once through the existing path (an empty answer), never retried, never a
+    // pause, never counted toward stopping the runner; the log says it once a minute, not once per failure
+    llamaIds = [0]; llamaBodies.length = 0; llamaTooLong = true;
+    const ans0 = (await get('/api/state')).localBrain?.answered || 0;
+    const tl = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ BACKEND_FAILS_MAX: '3', TOO_LONG_LOG_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    let tlog = ''; tl.stdout.on('data', d => { tlog += d; }); tl.stderr.on('data', d => { tlog += d; });
+    for (let i = 0; i < 40 && !(llamaBodies.length >= 8 && /prompts too long for context/.test(tlog)); i++) await wait(500);
+    const alive = tl.exitCode === null; tl.kill(); llamaTooLong = false; await wait(300);
+    const ans1 = (await get('/api/state')).localBrain?.answered || 0;
+    const sent = llamaBodies.map(x => JSON.stringify(x.messages));
+    check('a prompt too long for the context is never retried and never stops the runner (more such prompts than BACKEND_FAILS_MAX, still running)',
+      alive && sent.length >= 4 && new Set(sent).size === sent.length, JSON.stringify({ alive, sent: sent.length, distinct: new Set(sent).size, log: tlog.slice(-300) }));
+    check('each one is reported failed to the republic at once (an empty answer: the server takes its fallback)',
+      ans1 - ans0 >= sent.length - 2 && ans1 - ans0 > 0, JSON.stringify({ reported: ans1 - ans0, sent: sent.length }));
+    check('the log says it once a minute ("N prompts too long for context, largest 3500 tokens"), not a line per failure',
+      /\d+ prompts too long for context, largest 3500 tokens/.test(tlog) && !/prompt too long for the context|llama-server 400/.test(tlog) && (tlog.match(/prompts too long for context/g) || []).length < sent.length, tlog.slice(-400));
   } finally { llama.close(); }
 
   // ---- local-brain.cmd (owner, 14 Nov): llama.cpp by default, llama-server started when it does not answer

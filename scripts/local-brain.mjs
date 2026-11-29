@@ -70,9 +70,10 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // answers and with which settings: no secrets, no paths, only numbers and short labels.
 // RUNNER_VERSION goes up whenever the runner's behaviour changes. 2 = daily-life temperature + reload on change;
 // 3 = llama.cpp backend with LoRA adapters (backend, adapter and loraScale say which);
-// 4 = adapters (every adapter in use: in LLAMA_LORAS and loaded by llama-server) and byAdapter (answers per adapter).
+// 4 = adapters (every adapter in use: in LLAMA_LORAS and loaded by llama-server) and byAdapter (answers per adapter);
+// 5 = a prompt too long for the context is reported failed at once (no retry, no wait), logged once a minute.
 // adapter stays 'general' (or 'none') for servers that only know that field.
-const RUNNER_VERSION = 4;
+const RUNNER_VERSION = 5;
 const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
 const ADAPTER_NAME = /^[a-z0-9_]{1,32}$/;
@@ -85,7 +86,9 @@ function setAdaptersInUse() {
 const countAdapter = name => { if (name && Object.hasOwn(RUNNER.byAdapter || {}, name)) RUNNER.byAdapter[name]++; };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const stats = { answered: 0, failed: 0, started: Date.now(), tokens: 0 };
+const stats = { answered: 0, failed: 0, started: Date.now(), tokens: 0, tooLong: 0 };
+// prompts too long for the context in the last minute: one log line a minute instead of one per failure (owner, 29 Nov)
+const tooLongWindow = { n: 0, largest: 0 };
 
 async function server(pathname, body) {
   const r = await fetch(URL_ + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': TOKEN }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
@@ -128,7 +131,16 @@ async function answerLlama(job) {
       chat_template_kwargs: { enable_thinking: false }, lora: loraFor(name), cache_prompt: true,
       ...(job.format === 'json' ? { response_format: { type: 'json_object' } } : {}) }),
   });
-  if (!r.ok) throw new Error(`llama-server ${r.status}: ${(await r.text()).slice(0, 120)}`);
+  if (!r.ok) {
+    const body = await r.text();
+    // 400 "the request exceeds the available context size": the same prompt can never fit, so it is not an error of
+    // llama-server (no retry, no wait, not a failure in a row): the caller reports it failed at once (owner, 29 Nov)
+    if (r.status === 400 && /exceed[^"]{0,40}context/i.test(body)) {
+      let tokens = 0; try { const e = JSON.parse(body)?.error || {}; tokens = Number(e.n_prompt_tokens) || 0; } catch { /* not JSON */ }
+      throw Object.assign(new Error('prompt too long for the context'), { tooLong: true, tokens });
+    }
+    throw new Error(`llama-server ${r.status}: ${body.slice(0, 120)}`);
+  }
   const j = await r.json();
   stats.tokens += (j.usage?.prompt_tokens || 0) + (j.usage?.completion_tokens || 0);
   return { text: noThink(j.choices?.[0]?.message?.content), model: llamaLabel(name), adapter: LORA_SCALE > 0 ? name : null };
@@ -167,6 +179,13 @@ async function loop(slot) {
       for (const job of jobs) {
         let out = null;
         try { out = await answer(job); failsInRow = 0; } catch (e) {
+          if (e?.tooLong) {
+            // report it failed at once through the existing path (an empty answer: the republic takes its fallback),
+            // without a retry or a pause, so the slot goes straight to the next question; counted for the minute's line
+            stats.tooLong++; tooLongWindow.n++; if (e.tokens > tooLongWindow.largest) tooLongWindow.largest = e.tokens;
+            try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); }
+            continue;
+          }
           stats.failed++; console.error(`[${slot}] ${e.message}`);
           if (BACKEND === 'llamacpp' && ++failsInRow >= BACKEND_FAILS_MAX) { console.error(`llama-server failed ${failsInRow} times in a row at ${LLAMA}: stopping so it can be started again`); process.exit(1); }
           await sleep(3000); continue;
@@ -209,5 +228,10 @@ setInterval(() => {
   const mins = (Date.now() - stats.started) / 60000;
   console.log(`[${new Date().toLocaleTimeString()}] answered ${stats.answered} (${(stats.answered / Math.max(mins, 1)).toFixed(1)}/min), failed ${stats.failed}, tokens ${stats.tokens}`);
 }, 60000).unref();
+setInterval(() => {
+  if (!tooLongWindow.n) return;
+  console.log(`[${new Date().toLocaleTimeString()}] ${tooLongWindow.n} prompts too long for context, largest ${tooLongWindow.largest || '?'} tokens`);
+  tooLongWindow.n = 0; tooLongWindow.largest = 0;
+}, Math.max(200, Number(process.env.TOO_LONG_LOG_MS) || 60000)).unref(); // TOO_LONG_LOG_MS: tests
 await Promise.all(Array.from({ length: PARALLEL }, (_, i) => loop(i + 1)));
 if (reload) process.exit(RELOAD_EXIT); // only reached when reloading: the loops run forever otherwise
