@@ -149,6 +149,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     citCount: db.prepare('SELECT COUNT(*) AS n FROM citizens'),
     ballotsPut: db.prepare('INSERT OR REPLACE INTO election_ballots (election, digest, json) VALUES (?, ?, ?)'),
     ballotsGet: db.prepare('SELECT json FROM election_ballots WHERE election = ?'),
+    ballotsRec: db.prepare('SELECT digest, json FROM election_ballots WHERE election = ?'),
     // OR IGNORE: a question already kept (same qhash) is not stored twice; changes = 0 tells the caller
     trainAdd: db.prepare('INSERT OR IGNORE INTO train_examples (ts, day, purpose, question, teacher, explanation, student, score, teacher_engine, student_engine, domain, teacher_kind, verified, qhash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     trainRotate: db.prepare('DELETE FROM train_examples WHERE id <= ?'),
@@ -164,6 +165,18 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   const hasStmt = n => {
     if (!hasQ.has(n)) hasQ.set(n, db.prepare(`SELECT 1 FROM ledger WHERE kind = ?${' AND json_extract(data, ?) IS ?'.repeat(n)} LIMIT 1`));
     return hasQ.get(n);
+  };
+  // the same match, returning the first such entry (oldest first)
+  const findQ = new Map<number, any>();
+  const findStmt = n => {
+    if (!findQ.has(n)) findQ.set(n, db.prepare(`SELECT * FROM ledger WHERE kind = ?${' AND json_extract(data, ?) IS ?'.repeat(n)} ORDER BY seq LIMIT 1`));
+    return findQ.get(n);
+  };
+  const matchArgs = (kind, pairs) => {
+    const args: any[] = [String(kind)];
+    // json_extract gives 1/0 for JSON true/false and NULL for a missing field, so `IS` compares all of them
+    for (const [k, v] of pairs) args.push(`$.${k}`, typeof v === 'boolean' ? Number(v) : v);
+    return args;
   };
   // a fingerprint of what was last written for each citizen: only citizens whose JSON changed are written again
   const written = new Map<string, string>();
@@ -262,6 +275,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     // anonymised ballots of finished elections (thousands per election) live here, not in the snapshot
     archiveBallots(election, digest, list) { q.ballotsPut.run(election, digest || '', JSON.stringify(list)); },
     ballotsOf(election) { const r = q.ballotsGet.get(election); return r ? JSON.parse(r.json) : null; },
+    // the archived ballots with the digest they were archived under (an election that left the state's list)
+    ballotsRecord(election) { const r = q.ballotsRec.get(election); return r ? { digest: r.digest, ballots: JSON.parse(r.json) } : null; },
     append(e) {
       const row = { seq: head.seq + 1, ts: Date.now(), day: e.day ?? 0, kind: String(e.kind), actor: String(e.actor || 'state'), data: e.data ?? {} };
       const prev = head.hash;
@@ -277,10 +292,13 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     },
     ledgerHas(kind, match = {}) {
       const pairs = matchPairs(match); if (!pairs) return false;
-      const args: any[] = [String(kind)];
-      // json_extract gives 1/0 for JSON true/false and NULL for a missing field, so `IS` compares all of them
-      for (const [k, v] of pairs) args.push(`$.${k}`, typeof v === 'boolean' ? Number(v) : v);
-      return !!hasStmt(pairs.length).get(...args);
+      return !!hasStmt(pairs.length).get(...matchArgs(kind, pairs));
+    },
+    // the first entry of a kind with these data fields (same rules as ledgerHas), or null
+    ledgerFind(kind, match = {}) {
+      const pairs = matchPairs(match); if (!pairs) return null;
+      const r = findStmt(pairs.length).get(...matchArgs(kind, pairs));
+      return r ? { ...r, data: JSON.parse(r.data) } : null;
     },
     head: () => ({ ...head, count: q.count.get().n }),
     verify() {
@@ -362,8 +380,13 @@ function jsonStore(file: string) {
       return { ok: true, checked: n, head: prev };
     },
     archiveDecision() {},
-    archiveBallots(election, digest, list) { (ballots[election] = list); },
-    ballotsOf(election) { return ballots[election] || null; },
+    archiveBallots(election, digest, list) { ballots[election] = { digest: digest || '', list }; },
+    ballotsOf(election) { return ballots[election]?.list || null; },
+    ballotsRecord(election) { const b = ballots[election]; return b ? { digest: b.digest, ballots: b.list } : null; },
+    ledgerFind(kind, match = {}) {
+      const pairs = matchPairs(match); if (!pairs) return null;
+      return ledger.find(r => r.kind === String(kind) && pairs.every(([k, v]) => (r.data?.[k] ?? null) === v)) || null;
+    },
     decisionCount: () => 0,
     decisionsPage: null, // no archive without sqlite: the server falls back to the decisions kept in memory
     // without sqlite the distillation set lives in memory only (lost on restart), capped the same way

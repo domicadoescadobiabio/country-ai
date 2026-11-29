@@ -301,6 +301,32 @@ try {
   check('local queue: exam and vote first, then 40% of what is handed out is training while daily life waits too', handed[0] === fs('exam-asp') && handed[1] === fs('vote-fv') && afterFirst.length === 50 && Math.abs(trainShare - 0.4) <= 0.04, JSON.stringify({ first: handed.slice(0, 3), trainShare, n: afterFirst.length }));
   check('local queue: training is handed out evenly, not in one burst (at most 1 in a row)', !afterFirst.some((id, i) => i && id.includes('-train-') && afterFirst[i - 1].includes('-train-')), afterFirst.map(id => id.includes('-train-') ? 'T' : 'L').join(''));
   check('localBrain shows the training share and how many training jobs wait', localStatus().trainShare === 0.4 && typeof localStatus().queuedTrain === 'number', JSON.stringify(localStatus()));
+  // LOCAL_CTX (default 3072): a prompt that cannot fit the local model's context is never queued (owner, 29 Nov: a ballot
+  // of 1,690 candidates came to 177,549 tokens); it goes the next way and is counted as localBrain.tooLong
+  {
+    _resetLocal(); workerPull(0);
+    const tl0 = localStatus().tooLong;
+    const huge = 'candidate '.repeat(1000) + 'zqzq'; // ~10,000 chars: ~3,130 tokens + 400 for the reply > 3,072
+    const fits = 'y'.repeat(8000);                    // ~2,500 + 400 = 2,900: fits
+    const logs = []; const cl = console.log; console.log = m => logs.push(String(m));
+    let rVote, rLife, rFit, rPaid, paidCalls = 0;
+    try {
+      rVote = await think(qctx, cit('tl1'), 'q-tl-vote', { system: 's', user: huge, kind: 'vote' });
+      rLife = await think(qctx, cit('tl2'), 'q-tl-life', { system: 's', user: huge, kind: 'life', paid: false });
+      rFit = await think(qctx, cit('tl3'), 'q-tl-fit', { system: 's', user: fits, kind: 'life', paid: false });
+      // with the paid API on, the too-long question of a citizen goes there (within the day's budget)
+      const pctx = { S: { ...qS, foundedAt: Date.now() - 3600000 }, cfg: { dailyBudgetUsd: 25, dayMs: 86400000 }, llm: { enabled: true, askDetailed: async () => { paidCalls++; return { text: 'B', via: 'openrouter:test', cost: 0.001 }; } } };
+      rPaid = await think(pctx, cit('tl4'), 'q-tl-paid', { system: 's', user: huge, kind: 'vote' });
+    } finally { console.log = cl; }
+    const queuedIds = workerPull(16).map(j => j.id);
+    const lines = logs.filter(m => m.startsWith('[local]'));
+    check('LOCAL_CTX: a prompt too long for the local model is never queued; daily life reads offline, a vote goes the next way (paid API when on), counted as localBrain.tooLong; one that fits is queued',
+      !rVote?.pending && rLife?.engine === 'offline (too long for the local brain)' && rFit?.pending === true && rPaid?.engine === 'openrouter:test' && paidCalls === 1
+      && queuedIds.includes('q-tl-fit') && !queuedIds.some(id => ['q-tl-vote', 'q-tl-life', 'q-tl-paid'].includes(id)) && localStatus().tooLong === tl0 + 3 && localStatus().ctx === 3072,
+      JSON.stringify({ rVote, rLife, rFit, rPaid, paidCalls, queuedIds, st: localStatus() }));
+    check('LOCAL_CTX: at most one log line per 10 minutes, with the kind and the size only (never the prompt text)',
+      lines.length === 1 && /kind vote, ~\d+ tokens \(\d+ chars\) > LOCAL_CTX 3072/.test(lines[0]) && !logs.some(m => m.includes('zqzq') || m.includes('candidate candidate')), JSON.stringify(lines));
+  }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 
   const trainRes = []; for (let i = 0; i < 125; i++) trainRes.push(await think(qctx, cit('t' + i), `q-cap-${i}`, { system: 's', user: 'u', kind: 'train' }));

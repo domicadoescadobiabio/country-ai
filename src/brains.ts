@@ -176,7 +176,7 @@ export function isAspirant(S, a) {
 // ---------------------------------------------------------------- the local brain (a worker on the founders' machine)
 // The worker pulls questions over HTTPS (/api/worker/pull), answers them with an open model it runs itself
 // and posts the answers back. The server never calls out to it, and it costs the treasury nothing.
-const LOCAL = { jobs: new Map(), lastPull: 0, model: null, answered: 0, expired: 0, trainExpired: 0, runner: null, trainCredit: 0 };
+const LOCAL = { jobs: new Map(), lastPull: 0, model: null, answered: 0, expired: 0, trainExpired: 0, tooLong: 0, runner: null, trainCredit: 0 };
 const LOCAL_WAIT_MS = 180000, LOCAL_LEASE_MS = 90000, LOCAL_QUEUE_MAX = 400;
 // Queue priorities: aspirants 0, votes 1, other questions 2, daily life 3, school and night school 4.
 // Aspirants and votes always go first. The rest is shared: while training jobs are waiting they get
@@ -191,6 +191,21 @@ const envNum = (k, d, lo, hi) => { const v = Number(process.env[k]); return Numb
 export const LOCAL_TRAIN_SHARE = envNum('LOCAL_TRAIN_SHARE', 0.4, 0, 1);
 const LOCAL_TRAIN_WAIT_MS = envNum('LOCAL_TRAIN_WAIT_MS', 900000, 60000, 3600000);
 export const localOnline = () => Date.now() - LOCAL.lastPull < 20000;
+// The local model has a small context (LOCAL_CTX tokens, default 3072). A prompt that cannot fit (estimated at 3.2
+// characters a token, plus the reply the runner allows, LOCAL_REPLY_TOKENS = its num_predict 400) is never queued:
+// it would be cut or choke the runner (owner, 29 Nov: a ballot of 1,690 candidates came to 177,549 tokens). The
+// question goes the next way (paid API within budget, memory, offline) and is counted as localBrain.tooLong.
+export const LOCAL_CTX = Math.round(envNum('LOCAL_CTX', 3072, 256, 1048576));
+const LOCAL_REPLY_TOKENS = Math.round(envNum('LOCAL_REPLY_TOKENS', 400, 0, 32768));
+export const localTokens = ({ system = '', user = '', options = null } = {} as any) =>
+  Math.ceil((String(system || '').length + String(user || '').length + (options ? JSON.stringify(options).length : 0)) / 3.2) + LOCAL_REPLY_TOKENS;
+let tooLongLog = { at: 0, n: 0 };
+function noteTooLong(kind, tokens, chars) {
+  LOCAL.tooLong++; tooLongLog.n++;
+  if (Date.now() - tooLongLog.at < 600000) return; // one line per 10 minutes: the kind and the size, never the text
+  console.log(`[local] ${tooLongLog.n} prompt(s) too long for the local brain since the last note; latest: kind ${String(kind).slice(0, 20)}, ~${tokens} tokens (${chars} chars) > LOCAL_CTX ${LOCAL_CTX}`);
+  tooLongLog = { at: Date.now(), n: 0 };
+}
 // who is waiting on the local brain right now (the data centre's occupants): agent id, the kind of question, since
 // when and whether the runner has it; never the prompt itself
 export function localQueueView(limit = 60) {
@@ -202,7 +217,7 @@ export function localQueueView(limit = 60) {
   out.sort((x, y) => x.since - y.since);
   return { total: out.length, list: out.slice(0, Math.max(0, limit)) };
 }
-export function localStatus() { return { online: localOnline(), model: LOCAL.model, queued: [...LOCAL.jobs.values()].filter(j => j.answer == null).length, answered: LOCAL.answered, expired: LOCAL.expired, trainExpired: LOCAL.trainExpired, trainShare: LOCAL_TRAIN_SHARE,
+export function localStatus() { return { online: localOnline(), model: LOCAL.model, queued: [...LOCAL.jobs.values()].filter(j => j.answer == null).length, answered: LOCAL.answered, expired: LOCAL.expired, trainExpired: LOCAL.trainExpired, tooLong: LOCAL.tooLong, ctx: LOCAL_CTX, trainShare: LOCAL_TRAIN_SHARE,
   queuedTrain: [...LOCAL.jobs.values()].filter(j => j.answer == null && j.priority >= TRAIN_PRIORITY).length, runner: LOCAL.runner }; }
 // What the runner says it is (scripts/local-brain.mjs sends it with every pull). Shown on /api/state, so only
 // known fields survive, each a clamped number or a boolean; anything else (strings, nested objects) is dropped.
@@ -275,6 +290,9 @@ export function workerAnswer(id, text, model = null) {
 function askLocal(qid, a, { system, user, kind, format, options, domain = null }, priority) {
   let j = LOCAL.jobs.get(qid);
   if (!j) {
+    // too long for the local model's context: never queued, the caller goes the next way
+    const tokens = localTokens({ system, user, options });
+    if (tokens > LOCAL_CTX) { noteTooLong(kind, tokens, String(system || '').length + String(user || '').length); return { tooLong: true }; }
     const train = priority >= TRAIN_PRIORITY;
     const trainJobs = () => [...LOCAL.jobs.values()].filter(x => x.priority >= TRAIN_PRIORITY);
     if (train && trainJobs().length >= LOCAL_TRAIN_MAX) return null; // the school waits for room
@@ -631,6 +649,7 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   if (!paid) {
     if (!wait || !localOnline()) return { text: null, engine: 'offline' };
     const r = local();
+    if (r?.tooLong) return { text: null, engine: 'offline (too long for the local brain)' };
     behaviour(r);
     return r || { text: null, engine: 'offline (local queue full)' };
   }

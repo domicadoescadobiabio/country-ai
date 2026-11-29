@@ -208,6 +208,9 @@ const ctx = {
   cfg: CFG, llm, say, log: logActivity, emit,
   agent: id => citizenById(S, id),
   archiveBallots: (id, digest, list) => store.archiveBallots(id, digest, list),
+  // read-only: the archived anonymised ballots of an election (null if none), e.g. for an Audit Office recount after
+  // the election left S.elections.list (#1298)
+  ballotsOf: id => store.ballotsOf(id),
   // the school's distillation set: called through saveExample() in src/brains.ts, which masks the text first
   trainExample: e => store.trainAdd(e, CFG.trainExamplesMax),
   // examples kept per field of study ({ total, byDomain }, cached 30 s): the school sends teacher-only lessons to the
@@ -1141,8 +1144,19 @@ const server = http.createServer(async (req, res) => {
     }
     const em = req.method === 'GET' && p.match(/^\/api\/elections\/(\d{1,6})$/);
     if (em) {
-      const e = (S.elections?.list || []).find(x => x.id === Number(em[1]));
-      if (!e) return send(res, 404, { error: 'no such election' });
+      const id = Number(em[1]);
+      const e = (S.elections?.list || []).find(x => x.id === id);
+      if (!e) {
+        // an election that has left the state's list (the newest 60 are kept): its anonymised ballots stay in the
+        // archive table and its result on the ledger, so it can still be recounted (#1298)
+        const rec = store.ballotsRecord?.(id);
+        if (!rec) return send(res, 404, { error: 'no such election' });
+        const led = store.ledgerFind?.('election_result', { election: id });
+        const d = led?.data || {};
+        return send(res, 200, { election: { id, archived: true, office: d.office ?? null, city: d.city ?? null, kind: d.kind ?? null, winners: d.winners ?? null, outcome: d.outcome ?? null,
+          digest: rec.digest || d.digest || null, ballots: Array.isArray(rec.ballots) ? rec.ballots.length : 0, metrics: d.metrics ?? null, ledgerSeq: led?.seq ?? null, day: led?.day ?? null },
+          anonymisedBallots: rec.ballots });
+      }
       // anonymised ballots (sorted, no voter ids) so anyone can recount; never the secret ballot box
       return send(res, 200, { election: publicElection(S, e), anonymisedBallots: e.result?.anonymisedBallots || store.ballotsOf(e.id) || null });
     }

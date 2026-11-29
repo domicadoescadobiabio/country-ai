@@ -113,6 +113,13 @@ try {
     check('ledger pages filter by kind and keep each entry\'s own seq and hash', pk.length === 2 && pk.every(e => e.kind === 'pardon') && pk[1].seq === 3 && pk[1].prev === st.page(1, 1)[0].hash, JSON.stringify(pk.map(e => [e.seq, e.kind])));
     check('a kind page chains on seq (after) and a negative limit is not "everything"', st.page(1, 100, 'pardon').length === 1 && st.page(0, -1).length === 1 && st.page(0, 100, 'nothing_here').length === 0);
     check('the ledger chain still verifies', st.verify().ok);
+    // an election that left the state's list: its archived ballots (with digest) and its ledger result (#1298)
+    st.archiveBallots(7, 'dg7', ['a>b', 'BLANK', 'b']);
+    st.append({ day: 2, kind: 'election_result', actor: 'commission', data: { election: 7, office: 'mayor', winners: ['a'], digest: 'dg7' } });
+    const br = st.ballotsRecord(7), lf = st.ledgerFind('election_result', { election: 7 });
+    check('archive lookups: ballotsRecord gives the ballots and their digest, ledgerFind the first matching entry; unknown or junk is null',
+      br?.digest === 'dg7' && br.ballots.length === 3 && lf?.data?.office === 'mayor' && typeof lf.seq === 'number' && st.ballotsRecord(8) === null
+      && st.ledgerFind('election_result', { election: 8 }) === null && st.ledgerFind('election_result', { "election') OR 1=1 --": 1 }) === null, JSON.stringify({ br, lf }));
     // the school's distillation set: append-only rows, the oldest dropped past the cap
     for (let i = 1; i <= 5; i++) st.trainAdd({ day: 1, purpose: 'train', question: `q${i}`, teacher: `t${i}`, explanation: 'e', student: 's', score: i / 5, teacherEngine: 'openrouter:x', studentEngine: 'local:y' }, 3);
     const tp = st.trainPage(0, 100);
@@ -748,6 +755,18 @@ try {
   const dbad = await fetch(BASE + "/api/decisions?type=x'%20OR%201=1");
   const dbad2 = await fetch(BASE + '/api/decisions?agent=../../etc');
   check('/api/decisions rejects a malformed type or agent', dbad.status === 400 && dbad2.status === 400, `${dbad.status} ${dbad2.status}`);
+  // #1298: an election that left the list of the newest 60 still answers from the ballot archive and the ledger
+  {
+    const listed = new Set((await get('/api/state')).elections?.list?.map(e => e.id) || (await get('/api/elections')).elections.map(e => e.id));
+    const results = (await (await fetch(BASE + '/api/ledger?kind=election_result&limit=500')).json()).entries || [];
+    const gone = results.map(r => r.data?.election).filter(id => Number.isInteger(id) && !listed.has(id)).slice(0, 5);
+    const answers = [];
+    for (const id of gone) { const r = await fetch(`${BASE}/api/elections/${id}`); answers.push({ id, status: r.status, body: r.status === 200 ? await r.json() : null }); }
+    const okAll = answers.every(a => a.status === 404 || (a.body?.election?.archived === true && a.body.election.id === a.id && Array.isArray(a.body.anonymisedBallots) && a.body.election.ballots === a.body.anonymisedBallots.length && typeof a.body.election.ledgerSeq === 'number'));
+    check('an election no longer in the state list is still served from the archive (archived: true, its anonymised ballots, the ledger result); a never-archived one is 404',
+      okAll && (gone.length === 0 || answers.some(a => a.status === 200)) && (await fetch(BASE + '/api/elections/999999')).status === 404,
+      JSON.stringify({ gone, answers: answers.map(a => [a.id, a.status, a.body?.election?.ballots]) }));
+  }
 
   // the switch on a real server with real days: once on the ledger, the day kept, nothing recorded again after a restart
   await realClockChecks();
