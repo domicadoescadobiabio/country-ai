@@ -26,6 +26,8 @@ const mock = http.createServer((req, res) => {
     if (isClaude && body.fallbacks) seen.fallbacksParam = body.fallbacks;
     if (isClaude) (seen.claudeFallbacks ||= {})[body.model] = body.fallbacks ?? null;
     // an OpenRouter account with no credit left answers 402 to every call (17 Nov)
+    // an account that runs out of credit and is topped up later: 402 while seen.orBroke is set
+    if (!isClaude && req.headers.authorization === 'Bearer test-or-flaky' && seen.orBroke) { res.writeHead(402, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Insufficient credits"}}'); }
     if (!isClaude && req.headers.authorization === 'Bearer test-or-broke') { res.writeHead(402, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Insufficient credits"}}'); }
     // ...and 403 when one input is flagged by moderation (a visitor's words): that must not pause OpenRouter (#981)
     if (!isClaude && req.headers.authorization === 'Bearer test-or-mod') { res.writeHead(403, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Input flagged by moderation"}}'); }
@@ -122,6 +124,37 @@ try {
     check('OpenRouter 402 (no credit): the first call fails, then OpenRouter is paused: later calls are not sent, not counted as errors, and the pause says why and until when',
       r1.text == null && r2.text == null && r3.via === 'offline (openrouter paused)' && hits() - h0 === 1 && llmP.usage.errors === 1 && pz?.status === 402 && /credit/.test(pz.reason) && pz.skipped === 2 && new Date(pz.until) > new Date() && llmP.orPaused() === true,
       JSON.stringify({ sent: hits() - h0, errors: llmP.usage.errors, paused: pz, vias: [r1.via, r2.via, r3.via] }));
+    // (30 Nov: 66 of 70 calls failed with 402) when a pause ends ONE call probes while the others keep waiting; each
+    // 402 in a row doubles the pause (15, 30, 60 ... at most 240 min); an answer ends it and resets the pause
+    {
+      const llmF = makeLLM({ anthropicKey: 'test-claude', orKey: 'test-or-flaky', orBase: MOCK, llmPerMin: 5000, claudeModel: 'claude-opus-5-5' }, () => {});
+      const ask = () => llmF.askDetailed({ model: OR_T, system: 's', user: 'Pick A or B.', route: 'openrouter' });
+      const realNow = Date.now; let shift = 0; Date.now = () => realNow() + shift;
+      const pauseMin = () => Math.round((Date.parse(llmF.usage.openrouterPaused.until) - Date.now()) / 60000);
+      try {
+        seen.orBroke = true;
+        const f0 = hits();
+        await ask(); const p1 = pauseMin();                                   // 1st 402: 15 min
+        shift += 16 * 60000;
+        const burst = await Promise.all(Array.from({ length: 6 }, ask));     // pause over: 6 at once, only 1 is sent
+        const sentBurst = hits() - f0 - 1, p2 = pauseMin();                    // its 402: 30 min
+        shift += 31 * 60000; await ask(); const p3 = pauseMin();              // 60 min
+        for (let i = 0; i < 4; i++) { shift += 241 * 60000; await ask(); }   // capped at 240
+        const p4 = pauseMin(), errs = llmF.usage.errors;
+        seen.orBroke = false;                                                   // topped up
+        shift += 241 * 60000;
+        const back = await ask(), after = await ask();
+        check('OpenRouter 402 again and again: after a pause one call probes while the others wait (6 at once: 1 sent), each 402 doubles the pause (15, 30, 60, at most 240 min)',
+          p1 === 15 && sentBurst === 1 && burst.filter(r => r.via === 'offline (openrouter paused)').length === 5 && p2 === 30 && p3 === 60 && p4 === 240 && errs === 7,
+          JSON.stringify({ p1, sentBurst, p2, p3, p4, errs, vias: burst.map(r => r.via) }));
+        check('OpenRouter topped up: the probe answers, the pause is over (openrouterPaused null) and the next call goes straight through',
+          back.text && back.via === `openrouter:${OR_T}` && after.text && llmF.usage.openrouterPaused === null && llmF.orPaused() === false,
+          JSON.stringify({ back: back.via, after: after.via, paused: llmF.usage.openrouterPaused }));
+        // and the next outage starts again at 15 minutes
+        seen.orBroke = true; await ask(); const pAgain = pauseMin(); seen.orBroke = false;
+        check('after a recovery the next 402 pauses for the base 15 minutes again', pAgain === 15, String(pAgain));
+      } finally { Date.now = realNow; seen.orBroke = false; }
+    }
     // a 403 (moderation flagged one input, e.g. a visitor's words) is an error for that call only: never a pause
     const llmM = makeLLM({ anthropicKey: 'test-claude', orKey: 'test-or-mod', orBase: MOCK, llmPerMin: 5000, claudeModel: 'claude-opus-5-5' }, () => {});
     const m0 = hits();

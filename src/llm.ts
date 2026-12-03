@@ -18,7 +18,7 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
   const orBase = (cfg.orBase || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
   const usage = { calls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, errors: 0, claude: 0, openrouter: 0, fallbacks: 0, costUsd: 0,
     errorsByModel: {} as Record<string, { errors: number; lastKind: string; lastStatus: number | null; lastAt: string }>,
-    openrouterPaused: null as null | { status: number; reason: string; until: string; skipped: number } };
+    openrouterPaused: null as null | { status: number; reason: string; until: string; skipped: number; strikes?: number } };
   // Per-model failure counts so a broken model can be spotted on /api/state. Only the kind, the HTTP status
   // and the time are kept (never the provider's message, which can echo request details). The key set is
   // bounded: model ids come from config and the founders' list, but cap it anyway.
@@ -27,11 +27,15 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
   // paused for OPENROUTER_PAUSE_MIN minutes (default 15) instead of being asked again and again (17 Nov: 198 of 198
   // calls failed with 402). Paused calls are not sent, not counted as errors and use no LLM_PER_MIN place; usage
   // .openrouterPaused says why and until when (the monitor reads it). After the pause one call tries again.
+  // (30 Nov: 66 of 70 calls failed with 402 over ten hours) When a pause ends, ONE call tries again (a probe) while the
+  // others still wait for its answer; every 402/401 in a row doubles the pause, up to OPENROUTER_PAUSE_MAX_MIN
+  // (default 240), and an answer from OpenRouter ends it and resets the pause to OPENROUTER_PAUSE_MIN.
   const OR_PAUSE_MS = Math.min(1440, Math.max(1, Number(process.env.OPENROUTER_PAUSE_MIN) || 15)) * 60000;
-  let orPausedUntil = 0;
+  const OR_PAUSE_MAX_MS = Math.max(OR_PAUSE_MS, Math.min(1440, Math.max(1, Number(process.env.OPENROUTER_PAUSE_MAX_MIN) || 240)) * 60000);
+  let orPausedUntil = 0, orStrikes = 0, orProbing = false;
+  // read-only: true while paused or while the one probe call is out (nobody else should send to OpenRouter now)
   const orPaused = () => {
-    if (Date.now() < orPausedUntil) return true;
-    if (usage.openrouterPaused) usage.openrouterPaused = null;
+    if (Date.now() < orPausedUntil || orProbing) return true;
     return false;
   };
   function noteError(key: string, kind: string, status: number | null = null) {
@@ -108,7 +112,7 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
       // real cost when OpenRouter reports it; otherwise a cautious estimate ($1 / $5 per million tokens)
       lastCost = Number(j.usage?.cost) || ((j.usage?.prompt_tokens || 0) * 1 + (j.usage?.completion_tokens || 0) * 5) / 1e6;
       usage.costUsd += lastCost;
-      return j.choices?.[0]?.message?.content || null;
+      return { text: j.choices?.[0]?.message?.content || null, accountFail: false };
     } catch (e) {
       // abort = our 90 s timer fired (it also aborts a body still streaming in r.json())
       const kind = e?.kind || (e?.name === 'AbortError' || ac.signal.aborted ? 'timeout' : 'network');
@@ -116,13 +120,15 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
       // only 402 (no credit) and 401 (key refused) pause it: OpenRouter also answers 403 when one INPUT is flagged by
       // moderation, and a visitor's words (/api/say) must never be able to switch OpenRouter off for everyone (#981)
       if ([401, 402].includes(e?.status)) {
-        orPausedUntil = Date.now() + OR_PAUSE_MS;
+        const ms = Math.min(OR_PAUSE_MAX_MS, OR_PAUSE_MS * 2 ** Math.min(10, orStrikes));
+        orStrikes++;
+        orPausedUntil = Date.now() + ms;
         usage.openrouterPaused = { status: e.status, reason: e.status === 402 ? 'payment required: the OpenRouter account has no credit left' : 'the OpenRouter key was refused',
-          until: new Date(orPausedUntil).toISOString(), skipped: usage.openrouterPaused?.skipped || 0 };
-        log('engine', `OpenRouter ${e.status}: paused for ${Math.round(OR_PAUSE_MS / 60000)} min (${usage.openrouterPaused.reason})`);
+          until: new Date(orPausedUntil).toISOString(), skipped: usage.openrouterPaused?.skipped || 0, strikes: orStrikes };
+        log('engine', `OpenRouter ${e.status}: paused for ${Math.round(ms / 60000)} min (${usage.openrouterPaused!.reason})`);
       }
       log('engine', `OpenRouter: ${kind === 'timeout' ? `timeout (${model})` : String(e.message).slice(0, 70)}`);
-      return null;
+      return { text: null, accountFail: [401, 402].includes(e?.status) };
     } finally { clearTimeout(t); }
   }
 
@@ -149,7 +155,16 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
       return { text: text || null, via: `claude:${claudeId}`, cost: lastCost };
     }
     lastCost = 0;
-    let text = paused ? null : cleanText(await askOpenRouter({ model: model || 'meta-llama/llama-4-maverick', system, user, maxTokens, effort }), maxText);
+    // after a pause this call is the one probe (set before the request goes out, so calls made meanwhile wait)
+    const probe = !paused && orStrikes > 0;
+    if (probe) orProbing = true;
+    let text = null;
+    try {
+      const out = paused ? null : await askOpenRouter({ model: model || 'meta-llama/llama-4-maverick', system, user, maxTokens, effort });
+      text = out ? cleanText(out.text, maxText) : null;
+      // the probe got anything but 401/402 (an answer, or a failure that is not about the account): the pause is over
+      if (probe && out && !out.accountFail) { orStrikes = 0; usage.openrouterPaused = null; log('engine', 'OpenRouter answers again: pause over'); }
+    } finally { if (probe) orProbing = false; }
     cost += lastCost;
     if (text) return { text, via: `openrouter:${model}`, cost };
     if (paused) usage.openrouterPaused!.skipped++;
