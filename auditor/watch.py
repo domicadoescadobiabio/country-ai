@@ -458,34 +458,35 @@ def llm_errors(state: dict, memo: dict) -> list[dict]:
     return out
 
 
-OPENROUTER_DOWN = (401, 402)  # account-wide: key rejected, credits exhausted (403 is moderation of one input)
+OPENROUTER_DOWN = (401, 402)  # account-wide: key rejected, out of credit (403 is moderation of one input)
 
 
 def _provider_cause(status) -> str:
-    return {402: "credits exhausted (top up OpenRouter)", 401: "API key rejected"}.get(status, f"HTTP {status}")
+    return {402: "OpenRouter out of credit (owner must top up)",
+            401: "OpenRouter API key rejected (owner must replace it)"}.get(status, f"OpenRouter paused (HTTP {status})")
 
 
 def openrouter_paused(state: dict) -> dict | None:
     """One alarm naming the cause when OpenRouter is down for the whole republic.
 
     Reads `llmUsage.openrouterPaused` ({status, reason, until, skipped}); before that field ships, a last error
-    of 402/401 on any OpenRouter model means the same; a 403 is moderation flagging one input, not the account
-    (the errors/calls ratio stays high while paused,
-    because skipped calls are no longer counted, so the ratio alone says nothing about the cause)."""
+    of 402/401 on any OpenRouter model means the same; a 403 is moderation flagging one input, not the account.
+    While paused the server sends one probe call per pause (the pause doubles up to 4 h), so the errors/calls ratio
+    stays high and says nothing about the cause: this alarm names it instead."""
     usage = state.get("llmUsage") or {}
     p = usage.get("openrouterPaused")
     if isinstance(p, dict) and p.get("status"):
         return _alarm("negara:openrouter-paused", "negara",
-                      f"OpenRouter paused: {_provider_cause(p.get('status'))}"
-                      + (f", {p.get('reason')}" if p.get("reason") else "")
-                      + (f"; retry after {p.get('until')}" if p.get("until") else "")
+                      _provider_cause(p.get("status"))
+                      + (f": {p.get('reason')}" if p.get("reason") else "")
+                      + (f"; next probe after {p.get('until')}" if p.get("until") else "")
                       + (f"; {p.get('skipped')} calls skipped" if p.get("skipped") else ""))
     if "openrouterPaused" in usage:
         return None  # the server says it is not paused
     for model, e in ((usage.get("errorsByModel") or {}).items()):
         if model.startswith("openrouter:") and e.get("lastStatus") in OPENROUTER_DOWN:
             return _alarm("negara:openrouter-paused", "negara",
-                          f"OpenRouter failing: {_provider_cause(e.get('lastStatus'))} ({model}, {e.get('errors')} errors, "
+                          f"{_provider_cause(e.get('lastStatus'))} ({model}, {e.get('errors')} errors, "
                           f"last at {e.get('lastAt')})")
     return None
 

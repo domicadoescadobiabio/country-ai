@@ -93,10 +93,13 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
         obs["holdersError"] = str(exc)
         full = st
     obs["invariants"] = run_all(full)
+    if full.get("_unverifiedHolders"):
+        obs["unverifiedHolders"] = full["_unverifiedHolders"]  # skipped by the holder check: lookup kept failing
     health = None
     try:
         health = src.health()
         obs["build"] = health.get("build")
+        obs["mem"] = health.get("mem")  # heapUsedMB / rssMB, kept so the last values before an outage are on file
     except Exception as exc:
         obs["healthError"] = str(exc)
     by_kind = None

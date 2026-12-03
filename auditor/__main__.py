@@ -47,7 +47,10 @@ def cmd_recount(a) -> int:
 
 
 def cmd_check(a) -> int:
-    res = invariants.run_all(ApiSource(a.url).state_with_holders())
+    st = ApiSource(a.url).state_with_holders()
+    res = invariants.run_all(st)
+    if st.get("_unverifiedHolders"):
+        res["unverifiedHolders"] = st["_unverifiedHolders"]  # not checked: /api/citizens/<id> kept failing
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["ok"] else 2
 

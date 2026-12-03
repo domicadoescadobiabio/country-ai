@@ -125,9 +125,17 @@ class ApiSource:
         st = self.state()
         listed = {a.get("id") for a in st.get("citizens") or []}
         missing = sorted({i for ids in (st.get("seats") or {}).values() for i in ids or [] if i not in listed})
-        extra = [c for c in (self.citizen(i) for i in missing) if c]
-        if extra:
-            st = {**st, "citizens": [*(st.get("citizens") or []), *extra]}
+        extra, unverified = [], []
+        for i in missing:
+            try:
+                c = self.citizen(i)
+            except (ConnectionError, OSError, ValueError):
+                unverified.append(i)  # could not ask: never report a failed lookup as a missing citizen
+                continue
+            if c:
+                extra.append(c)
+        if extra or unverified:
+            st = {**st, "citizens": [*(st.get("citizens") or []), *extra], "_unverifiedHolders": unverified}
         return st
 
     def policies(self) -> list[dict]:

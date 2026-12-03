@@ -43,6 +43,23 @@ class HoldersTest(unittest.TestCase):
         res = invariants.run_all(src.state_with_holders())
         self.assertEqual(res["checks"]["nobody in jail holds an office"], ["p is jailed but holds president"])
 
+    def test_a_failed_lookup_is_skipped_not_reported(self):
+        class Flaky(FakeSource):
+            def get(self, path, **params):
+                if path.endswith("/c2"):
+                    raise ConnectionError("502")
+                return super().get(path, **params)
+        src = Flaky(self.st(), {"p": holder("p", "president")})
+        st = src.state_with_holders()
+        self.assertEqual(st["_unverifiedHolders"], ["c2"])
+        self.assertEqual(invariants.run_all(st)["checks"]["every seat holder exists and is free"], [])
+
+    def test_unchecked_holders_show_in_the_report(self):
+        from auditor import report
+        base = {"ts": 0, "stats": {}, "treasury": 0, "invariants": {"checks": {"every seat holder exists and is free": []}}}
+        md = report.build([{**base, "unverifiedHolders": ["c2"]}, {**base, "ts": 3_600_000, "unverifiedHolders": ["c2"]}], None)
+        self.assertIn("seat holders not checked (their /api/citizens lookup failed): c2 (2×)", md)
+
     def test_odd_ids_are_never_requested(self):
         src = FakeSource({"seats": {"council": ["../admin"]}, "citizens": []}, {})
         src.state_with_holders()

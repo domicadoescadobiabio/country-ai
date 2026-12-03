@@ -61,6 +61,11 @@ def build(obs: list[dict], ledger: list[dict] | None, names: dict[str, str] | No
         starts = len({b.get("startedAt") for b in builds})
         w(f"- Builds seen: code {', '.join(sorted({str(b.get('code')) for b in builds}))}; "
           f"{deploys} deployment(s), {starts} server start(s), so {max(0, starts - deploys)} restart(s) without a deploy.")
+    mems = [(o["ts"], o["mem"]) for o in ok_obs if isinstance(o.get("mem"), dict)]
+    if mems:
+        peak = max(mems, key=lambda m: m[1].get("rssMB") or 0)
+        w(f"- Memory: last heap {mems[-1][1].get('heapUsedMB')} MB, rss {mems[-1][1].get('rssMB')} MB "
+          f"({_fmt_ts(mems[-1][0])}); peak rss {peak[1].get('rssMB')} MB at {_fmt_ts(peak[0])}.")
     paused = [o for o in ok_obs if o.get("paused")]
     if paused:
         w(f"- The nation was paused in {len(paused)} observations.")
@@ -110,6 +115,10 @@ def build(obs: list[dict], ledger: list[dict] | None, names: dict[str, str] | No
     for name in names_all:
         n = tally[name]
         w(f"- {'✅' if not n else '⚠️'} {name}" + (f": broken in {n} observations, e.g. {examples[name]}" if n else ""))
+    unverified: Counter = Counter(i for o in ok_obs for i in o.get("unverifiedHolders") or [])
+    if unverified:
+        w(f"- ❔ seat holders not checked (their /api/citizens lookup failed): "
+          + ", ".join(f"{nm(i)} ({n}×)" for i, n in unverified.most_common(10)))
     w("")
 
     # ---- what happened

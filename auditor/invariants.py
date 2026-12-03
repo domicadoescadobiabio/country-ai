@@ -29,12 +29,16 @@ def _citizens(s: dict) -> dict:
 
 @check("every seat holder exists and is free")
 def seat_holders_exist(s: dict) -> list[str]:
+    """`/api/state.citizens` is a capped public list (notable citizens only); the source adds the holders it
+    omits from /api/citizens/<id>. A holder whose lookup failed is skipped, never reported as not a citizen."""
     cs, out = _citizens(s), []
+    unverified = set(s.get("_unverifiedHolders") or [])
     for office, ids in (s.get("seats") or {}).items():
         for i in ids or []:
             a = cs.get(i)
             if not a:
-                out.append(f"{office}: holder {i} is not a citizen")
+                if i not in unverified:
+                    out.append(f"{office}: holder {i} is not a citizen")
             elif a.get("status") in ("jailed", "left"):
                 out.append(f"{office}: holder {a['name']} is {a['status']}")
     return out

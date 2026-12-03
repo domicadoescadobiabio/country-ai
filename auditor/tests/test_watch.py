@@ -230,10 +230,19 @@ class OpenRouterPausedTest(unittest.TestCase):
         st = {"llmUsage": {"openrouterPaused": {"status": 402, "reason": "insufficient credits", "until": "15:00", "skipped": 40}}}
         a = watch.openrouter_paused(st)
         self.assertEqual(a["key"], "negara:openrouter-paused")
-        self.assertIn("credits exhausted", a["text"])
+        self.assertTrue(a["text"].startswith("OpenRouter out of credit (owner must top up)"), a["text"])
+        self.assertIn("next probe after 15:00", a["text"])
         self.assertIn("40 calls skipped", a["text"])
         st["llmUsage"]["openrouterPaused"]["status"] = 401
         self.assertIn("key rejected", watch.openrouter_paused(st)["text"])
+
+    def test_paused_probes_are_not_a_generic_error_rate_alarm(self):
+        # one 402 probe per pause keeps errors/calls high; only the named cause is reported
+        st = {"llmUsage": {"calls": 40, "errors": 38,
+                           "openrouterPaused": {"status": 402, "until": "16:00", "skipped": 900},
+                           "errorsByModel": {"openrouter:m": {"errors": 38, "lastKind": "http", "lastStatus": 402}}}}
+        keys = [a["key"] for a in watch.evaluate(st, None, None, {})["alarms"]]
+        self.assertEqual(keys, ["negara:openrouter-paused"])
 
     def test_403_is_moderation_not_the_account(self):
         st = {"llmUsage": {"errorsByModel": {"openrouter:m": {"errors": 3, "lastKind": "http", "lastStatus": 403}}}}
@@ -257,7 +266,7 @@ class OpenRouterPausedTest(unittest.TestCase):
 
     def test_fallback_from_errors_and_no_duplicate_per_model(self):
         st = {"llmUsage": {"errorsByModel": {"openrouter:m": {"errors": 434, "lastKind": "http", "lastStatus": 402}}}}
-        self.assertIn("credits exhausted", watch.openrouter_paused(st)["text"])
+        self.assertIn("OpenRouter out of credit (owner must top up)", watch.openrouter_paused(st)["text"])
         self.assertEqual(watch.llm_errors(st, {}), [])
         keys = {a["key"] for a in watch.evaluate(st, None, None, {})["alarms"]}
         self.assertIn("negara:openrouter-paused", keys)
