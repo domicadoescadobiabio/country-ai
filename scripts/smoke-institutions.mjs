@@ -762,6 +762,14 @@ async function electionsTrimChecks(check) {
   check('elections: one waiting for certification keeps only its anonymised list for the Audit Office; stuck past 3 days after its audit it is trimmed too', !voterData(fresh) && Array.isArray(fresh.result.anonymisedBallots) && !stuck.result.anonymisedBallots && stuck.trimmed === true);
   const recounted = recount({ ...done, result: { ...done.result, anonymisedBallots: archived[1] } });
   check('elections: the recount from the archive table still matches the official result and digest', recounted.ok && recounted.digestOk && archived[1].length === 300 && archived[2]?.length === 300, JSON.stringify(recounted));
+  {
+    // #1320: an election waiting for certification whose anonymised list left the state is recounted from the archive
+    const ao = await import('../src/auditoffice.ts');
+    const w = mkE(5, 'certify'); const list = w.result.anonymisedBallots; delete w.result.anonymisedBallots;
+    const cx = { ...ctx, S: { day: 20, constitutionVersion: 6, elections: { list: [w] } }, ballotsOf: id => (id === 5 ? list : null) };
+    await ao.institution.tick(cx);
+    check('audit office: an election in certification without its anonymised list in the state is recounted from the archive (ctx.ballotsOf) and matches', w.audit?.ok === true && !w.result.anonymisedBallots && cx.S.audit.mismatches === 0, JSON.stringify(w.audit));
+  }
   check('elections: the boot migration runs once, on the record (elections_trimmed with the count and the bytes)', m && m.elections >= 2 && m.bytesAfter < m.bytesBefore && ledger.filter(l => l.kind === 'elections_trimmed').length === 1 && el.migrateElections(ctx) === null && Math.abs(before - m.bytesBefore) < 10, JSON.stringify({ m, before }));
   // the list keeps every running election and the last FINAL_KEEP final ones
   for (let i = 0; i < 80; i++) ctx.S.elections.list.push({ id: 100 + i, stage: 'done', result: { winners: [] }, trimmed: true });
@@ -834,6 +842,8 @@ async function electionsTrimChecks(check) {
     check('elections: a final ballot of hundreds keeps every id but the manifesto only of the winners and the first 60', old.candidates.length === 200 && old.candidates.filter(c => c.manifesto).length === 61 && old.candidates.find(c => c.id === 'z150').manifesto, String(old.candidates.filter(c => c.manifesto).length));
     const pubEl = el.institution.publicState(ctx3.S).elections.find(x => x.id === 71);
     check('elections: /api/state shows at most 60 candidates of an election with their cards, and the total', pubEl.candidates.length === 60 && pubEl.candidatesTotal === 200, `${pubEl.candidates.length}/${pubEl.candidatesTotal}`);
+    const pubR = el.publicElection(ctx3.S, { ...old, replaces: ['lira-nonce-3'] }, 60);
+    check('elections: the public election shows which sitting holders\' seats are up (replaces, #1368), [] when none', JSON.stringify(pubR.replaces) === '["lira-nonce-3"]' && Array.isArray(pubEl.replaces), JSON.stringify(pubR.replaces));
   }
   // a petition keeps the signers' ids only while it is open; then only the count (src/council.ts)
   const S2 = { day: 9, bills: [{ id: 901, type: 'tax', stage: 'timelock', from: 0.1, value: 0.12, effectiveDay: 9, petition: ['p1', 'p2'], votes: {}, title: 'Tax Act test' }, { id: 900, type: 'tax', stage: 'enacted', petition: ['q1', 'q2', 'q3'], votes: {} }], laws: [], citizens: [], seats: { council: [] }, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200 }, constitutionVersion: 6, police: { incidents: [] }, cities: {} };

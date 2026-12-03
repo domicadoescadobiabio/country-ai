@@ -37,7 +37,15 @@ function recountPending(ctx: Ctx) {
   const { S } = ctx; const au = A(S);
   for (const e of (S.elections?.list || [])) {
     if (e.stage !== 'certify' || e.audit) continue;
-    const r = recount(e);
+    // the anonymised list stays in the state while an election waits for certification; if it was trimmed (#1298),
+    // the recount reads the archive table instead (ctx.ballotsOf, read-only). No list anywhere: the recount of nothing
+    // does not match the digest, and the Court decides (as before)
+    let src = e;
+    if (!Array.isArray(e.result?.anonymisedBallots)) {
+      const anon = typeof ctx.ballotsOf === 'function' ? ctx.ballotsOf(e.id) : null;
+      if (Array.isArray(anon)) src = { ...e, result: { ...e.result, anonymisedBallots: anon } };
+    }
+    const r = recount(src);
     e.audit = { ok: r.ok, day: S.day, winners: r.winners };
     au.recounts++;
     ctx.record('audit_recount', 'audit_office', { election: e.id, ok: r.ok, recount: r.winners, official: r.official, ballots: r.ballots, digestOk: r.digestOk });

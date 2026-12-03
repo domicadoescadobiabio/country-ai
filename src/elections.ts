@@ -775,6 +775,8 @@ export function publicElection(S: State, e: Election, maxCandidates = Infinity) 
     stageEndsAt: e.stage in HOURS ? e.stageAt + stageHours(e)[e.stage] * (e.hourMs || 3600000) : null, founding: !!e.founding,
     candidates: cands.map(c => ({ id: c.id, manifesto: c.manifesto, card: card(S, citizenById(S, c.id) || { id: c.id, name: c.id }, e.office) })),
     candidatesTotal: e.candidates.length,
+    // sitting holders whose seats are up in this election (seats = empty seats + replaces.length): public, like the seats
+    replaces: Array.isArray(e.replaces) ? e.replaces.slice(0, 100) : [],
     electorate: e.electorate?.length ?? e.electorateSize ?? null, voted: e.voted ?? Object.keys(e.ballots || {}).length,
     result: e.result && { winners: e.result.winners, outcome: e.result.outcome, metrics: e.result.metrics, digest: e.result.digest, rounds: e.result.detail?.rounds || null, spread: e.result.detail?.spread || null, sanctioned: e.result.sanctioned, excused: e.result.excused, ballots: e.result.ballotCount ?? e.result.anonymisedBallots?.length ?? 0, void: !!e.result.void },
     sampled: e.sample?.length ?? e.sampleSize ?? null,
