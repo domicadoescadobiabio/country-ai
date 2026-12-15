@@ -71,9 +71,10 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // RUNNER_VERSION goes up whenever the runner's behaviour changes. 2 = daily-life temperature + reload on change;
 // 3 = llama.cpp backend with LoRA adapters (backend, adapter and loraScale say which);
 // 4 = adapters (every adapter in use: in LLAMA_LORAS and loaded by llama-server) and byAdapter (answers per adapter);
-// 5 = a prompt too long for the context is reported failed at once (no retry, no wait), logged once a minute.
+// 5 = a prompt too long for the context is reported failed at once (no retry, no wait), logged once a minute;
+// 6 = every call out has a time limit (server 30 s, model 170 s); a model call that runs out is reported failed.
 // adapter stays 'general' (or 'none') for servers that only know that field.
-const RUNNER_VERSION = 5;
+const RUNNER_VERSION = 6;
 const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
 const ADAPTER_NAME = /^[a-z0-9_]{1,32}$/;
@@ -90,11 +91,23 @@ const stats = { answered: 0, failed: 0, started: Date.now(), tokens: 0, tooLong:
 // prompts too long for the context in the last minute: one log line a minute instead of one per failure (owner, 29 Nov)
 const tooLongWindow = { n: 0, largest: 0 };
 
+// Every call out has a time limit (owner, 16 Dec: a runner sat for two days with its connections open and CPU at 0).
+// A call that runs out says so in one line, and the loop goes on. The limit covers the reply body as well (the
+// signal aborts the read too). SERVER_TIMEOUT_MS / BACKEND_TIMEOUT_MS: tests.
+const SERVER_TIMEOUT_MS = Math.max(1000, Number(process.env.SERVER_TIMEOUT_MS) || 30000);
+const BACKEND_TIMEOUT_MS = Math.max(1000, Number(process.env.BACKEND_TIMEOUT_MS) || 170000);
+const timedOut = e => e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.cause?.name === 'TimeoutError';
+async function timed(what, ms, run) {
+  try { return await run(AbortSignal.timeout(ms)); }
+  catch (e) { if (timedOut(e)) throw Object.assign(new Error(`${what}: no answer in ${Math.round(ms / 1000)} s`), { timeout: true }); throw e; }
+}
 async function server(pathname, body) {
-  const r = await fetch(URL_ + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': TOKEN }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
-  if (r.status === 401) throw new Error('the server refused the worker token');
-  if (!r.ok) throw new Error(`server ${r.status}`);
-  return r.json();
+  return timed(`server ${pathname}`, SERVER_TIMEOUT_MS, async signal => {
+    const r = await fetch(URL_ + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': TOKEN }, body: JSON.stringify(body), signal });
+    if (r.status === 401) throw new Error('the server refused the worker token');
+    if (!r.ok) throw new Error(`server ${r.status}`);
+    return r.json();
+  });
 }
 
 // Short, format-aware answers: the server only accepts a letter, a JSON object or one short paragraph.
@@ -110,14 +123,16 @@ const messages = job => [{ role: 'system', content: `${job.system}\n\n${instruct
 const noThink = t => String(t || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 
 async function answerOllama(job) {
-  const r = await fetch(`${OLLAMA}/api/chat`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(170000),
-    body: JSON.stringify({ model: MODEL, stream: false, think: false, keep_alive: -1, options: { temperature: temperature(job), num_predict: 400, num_ctx: CTX }, messages: messages(job) }),
+  return timed('ollama', BACKEND_TIMEOUT_MS, async signal => {
+    const r = await fetch(`${OLLAMA}/api/chat`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+      body: JSON.stringify({ model: MODEL, stream: false, think: false, keep_alive: -1, options: { temperature: temperature(job), num_predict: 400, num_ctx: CTX }, messages: messages(job) }),
+    });
+    if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 120)}`);
+    const j = await r.json();
+    stats.tokens += (j.prompt_eval_count || 0) + (j.eval_count || 0);
+    return { text: noThink(j.message?.content), model: `ollama/${MODEL}` };
   });
-  if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 120)}`);
-  const j = await r.json();
-  stats.tokens += (j.prompt_eval_count || 0) + (j.eval_count || 0);
-  return { text: noThink(j.message?.content), model: `ollama/${MODEL}` };
 }
 
 // llama-server: every loaded adapter is named in each request, the chosen one at LLAMA_LORA_SCALE and the rest
@@ -125,25 +140,27 @@ async function answerOllama(job) {
 const loraFor = name => LOADED_IDS.map(id => ({ id, scale: LORA_SCALE > 0 && id === LORAS.get(name) ? LORA_SCALE : 0 }));
 async function answerLlama(job) {
   const name = adapterFor(job);
-  const r = await fetch(`${LLAMA}/v1/chat/completions`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(170000),
-    body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: 400, messages: messages(job),
-      chat_template_kwargs: { enable_thinking: false }, lora: loraFor(name), cache_prompt: true,
-      ...(job.format === 'json' ? { response_format: { type: 'json_object' } } : {}) }),
-  });
-  if (!r.ok) {
-    const body = await r.text();
-    // 400 "the request exceeds the available context size": the same prompt can never fit, so it is not an error of
-    // llama-server (no retry, no wait, not a failure in a row): the caller reports it failed at once (owner, 29 Nov)
-    if (r.status === 400 && /exceed[^"]{0,40}context/i.test(body)) {
-      let tokens = 0; try { const e = JSON.parse(body)?.error || {}; tokens = Number(e.n_prompt_tokens) || 0; } catch { /* not JSON */ }
-      throw Object.assign(new Error('prompt too long for the context'), { tooLong: true, tokens });
+  return timed('llama-server', BACKEND_TIMEOUT_MS, async signal => {
+    const r = await fetch(`${LLAMA}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+      body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: 400, messages: messages(job),
+        chat_template_kwargs: { enable_thinking: false }, lora: loraFor(name), cache_prompt: true,
+        ...(job.format === 'json' ? { response_format: { type: 'json_object' } } : {}) }),
+    });
+    if (!r.ok) {
+      const body = await r.text();
+      // 400 "the request exceeds the available context size": the same prompt can never fit, so it is not an error of
+      // llama-server (no retry, no wait, not a failure in a row): the caller reports it failed at once (owner, 29 Nov)
+      if (r.status === 400 && /exceed[^"]{0,40}context/i.test(body)) {
+        let tokens = 0; try { const e = JSON.parse(body)?.error || {}; tokens = Number(e.n_prompt_tokens) || 0; } catch { /* not JSON */ }
+        throw Object.assign(new Error('prompt too long for the context'), { tooLong: true, tokens });
+      }
+      throw new Error(`llama-server ${r.status}: ${body.slice(0, 120)}`);
     }
-    throw new Error(`llama-server ${r.status}: ${body.slice(0, 120)}`);
-  }
-  const j = await r.json();
-  stats.tokens += (j.usage?.prompt_tokens || 0) + (j.usage?.completion_tokens || 0);
-  return { text: noThink(j.choices?.[0]?.message?.content), model: llamaLabel(name), adapter: LORA_SCALE > 0 ? name : null };
+    const j = await r.json();
+    stats.tokens += (j.usage?.prompt_tokens || 0) + (j.usage?.completion_tokens || 0);
+    return { text: noThink(j.choices?.[0]?.message?.content), model: llamaLabel(name), adapter: LORA_SCALE > 0 ? name : null };
+  });
 }
 const answer = BACKEND === 'llamacpp' ? answerLlama : answerOllama;
 
@@ -187,6 +204,9 @@ async function loop(slot) {
             continue;
           }
           stats.failed++; console.error(`[${slot}] ${e.message}`);
+          // the model ran out of time: the question is reported failed at once (the republic takes its fallback now,
+          // not after its own wait); the loop goes on (16 Dec)
+          if (e?.timeout) { try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); } }
           if (BACKEND === 'llamacpp' && ++failsInRow >= BACKEND_FAILS_MAX) { console.error(`llama-server failed ${failsInRow} times in a row at ${LLAMA}: stopping so it can be started again`); process.exit(1); }
           await sleep(3000); continue;
         }
@@ -217,11 +237,11 @@ if (BACKEND === 'llamacpp') {
 } else {
   // make sure the model is there before starting
   try {
-    const tags = await (await fetch(`${OLLAMA}/api/tags`)).json();
+    const tags = await (await fetch(`${OLLAMA}/api/tags`, { signal: AbortSignal.timeout(10000) })).json();
     if (!(tags.models || []).some(m => m.name === MODEL || m.model === MODEL)) { console.error(`Ollama does not have ${MODEL}. Run: ollama pull ${MODEL}`); process.exit(1); }
   } catch { console.error(`Ollama is not running at ${OLLAMA}. Start Ollama first.`); process.exit(1); }
   // load the model into the GPU now and keep it there
-  try { await fetch(`${OLLAMA}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: MODEL, keep_alive: -1, options: { num_ctx: CTX } }) }); } catch { /* answered later */ }
+  try { await fetch(`${OLLAMA}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: MODEL, keep_alive: -1, options: { num_ctx: CTX } }), signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS) }); } catch { /* answered later */ }
   console.log(`local brain: ${MODEL} via ${OLLAMA}, ${PARALLEL} at a time, context ${CTX}, daily-life temperature ${LIFE_TEMP} (exams 0.4), kept in memory, serving ${URL_}${SUPERVISED ? ', reloads itself when its code changes' : ''}`);
 }
 setInterval(() => {

@@ -892,6 +892,7 @@ function fieldLesson(ctx: Ctx, a: Citizen, base: any, now: number) {
 
 // ---------------------------------------------------------------- running lessons
 const pending = new Map<string, any>();
+const SCHOOL_PENDING_MAX_MS = clamp(Number(process.env.SCHOOL_PENDING_MAX_MIN) || 10, 1, 120) * 60000; // see schoolTick (16 Dec)
 // the server's indexed lookup when there is one (10,000 citizens), else a plain search
 const citizen = (ctx: Ctx, id: string) => (typeof ctx.agent === 'function' ? ctx.agent(id) : ctx.S.citizens.find((x: Citizen) => x.id === id));
 const teaching = new Map<string, { done: boolean; result: any; lesson: any }>();
@@ -953,6 +954,7 @@ function grade(ctx: Ctx, a: Citizen, L: any, text: string) {
       : L.card.trap ? `${cleanText(L.card.title, 60)}: check before you trust an offer or a message; never send money or keys first.` : `${cleanText(L.card.title, 60)}: read the new rule, use its facts, and decide within the constitution.`;
   }
   const sub = L.subject; const now = Date.now();
+  noteTraining(a, score >= 0.5); // a newborn student's progress towards graduating (16 Dec)
   if (L.field) {
     // a field: skill rises with talent, a right answer adds the lesson to the citizen's own notebook for it
     updateField(a, L.field, score, L.level || 1, now);
@@ -1206,8 +1208,9 @@ const who = (S: State, a: Citizen) => !!a && a.status === 'free' && !a.brain && 
 function makePlan(S: State, key: string, night: boolean) {
   const s = SC(S); const list = S.citizens; const start = s.cursor % Math.max(1, list.length);
   const order: [number, number, string][] = [];
-  // the gifted go right after those closest to an office (and first by day), everyone else in turn
-  for (let k = 0; k < list.length; k++) { const a = list[(start + k) % list.length]; if (!who(S, a)) continue; const g = giftedFields(S, a.id).length > 0; order.push([night ? Math.min(rank(S, a), g ? 0.5 : 9) : g ? 0 : 1, k, a.id]); }
+  // the gifted and the newborn students in training go right after those closest to an office (and first by day),
+  // everyone else in turn
+  for (let k = 0; k < list.length; k++) { const a = list[(start + k) % list.length]; if (!who(S, a)) continue; const g = giftedFields(S, a.id).length > 0 || inTraining(a); order.push([night ? Math.min(rank(S, a), g ? 0.5 : 9) : g ? 0 : 1, k, a.id]); }
   order.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
   plan = { key, ids: order.map(x => x[2]), i: 0 };
   s.cursor = (s.cursor + 997) % Math.max(1, list.length); // the next session starts elsewhere in the round-robin
@@ -1222,17 +1225,26 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
   else if (now - (s.gifted.at || 0) >= GIFTED_RESELECT_MS && giftedGap(S)) selectGifted(S, now, { addOnly: true });
   assignStudents(ctx); // once (after the first gifted selection, so the gifted go first); then only office-takers leave
   // answers from the local brain (students), then the teachers who have replied
+  // (16 Dec) a lesson waiting longer than SCHOOL_PENDING_MAX_MIN (10) is dropped, and one lesson that fails is dropped
+  // alone; both counted in school.health, so nothing holds the school still for good
+  const H = (s.health ||= { dropped: { stale: 0, error: 0 }, lastError: null });
   for (const [qid, L] of [...pending]) {
-    const a = citizen(ctx, L.agent);
-    if (!a || a.status !== 'free') { pending.delete(qid); continue; }
-    const r = await think(ctx, a, qid, { system: L.system, user: L.user, kind: L.night != null ? 'night' : 'train', format: L.format, options: L.options || null, paid: false, domain: L.field || null }); // domain: the runner's adapter for this field, once brains.ts hands it on
-    if (r.pending) continue;
-    pending.delete(qid);
-    if (!r.text) { if (L.kind === 'choose') serveSoon(L.agent); continue; } // lapsed: nothing paid (a lapsed choice keeps today's default field)
-    L.engine = r.engine;
-    if (L.kind === 'choose') { applyChoice(S, a, L, r.text); continue; }
-    const score = grade(ctx, a, L, r.text);
-    if (score != null && L.teach) callTeacher(ctx, L, r.text, score);
+    if (now - (L.at ??= now) > SCHOOL_PENDING_MAX_MS) { pending.delete(qid); H.dropped.stale++; continue; }
+    try {
+      const a = citizen(ctx, L.agent);
+      if (!a || a.status !== 'free') { pending.delete(qid); continue; }
+      const r = await think(ctx, a, qid, { system: L.system, user: L.user, kind: L.night != null ? 'night' : 'train', format: L.format, options: L.options || null, paid: false, domain: L.field || null }); // domain: the runner's adapter for this field, once brains.ts hands it on
+      if (r.pending) continue;
+      pending.delete(qid);
+      if (!r.text) { if (L.kind === 'choose') serveSoon(L.agent); continue; } // lapsed: nothing paid (a lapsed choice keeps today's default field)
+      L.engine = r.engine;
+      if (L.kind === 'choose') { applyChoice(S, a, L, r.text); continue; }
+      const score = grade(ctx, a, L, r.text);
+      if (score != null && L.teach) callTeacher(ctx, L, r.text, score);
+    } catch (e) {
+      pending.delete(qid); H.dropped.error++;
+      H.lastError = { ts: now, day: S.day, kind: L.kind, message: String((e as any)?.message || e).replace(/(sk|key|token|bearer)[-_\w]*[=: ]+\S+/gi, '$1 [redacted]').replace(/[A-Za-z]:\\[^\s'"]+|\/(?:app|home|usr|data)\/[^\s'"]+/g, '[path]').slice(0, 160) };
+    }
   }
   for (const [id, e] of [...teaching]) if (e.done) { teaching.delete(id); applyTeacher(ctx, e); }
   morningReport(ctx);
@@ -1260,7 +1272,7 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
     L.place = lessonPlaceFor(S, a, L); L.student = isStudent(a);
     // choosing what to study is not a lesson: it does not use up the citizen's lessons for the session
     if (L.kind !== 'choose') { a.schoolSession.n++; if (night != null && a.schoolSession.n === 1) s.night.people++; }
-    pending.set(L.id, L); s.carry -= 1;
+    L.at = now; pending.set(L.id, L); s.carry -= 1;
   }
 }
 // one line in #life the morning after a night of school, never one per lesson
@@ -1332,7 +1344,7 @@ export function schoolState(S: State) {
     // the teachers' pacing for budget.train: the share of lessons with a teacher now, teacher-only lessons, data kept
     teacher: { shareNow: pace.share, shareBase: TEACHER_SHARE, behind: pace.behind, shortUsd: round(pace.short, 4), orShortUsd: round(pace.orShort || 0, 4), concurrency: maxTeaching(), pacedAt: pace.pacedAt,
       teacherOnly: s.stats.teacherOnly || 0, teacherOnlyToday: s.stats.tday?.day === S.day ? s.stats.tday.teacherOnly || 0 : 0, teacherOnlyKept: s.stats.teacherOnlyKept || 0,
-      keptByField: Object.fromEntries(Object.entries(s.keptByField || {}).filter(([k]) => /^[a-z][a-z0-9_]{0,23}$/.test(k))) }, inFlight: pending.size, gifted: giftedView(S), perMin: { day: DAY_PER_MIN, night: NIGHT_PER_MIN }, teacherShare: TEACHER_SHARE, cards: s.cards.length, examples: Object.fromEntries(Object.entries(s.examples).map(([k, v]: any) => [k, v.length])), ...summary.view };
+      keptByField: Object.fromEntries(Object.entries(s.keptByField || {}).filter(([k]) => /^[a-z][a-z0-9_]{0,23}$/.test(k))) }, inFlight: pending.size, health: { oldestPendingSec: Math.round(Math.max(0, ...[...pending.values()].map((L: any) => L.at ? Date.now() - L.at : 0)) / 1000), maxPendingMin: SCHOOL_PENDING_MAX_MS / 60000, dropped: { stale: s.health?.dropped?.stale || 0, error: s.health?.dropped?.error || 0 }, lastError: s.health?.lastError || null }, training: trainingView(S), gifted: giftedView(S), perMin: { day: DAY_PER_MIN, night: NIGHT_PER_MIN }, teacherShare: TEACHER_SHARE, cards: s.cards.length, examples: Object.fromEntries(Object.entries(s.examples).map(([k, v]: any) => [k, v.length])), ...summary.view };
 }
 // the night part, for daily.night (kept for monitoring)
 export function nightView(S: State) {
@@ -1400,6 +1412,59 @@ export function assignStudents(ctx: Ctx) {
   if (!ctx.ledgerHas?.('occupations', { v: 1 })) ctx.record?.('occupations', 'state', { v: 1, day: S.day, students: chosen.size, eligible: pool.length, share: STUDENT_SHARE, gifted, rule: 'gifted first, then most lessons, then a fixed draw from the id' });
   return s.occupations;
 }
+
+// ---------------------------------------------------------------- newborn students (owner, 16 Dec)
+// Every citizen born in the republic (the daily births, src/daily.ts) starts as a university student, enrolled in
+// a.enrolled, and is trained through the school until they are ready: at least GRAD_DAYS days enrolled, GRAD_LESSONS
+// lessons answered, and GRAD_ACCURACY right over their last GRAD_LESSONS lessons. Only then do they graduate (once a
+// republic day) and become an adult who may work, apply to the Academy and hold office; until then careers.ts
+// eligibility() refuses every application, so there is no shortcut to an office. Trainees come first in the school's
+// round-robin (with the gifted) so each is taught in turn.
+export const GRAD_DAYS = env('SCHOOL_GRAD_DAYS', 5, 1, 60);
+export const GRAD_LESSONS = env('SCHOOL_GRAD_LESSONS', 30, 5, 200);
+export const GRAD_ACCURACY = env('SCHOOL_GRAD_ACCURACY', 0.6, 0.3, 1);
+export const inTraining = (a: Citizen | null | undefined) => !!(a as any)?.enrolled && (a as any).enrolled.graduated == null;
+export function enrol(a: Citizen, day: number) {
+  (a as any).occupation = 'student';
+  (a as any).enrolled = { day, via: 'birth', lessons: 0, right: 0, recent: '', graduated: null };
+}
+function noteTraining(a: Citizen, right: boolean) {
+  const e = (a as any)?.enrolled; if (!e || e.graduated != null) return;
+  e.lessons = (e.lessons || 0) + 1; if (right) e.right = (e.right || 0) + 1;
+  e.recent = `${e.recent || ''}${right ? '1' : '0'}`.slice(-GRAD_LESSONS);
+}
+// where a trainee stands: days, lessons, accuracy over the recent lessons, and what is still missing
+export function trainingProgress(S: State, a: Citizen) {
+  const e = (a as any)?.enrolled; if (!e) return null;
+  const days = S.day - (e.day ?? S.day); const recent = String(e.recent || '');
+  const accuracy = recent.length ? round([...recent].filter(c => c === '1').length / recent.length, 2) : 0;
+  const missing: string[] = [];
+  if (days < GRAD_DAYS) missing.push(`${GRAD_DAYS} days at the university (now ${days})`);
+  if ((e.lessons || 0) < GRAD_LESSONS) missing.push(`${GRAD_LESSONS} lessons (now ${e.lessons || 0})`);
+  if (accuracy < GRAD_ACCURACY) missing.push(`${Math.round(GRAD_ACCURACY * 100)}% right over the last ${GRAD_LESSONS} lessons (now ${Math.round(accuracy * 100)}%)`);
+  return { since: e.day, days, lessons: e.lessons || 0, accuracy, graduated: e.graduated ?? null, ready: !missing.length, missing };
+}
+// once a republic day: every trainee who is ready graduates; one ledger entry for the day (asked before writing)
+export function graduate(ctx: Ctx) {
+  const { S } = ctx; const s = SC(S);
+  const T = (s.training ||= { day: null, graduatedTotal: 0, inTraining: 0, lastGraduated: 0 });
+  if (T.day === S.day) return null;
+  const done: Citizen[] = []; let still = 0;
+  for (const a of S.citizens || []) {
+    if (!inTraining(a)) continue;
+    if (a.status === 'free' && trainingProgress(S, a)!.ready) { (a as any).enrolled.graduated = S.day; (a as any).occupation = 'adult'; done.push(a); }
+    else still++;
+  }
+  Object.assign(T, { day: S.day, inTraining: still, lastGraduated: done.length, graduatedTotal: (T.graduatedTotal || 0) + done.length });
+  if (done.length && !ctx.ledgerHas?.('graduation', { day: S.day })) {
+    const byCity: Record<string, number> = {}; for (const a of done) byCity[a.city] = (byCity[a.city] || 0) + 1;
+    ctx.record?.('graduation', 'state', { day: S.day, graduated: done.length, byCity, ids: done.slice(0, 200).map(a => a.id), more: Math.max(0, done.length - 200),
+      rule: `${GRAD_DAYS} days, ${GRAD_LESSONS} lessons, ${Math.round(GRAD_ACCURACY * 100)}% right over the last ${GRAD_LESSONS}` });
+  }
+  if (done.length) ctx.say?.('academy', 'state', `${done.length} newborn citizens graduate from the university today: they may now work, apply to the Academy and stand for office.`, { kind: 'graduation' });
+  return { graduated: done.length, inTraining: still };
+}
+const trainingView = (S: State) => { const T = SC(S).training || {}; return { inTraining: T.inTraining || 0, graduatedTotal: T.graduatedTotal || 0, lastGraduated: T.lastGraduated || 0, day: T.day ?? null, rule: { days: GRAD_DAYS, lessons: GRAD_LESSONS, accuracy: GRAD_ACCURACY } }; };
 const RECENT_LESSONS = 400;
 const recentLessons: any[] = [];
 const lastLessonBy = new Map<string, any>();
@@ -1424,6 +1489,7 @@ export const teacherPace = () => ({ ...pace, concurrency: maxTeaching() }); // b
 export function _resetSchool() { pending.clear(); teaching.clear(); soon.length = 0; askedStems = new Set(); sentQuestions = new Set(); saturated.day = -1; saturated.fields.clear(); Object.assign(pace, { behind: false, short: 0, orShort: 0, minNow: 0, share: TEACHER_SHARE, teacherOnly: 0, allowedNow: 0, pacedAt: null }); recentLessons.length = 0; lastLessonBy.clear(); plan = { key: null, ids: [], i: 0 }; summary = { at: 0, n: -1, view: null }; giftedCache = { ref: null, map: new Map() }; }
 export const _teacherPending = () => [...teaching.values()].filter(e => !e.done).length;
 export const _pending = () => [...pending.values()];
+export const _addPending = (L: any) => { pending.set(L.id, L); }; // tests (16 Dec: a lesson waiting too long is dropped)
 export const promptFor = lessonPrompt; // the lesson's system prompt (tests: notes and worked examples in it)
 export { addNote, fieldItem };
 export const _fieldOfToday = (S: State, a: Citizen) => fieldOfToday(S, a); // tests (school_focus policies)

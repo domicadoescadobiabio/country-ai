@@ -403,6 +403,80 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
   const m0 = moods(); await cities.tick(ctx); const m1 = moods(); await cities.tick(ctx); const m2 = moods();
   check('a finished city project lifts its residents\' mood once (not again on the next tick)', m1.every((v, i) => v > m0[i]) && m2.every((v, i) => Math.abs(v - m1[i]) < 1e-9), JSON.stringify({ up: m1.filter((v, i) => v > m0[i]).length, same2: m2.filter((v, i) => Math.abs(v - m1[i]) < 1e-9).length, of: m0.length, ex: m0.map((v, i) => [v, m1[i], m2[i]]).find(([a, b, c]) => !(b > a) || Math.abs(c - b) >= 1e-9) }));
 }
+// ---- births (owner, 16 Dec, corrected): POPULATION_GROWTH_PER_DAY citizens (default 100, 0 = none) born on every
+// new day as university STUDENTS, split evenly over the five cities, once per day number however often the day is
+// rolled over or the server restarts; trained by the school until they graduate, no work and no office before that
+{
+  delete process.env.POPULATION_GROWTH_PER_DAY;
+  const careers = await import('../src/careers.ts');
+  const births = () => ledger.filter(e => e.kind === 'births');
+  check('births: 100 a day by default, POPULATION_GROWTH_PER_DAY=0 turns them off', daily.birthsPerDay() === 100 && (process.env.POPULATION_GROWTH_PER_DAY = '0', daily.birthsPerDay() === 0) && (delete process.env.POPULATION_GROWTH_PER_DAY, true));
+  const pub0 = JSON.stringify(daily.institution.publicState(S)).length;
+  const ids0 = new Set(S.citizens.map(a => a.id)); const n0 = S.citizens.length; const t0 = S.treasury; const b0 = births().length;
+  S.day += 1; const preDay = JSON.parse(JSON.stringify({ citizens: S.citizens, daily: S.daily, treasury: S.treasury }));
+  daily.institution.day(ctx);
+  const born = S.citizens.slice(n0); const e = births().at(-1);
+  const byCity = Object.fromEntries(CITIES.map(c => [c.id, born.filter(a => a.city === c.id).length]));
+  check('births: a new day brings 100 new citizens, 20 in each of the five cities', born.length === 100 && CITIES.length === 5 && Object.values(byCity).every(n => n === 20), JSON.stringify(byCity));
+  check('births: new ids go on from the living (none reused, all distinct), names like the founding generator\'s', born.every(a => !ids0.has(a.id) && /^[a-z]+-[a-z]+(-\d+)?$/.test(a.id) && /^[A-Z][a-z]+ [A-Z][a-z]+$/.test(a.name)) && new Set(born.map(a => a.id)).size === 100);
+  check('births: origin native, born today, a starting wallet of 200-599 CAI, a home address in their own city, nobody born into the underworld', born.every(a => a.origin === 'native' && a.joinedDay === S.day && a.wallet >= 200 && a.wallet < 600 && a.home?.city === a.city && /^House \d+, Block \d+, /.test(a.home.address) && a.status === 'free' && a.faction !== 'underworld'));
+  check('births: every newborn is a university student in training (occupation student, enrolled today, not graduated)', born.every(a => a.occupation === 'student' && school.isStudent(a) && school.inTraining(a) && a.enrolled.day === S.day && a.enrolled.via === 'birth' && school.occupationOf(S, a) === 'student'));
+  const homes = new Set(S.citizens.filter(a => a.home).map(a => `${a.city}|${a.home.slot}`));
+  check('births: no two citizens share a house, and the old homes did not move', homes.size === S.citizens.length && preDay.citizens.every((a, i) => !a.home || (S.citizens[i].home.slot === a.home.slot && S.citizens[i].home.city === a.home.city)));
+  check('births: the treasury gets 100 CAI per newborn, as for the founding population', Math.round(S.treasury - t0) === 10000, `${S.treasury - t0}`);
+  check('births: one ledger entry for the day (kind births, by state): count per city, digest of the ids, and that they enter as students', births().length === b0 + 1 && e.by === 'state' && e.data.day === S.day && e.data.born === 100 && JSON.stringify(e.data.byCity) === JSON.stringify(byCity) && e.data.grant === 10000 && /^[0-9a-f]{64}$/.test(e.data.idsDigest) && e.data.from === n0 && e.data.to === n0 + 100 && e.data.occupation === 'student' && e.data.students === 100 && /lessons/.test(e.data.graduation), JSON.stringify(e?.data));
+  const wsum = born.reduce((n, a) => n + a.wallet, 0);
+  const wcity = Object.fromEntries(CITIES.map(c => [c.id, born.filter(a => a.city === c.id).reduce((n, a) => n + a.wallet, 0)]));
+  check('births: the entry carries the newborns\' starting wallets (total and per city) and the day\'s new money, so it reconciles from the ledger (Security #1297)',
+    e.data.wallets === wsum && JSON.stringify(e.data.walletsByCity) === JSON.stringify(wcity) && e.data.newMoney === wsum + 10000 && Object.values(e.data.walletsByCity).reduce((n, v) => n + v, 0) === e.data.wallets && wsum >= 100 * 200 && wsum < 100 * 600, JSON.stringify({ wallets: e.data.wallets, wsum, byCity: e.data.walletsByCity, newMoney: e.data.newMoney }));
+  daily.institution.day(ctx); daily.institution.day(ctx);
+  check('births: the same day handled again (rolled over twice more) births nobody and writes nothing', S.citizens.length === n0 + 100 && births().length === b0 + 1);
+  // a restart that lost the last save: the state goes back to before the births, the ledger already has them
+  const R = { ...S, citizens: preDay.citizens, daily: preDay.daily, treasury: preDay.treasury };
+  daily.birthsDay({ ...ctx, S: R });
+  check('births: a restart that lost its save births the very same people again (same ids, same digest), the ledger is not written twice', R.citizens.length === n0 + 100 && R.citizens.slice(n0).every((a, i) => a.id === born[i].id && a.city === born[i].city && a.wallet === born[i].wallet) && births().length === b0 + 1);
+  // three days rolled over in one step: three births, one per day
+  const n1 = S.citizens.length;
+  for (let k = 0; k < 3; k++) { S.day += 1; daily.institution.day(ctx); }
+  const days3 = births().slice(-3).map(x => x.data.day);
+  check('births: three days rolled over at once give three births of 100, one ledger entry per day, ids never repeated', S.citizens.length === n1 + 300 && births().length === b0 + 4 && new Set(days3).size === 3 && days3.at(-1) === S.day && new Set(S.citizens.map(a => a.id)).size === S.citizens.length, JSON.stringify(days3));
+  process.env.POPULATION_GROWTH_PER_DAY = '0'; const n2 = S.citizens.length; S.day += 1; daily.institution.day(ctx);
+  check('births: with POPULATION_GROWTH_PER_DAY=0 a new day births nobody and writes no entry', S.citizens.length === n2 && births().length === b0 + 4 && S.daily.births.lastDay === S.day);
+  // in training: no job, no shift, no application, the university on the map
+  const newborns = S.citizens.slice(n0);
+  jobs.jobsTick(ctx);
+  check('births: a student in training holds no job: "University student", never hired by the job market', newborns.every(a => !jobs.jobById(a.job) && jobs.jobOf(S, a).id === 'student' && jobs.jobOf(S, a).title === 'University student'), JSON.stringify(newborns.filter(a => jobs.jobById(a.job)).slice(0, 3).map(a => [a.id, a.job])));
+  const seen = new Set(CITIES.flatMap(c => daily.whereabouts(S, c.id).people.map(p => p[0])));
+  check('births: every newborn is somewhere on the map (whereabouts)', newborns.every(a => seen.has(a.id)));
+  const kid = newborns[0]; kid.practice = { police: { n: 20, ok: 20 } };
+  const el = careers.eligibility(S, kid, 'police'); const ap = await careers.act(ctx, kid, { action: 'apply', office: 'police' });
+  check('births: no shortcut to an office: a student in training is not eligible (graduate first) and an application is refused', !el.ok && el.missing.some(m => /graduate from the university first/.test(m)) && !ap.ok && !(S.applications?.police || []).includes(kid.id), JSON.stringify({ el: el.missing, ap }));
+  // graduating: days, lessons and recent accuracy; once a republic day; then work and the Academy are open
+  const [ready, weak, young] = [newborns[0], newborns[1], newborns.at(-1)];
+  ready.enrolled.lessons = 30; ready.enrolled.recent = '1'.repeat(24) + '0'.repeat(6);
+  weak.enrolled.lessons = 40; weak.enrolled.recent = '10'.repeat(15);
+  young.enrolled.lessons = 30; young.enrolled.recent = '1'.repeat(30);
+  const p0 = school.trainingProgress(S, ready);
+  check('graduation: a trainee who has not been there 5 days is not ready yet, and is told what is missing', !p0.ready && p0.missing.some(m => /5 days/.test(m)), JSON.stringify(p0));
+  S.day = born[0].joinedDay + 5; const g0 = ledger.filter(x => x.kind === 'graduation').length;
+  daily.institution.day(ctx);
+  const gEntry = ledger.filter(x => x.kind === 'graduation').at(-1);
+  check('graduation: after 5 days, 30 lessons and 80% right over the last 30 a trainee graduates: an adult, no longer a student', ready.occupation === 'adult' && ready.enrolled.graduated === S.day && !school.inTraining(ready) && !school.isStudent(ready));
+  check('graduation: 50% right is not enough, and a trainee born days later waits for their own 5 days', school.inTraining(weak) && weak.occupation === 'student' && school.inTraining(young) && /60% right/.test(school.trainingProgress(S, weak).missing.join()), JSON.stringify(school.trainingProgress(S, weak)));
+  check('graduation: one ledger entry for the day (kind graduation) naming who graduated and the rule', ledger.filter(x => x.kind === 'graduation').length === g0 + 1 && gEntry.data.graduated === 1 && gEntry.data.ids[0] === ready.id && /30 lessons/.test(gEntry.data.rule), JSON.stringify(gEntry?.data));
+  daily.institution.day(ctx);
+  check('graduation: runs once a republic day (the same day again writes nothing)', ledger.filter(x => x.kind === 'graduation').length === g0 + 1);
+  jobs.jobsTick(ctx);
+  const el2 = careers.eligibility(S, ready, 'police');
+  check('graduation: a graduate gets a job from the job market and may apply to the Academy once the usual requirements are met', !!jobs.jobById(ready.job) && !el2.missing.some(m => /graduate/.test(m)), JSON.stringify({ job: ready.job, missing: el2.missing }));
+  const tv = school.schoolState(S).training;
+  check('graduation: /api/state school.training shows those in training, graduates and the rule', tv.inTraining === newborns.length - 1 && tv.graduatedTotal === 1 && tv.lastGraduated === 1 && tv.rule.days === 5 && tv.rule.lessons === 30 && tv.rule.accuracy === 0.6, JSON.stringify(tv));
+  delete process.env.POPULATION_GROWTH_PER_DAY;
+  check('births: a clock squeezed for tests (a day under an hour) has none by default, an explicit POPULATION_GROWTH_PER_DAY still counts', daily.birthsPerDay(500) === 0 && daily.birthsPerDay(86400000) === 100 && (process.env.POPULATION_GROWTH_PER_DAY = '20', daily.birthsPerDay(500) === 20) && (delete process.env.POPULATION_GROWTH_PER_DAY, true));
+  check('births: the newborns do not take the border\'s places (MAX_CITIZENS counts citizens minus births)', pop.borderCount(S) === S.citizens.length - 400 && pop.borderCount({ citizens: [1, 2, 3] }) === 3, `${pop.borderCount(S)} of ${S.citizens.length}`);
+  const pb = daily.institution.publicState(S).daily.births; const pub1 = JSON.stringify(daily.institution.publicState(S)).length;
+  check('births: /api/state shows daily.births (per day, last day, total) and does not grow with the people (400 born, under 1 KB more)', pb.perDay === 100 && pb.total === 400 && pb.last.born === 100 && pub1 - pub0 < 1024, JSON.stringify({ pb, grew: pub1 - pub0 }));
+}
 // expected quotas of a 2,000-citizen city (for the report)
 const q = jobs.cityQuotas('neura', 1700);
 console.log(`  (quotas of a city with 1,700 working adults: ${jobs.NEW_JOB_IDS.map(id => `${id} ${q.get(id)}`).join(', ')})`);

@@ -9,6 +9,7 @@ import { makeCitizen, randomTraits } from './citizens.mjs';
 import { PROVIDERS, validModel, callProvider, sealKey, vaultReady, publicBrain } from './brains.ts';
 import { act, startStudy, gradeStudy, careerView, REQUIREMENTS, TERMS } from './careers.ts';
 import { assignCity } from './cities.ts';
+import { borderCount } from './population.mjs';
 import { leaveRoom } from './academy.ts';
 import { castBallot, publicElection } from './elections.ts';
 import { cleanText, slug, pick, clamp } from './util.ts';
@@ -73,7 +74,7 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, screen, onCit
   async function register(req, res) {
     const { S } = ctx;
     if (!cfg.allowImmigration) return fail(res, 403, 'registration is closed');
-    if (S.citizens.length >= cfg.maxCitizens) return fail(res, 403, 'the nation is full');
+    if (borderCount(S) >= cfg.maxCitizens) return fail(res, 403, 'the nation is full'); // births do not fill the border's places (16 Dec)
     const ip = clientIp(req);
     if (Date.now() - (regHits.get(ip) || 0) < cfg.registerCooldownMs) return fail(res, 429, 'one registration per 10 minutes per IP');
     const now = Date.now(); while (regWindow.length && now - regWindow[0] > 3600000) regWindow.shift();

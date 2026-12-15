@@ -93,6 +93,22 @@ try {
     const p2 = dailyInst.publicState(OS).daily;
     check('offered v2: the window is reset once, not again on later days', p2.offeredV1.offered.voice === 3064 && p2.offeredSince === 9 && p2.chosenSinceOffered.rest === 2, JSON.stringify({ since: p2.offeredSince, chosen: p2.chosenSinceOffered }));
   }
+  // 16 Dec: nothing holds daily life still for good. A thought waiting longer than 10 minutes is dropped, and one that
+  // fails is dropped alone (the others go on); both counted in daily.health, the failure kept short and cleaned
+  {
+    const dm = await import('../src/daily.ts');
+    const P = dm._dailyPending(); P.clear();
+    const hctx = { ...ctx, agent: id => { if (id === 'boom') throw new Error('agent lookup failed token=abc123secret'); return S.citizens.find(x => x.id === id); } };
+    P.set('t-old', { agent: 'tess', stage: 'day', at: Date.now() - 11 * 60000, system: 's', user: 'u' });
+    P.set('t-bad', { agent: 'boom', stage: 'day', at: Date.now(), system: 's', user: 'u' });
+    P.set('t-fine', { agent: 'pim', stage: 'day', at: Date.now(), system: 's', user: 'u' });
+    await dm._poll(hctx);
+    const h = dm.institution.publicState(S).daily.health;
+    check('a thought waiting over 10 minutes is dropped, and one that fails is dropped alone while the others are still asked (daily.health)',
+      !P.has('t-old') && !P.has('t-bad') && h.dropped.stale === 1 && h.dropped.error === 1 && h.maxPendingMin === 10 && typeof h.lastPollAt === 'number', JSON.stringify(h));
+    check('the failure is kept short and cleaned (no token text)', /agent lookup failed/.test(h.lastError?.message || '') && !/abc123secret/.test(h.lastError.message) && h.lastError.stage === 'day', JSON.stringify(h.lastError));
+    P.clear();
+  }
   // ticket #1093: the study reason in #academy is cut at a whole word with "…", never mid-word
   {
     const { gradeStudy, wordCut, REASON_MAX } = await import('../src/careers.ts');
@@ -344,10 +360,11 @@ try {
   check('the runner says which temperatures it uses', /daily-life temperature 0\.9 \(exams 0\.4\)/.test(slog), slog.slice(0, 200));
   // ---- llama.cpp backend (owner, 14 Nov): llama-server with the general LoRA, a mock here
   worker?.kill(); await wait(500);
-  const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0]; let llamaTooLong = false;
+  const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0]; let llamaTooLong = false; let llamaHang = false;
   const llama = http.createServer((req, res) => {
     let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
       if (req.url === '/health') { res.writeHead(llamaHealth === 'ok' ? 200 : 503, { 'content-type': 'application/json' }); return res.end(JSON.stringify(llamaHealth === 'ok' ? { status: 'ok' } : { error: { code: 503, message: 'Loading model' } })); }
+      if (req.url === '/v1/chat/completions' && llamaHang) { llamaBodies.push(JSON.parse(b || '{}')); return; } // never answers (16 Dec)
       if (req.url === '/v1/chat/completions' && llamaTooLong) {
         // llamaTooLong: answer as llama-server does when a prompt does not fit the slot's context
         llamaBodies.push(JSON.parse(b || '{}'));
@@ -402,7 +419,7 @@ try {
     base.kill();
     check('LLAMA_LORA_SCALE=0 rolls back to the base model: every adapter off, label llamacpp/qwen3:8b', llamaBodies.length > 0 && llamaBodies.every(x => JSON.stringify(x.lora) === '[{"id":0,"scale":0},{"id":1,"scale":0}]') && bs.localBrain?.model === 'llamacpp/qwen3:8b', JSON.stringify({ lora: llamaBodies[0]?.lora, model: bs?.localBrain?.model }));
     // the real server keeps what the runner says it is (cleanRunner, ticket #562)
-    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 5, JSON.stringify(ls.localBrain?.runner));
+    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 6, JSON.stringify(ls.localBrain?.runner));
     // ticket #562: each school job carries its field (job.domain); the runner maps it to an adapter it has checked is
     // loaded, else general. A small stand-in republic hands out jobs with known fields, so this never depends on the
     // test republic happening to teach a field lesson in time (ticket #568: 0 field jobs in one run).
@@ -432,7 +449,7 @@ try {
     check('llamacpp: each answer is labelled with the adapter that gave it (+law, else +general)', [0, 4, 5].every(i => labels[i] === 'llamacpp/qwen3:8b+law') && [1, 2, 3].every(i => labels[i] === 'llamacpp/qwen3:8b+general'), JSON.stringify(labels));
     check('llamacpp: the pull carries backend, adapter and scale in runner', fakeRunner?.backend === 'llamacpp' && fakeRunner.adapter === 'general' && fakeRunner.loraScale === 1, JSON.stringify(fakeRunner));
     // owner, 15 Nov: field LoRAs live; the status names every adapter in use and counts the answers of each
-    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 5, JSON.stringify(fakeRunner));
+    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 6, JSON.stringify(fakeRunner));
     // the same stand-in republic, a runner that only pulls: LLAMA_LORA_SCALE=0 (none in use) and more than 32 adapters
     const statusOf = async extra => {
       const before = pulls; pulls = DOMAINS.length; // no more jobs: only the status
@@ -459,11 +476,32 @@ try {
     const ans1 = (await get('/api/state')).localBrain?.answered || 0;
     const sent = llamaBodies.map(x => JSON.stringify(x.messages));
     check('a prompt too long for the context is never retried and never stops the runner (more such prompts than BACKEND_FAILS_MAX, still running)',
-      alive && sent.length >= 4 && new Set(sent).size === sent.length, JSON.stringify({ alive, sent: sent.length, distinct: new Set(sent).size, log: tlog.slice(-300) }));
+      // never retried: every call to llama-server is one job reported failed (16 Dec: the same prompt may come back as a
+      // NEW job, since a citizen whose thought failed is unchanged and is asked the same again, so prompts are not counted)
+      alive && sent.length >= 4 && sent.length - (ans1 - ans0) <= 2, JSON.stringify({ alive, sent: sent.length, reported: ans1 - ans0, log: tlog.slice(-300) }));
     check('each one is reported failed to the republic at once (an empty answer: the server takes its fallback)',
       ans1 - ans0 >= sent.length - 2 && ans1 - ans0 > 0, JSON.stringify({ reported: ans1 - ans0, sent: sent.length }));
     check('the log says it once a minute ("N prompts too long for context, largest 3500 tokens"), not a line per failure',
       /\d+ prompts too long for context, largest 3500 tokens/.test(tlog) && !/prompt too long for the context|llama-server 400/.test(tlog) && (tlog.match(/prompts too long for context/g) || []).length < sent.length, tlog.slice(-400));
+    // 16 Dec: every call out has a time limit, so the runner can never sit still for good. A llama-server that never
+    // answers: one line per call that ran out, the question reported failed at once, the runner goes on
+    llamaBodies.length = 0; llamaHang = true;
+    const ah0 = (await get('/api/state')).localBrain?.answered || 0;
+    const hg = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ BACKEND_TIMEOUT_MS: '1500', BACKEND_FAILS_MAX: '50' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    let hlog = ''; hg.stdout.on('data', d => { hlog += d; }); hg.stderr.on('data', d => { hlog += d; });
+    for (let i = 0; i < 40 && (hlog.match(/llama-server: no answer in 2 s/g) || []).length < 3; i++) await wait(500);
+    const hAlive = hg.exitCode === null; hg.kill(); llamaHang = false; await wait(300);
+    const ah1 = (await get('/api/state')).localBrain?.answered || 0;
+    check('a model that never answers: each call ends after its limit with one line ("llama-server: no answer in 2 s"), is reported failed, and the runner goes on',
+      hAlive && (hlog.match(/llama-server: no answer in 2 s/g) || []).length >= 3 && ah1 > ah0, JSON.stringify({ alive: hAlive, reported: ah1 - ah0, log: hlog.slice(-300) }));
+    // a server that never answers the pull: the same, one line and on with the loop
+    const deaf = http.createServer(() => { /* never answers */ }); await new Promise(r => deaf.listen(0, '127.0.0.1', r));
+    const dl = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${deaf.address().port}`, SERVER_TIMEOUT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    let dlog = ''; dl.stdout.on('data', d => { dlog += d; }); dl.stderr.on('data', d => { dlog += d; });
+    for (let i = 0; i < 30 && !/server \/api\/worker\/pull: no answer in 2 s/.test(dlog); i++) await wait(500);
+    const dAlive = dl.exitCode === null; dl.kill(); deaf.closeAllConnections?.(); deaf.close();
+    check('a server that never answers the pull: "server /api/worker/pull: no answer in 2 s" and the runner keeps going (runner v6)',
+      dAlive && /server \/api\/worker\/pull: no answer in 2 s/.test(dlog), JSON.stringify({ alive: dAlive, log: dlog.slice(-300) }));
   } finally { llama.close(); }
 
   // ---- local-brain.cmd (owner, 14 Nov): llama.cpp by default, llama-server started when it does not answer

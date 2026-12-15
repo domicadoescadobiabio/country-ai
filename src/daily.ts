@@ -10,11 +10,12 @@ import { act, eligibility, startStudy, gradeStudy, isRole, setGoal, needsGoal, g
 import { MISCHIEF, mischiefMenu, doMischief, noteGossip, noteResisted, mischiefStats, temptationLine, noteTemptation, temptationMoment, dispositionLine, mayActNow } from './underworld.ts';
 import { LETTERS, inExam } from './academy.ts';
 import { borderCheck } from './military.ts';
-import { CITIES } from './cities.ts';
+import { CITIES, assignHomes } from './cities.ts';
+import { createHash } from 'node:crypto';
 import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats } from './feelings.ts';
-import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup } from './school.ts';
-import { topFields, talentsOf, fieldName, fieldSkill } from './population.mjs';
+import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY } from './school.ts';
+import { topFields, talentsOf, fieldName, fieldSkill, growPopulation } from './population.mjs';
 import { dutyPostOf, canGuard, siteFor } from './command.ts';
 import { jobOf, jobById, jobPlaceNow, isUnemployed, jobsTick, ROLE_JOB, OFFICE_SEAT as JOB_SEATS, JOB_PLACES } from './jobs.ts';
 import { newsTick, newsFeed } from './news.ts';
@@ -133,7 +134,12 @@ export const DAILY_LIMITS: Record<string, number> = { shop: 2, help: 2, study: 3
 const cityName = id => CITIES.find(c => c.id === id)?.name || id;
 
 type Allow = { apply: string[]; run: string[]; work?: string[] };
-const pending = new Map<string, { agent: string; stage: 'day' | 'study' | 'night' | 'moment'; moment?: any; system: string; user: string; menu?: string[]; allow?: Allow; tempted?: string[]; studyId?: string; office?: string; options?: string[]; night?: number; retried?: boolean; spread?: string | null; distill?: string | false | null }>();
+const pending = new Map<string, { agent: string; stage: 'day' | 'study' | 'night' | 'moment'; moment?: any; system: string; user: string; menu?: string[]; allow?: Allow; tempted?: string[]; studyId?: string; office?: string; options?: string[]; night?: number; retried?: boolean; spread?: string | null; distill?: string | false | null; at?: number }>();
+// (16 Dec) a thought waiting longer than this is dropped, so nothing can hold daily life still for good; and one
+// thought that fails is dropped alone (try/catch per thought), the others go on. Counted in daily.health.
+const PENDING_MAX_MS = clamp(Number(process.env.LIFE_PENDING_MAX_MIN) || 10, 1, 120) * 60000;
+const health = (S: State) => { const d = D(S); return (d.health ||= { dropped: { stale: 0, error: 0 }, lastError: null, lastTickAt: null, lastPollAt: null }); };
+const safeMsg = (e: any) => String(e?.message || e).replace(/(sk|key|token|bearer)[-_\w]*[=: ]+\S+/gi, '$1 [redacted]').replace(/[A-Za-z]:\\[^\s'"]+|\/(?:app|home|usr|data)\/[^\s'"]+/g, '[path]').slice(0, 160);
 const D = (S: State) => {
   S.daily ||= {};
   const d = S.daily;
@@ -308,8 +314,8 @@ function startDay(ctx: Ctx, a: Citizen) {
   const qid = `life:${a.id}:${S.day}:${d.thoughts + pending.size}`;
   const mo = momentFor(ctx, a);
   // (a temptation moment marks itself open: no wrong on their daily menu meanwhile, ticket #1163)
-  if (mo) { a.momentDay = S.day; moments(S)[mo.type].offered++; if (mo.type === 'temptation') a.momentOpen = { qid, day: S.day }; pending.set(qid, { agent: a.id, stage: 'moment', moment: mo, ...momentPrompt(ctx, a, mo, qid) }); return; }
-  pending.set(qid, { agent: a.id, stage: 'day', ...dayPrompt(ctx, a, qid) });
+  if (mo) { a.momentDay = S.day; moments(S)[mo.type].offered++; if (mo.type === 'temptation') a.momentOpen = { qid, day: S.day }; pending.set(qid, { agent: a.id, stage: 'moment', moment: mo, at: Date.now(), ...momentPrompt(ctx, a, mo, qid) }); return; }
+  pending.set(qid, { agent: a.id, stage: 'day', at: Date.now(), ...dayPrompt(ctx, a, qid) });
 }
 
 // ---------------------------------------------------------------- moments (owner, 20 Nov)
@@ -520,7 +526,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
     if (!r.ok) { what = 'rest'; line = `wanted to study for ${ROLES[office].title}: ${r.error}`; }
     else {
       const qid = `life-study:${r.question_id}`;
-      pending.set(qid, { agent: a.id, stage: 'study', studyId: r.question_id, office, ...studyPrompt(a, office, r), options: r.options });
+      pending.set(qid, { agent: a.id, stage: 'study', studyId: r.question_id, office, at: Date.now(), ...studyPrompt(a, office, r), options: r.options });
       line = `studies for ${ROLES[office].title}`;
     }
   } else if (what === 'apply') {
@@ -927,29 +933,44 @@ export function whereabouts(S: State, cityId: string, now = Date.now()) {
 export { nightOf };
 
 async function poll(ctx: Ctx) {
-  const { S } = ctx;
+  const { S } = ctx; const H = health(S); const now = Date.now(); H.lastPollAt = now;
   for (const [qid, p] of [...pending]) {
+    if (now - (p.at ??= now) > PENDING_MAX_MS) { // waited too long: dropped, so daily life never stands still for good
+      pending.delete(qid); H.dropped.stale++; const a0 = ctx.agent(p.agent); if (a0 && a0.momentOpen?.qid === qid) a0.momentOpen = null; continue;
+    }
+    try { await thoughtOf(ctx, qid, p); } catch (e) {
+      // one thought that fails is dropped alone; the others and the rest of the tick go on (the error is kept, short)
+      pending.delete(qid); H.dropped.error++; H.lastError = { ts: now, day: S.day, stage: p.stage, message: safeMsg(e) };
+      try { const a1 = ctx.agent(p.agent); if (a1 && a1.momentOpen?.qid === qid) a1.momentOpen = null; } catch { /* the lookup itself failed */ }
+    }
+  }
+}
+export const _dailyPending = () => pending; export const _poll = (ctx: Ctx) => poll(ctx); // tests (16 Dec)
+// one waiting thought: asked again, and acted on once answered (pulled out of poll for its try/catch, 16 Dec)
+async function thoughtOf(ctx: Ctx, qid: string, p: any) {
+  const { S } = ctx;
+  {
     const a = ctx.agent(p.agent);
-    if (!a || a.status !== 'free') { pending.delete(qid); if (a && a.momentOpen?.qid === qid) a.momentOpen = null; continue; }
+    if (!a || a.status !== 'free') { pending.delete(qid); if (a && a.momentOpen?.qid === qid) a.momentOpen = null; return; }
     const r = await think(ctx, a, qid, { system: p.system, user: p.user, kind: 'life', format: p.stage === 'day' || p.stage === 'moment' ? 'json' : 'letter', options: p.options || null, paid: false, ...((p.stage === 'day' || p.stage === 'moment') && (p.distill || p.distill === false) ? { distill: p.distill } : {}) });
-    if (r.pending) continue;
+    if (r.pending) return;
     pending.delete(qid);
-    if (!r.text) { if (a.momentOpen?.qid === qid) a.momentOpen = null; continue; } // the local brain went away: this thought is dropped, nothing paid
+    if (!r.text) { if (a.momentOpen?.qid === qid) a.momentOpen = null; return; } // the local brain went away: this thought is dropped, nothing paid
     { const d = D(S); d.thoughts++; if (d.todayDay !== S.day) { d.todayDay = S.day; d.today = 0; } d.today++; }
     if (p.stage === 'study') {
       const m = String(r.text).match(/^\W*([A-D])\b/i);
       const g = gradeStudy(ctx, a, p.studyId, m ? m[1].toUpperCase() : '', String(r.text).replace(/^\W*[A-D]\W*/i, '').slice(0, 600)); // careers.ts cuts it at a whole word (#1093)
       if (g?.ok) feel(S, a, g.correct ? 0.04 : -0.04, g.correct ? 'proud' : 'anxious', g.correct ? `got a ${p.office} practice question right` : `missed a ${p.office} practice question`);
-      continue;
+      return;
     }
     const j = ctx.llm.json(r.text) || {};
-    if (p.stage === 'moment') { a.momentOpen = null; await answerMoment(ctx, a, p.moment, j, r.engine); continue; } // their own answer to one concrete choice
+    if (p.stage === 'moment') { a.momentOpen = null; await answerMoment(ctx, a, p.moment, j, r.engine); return; } // their own answer to one concrete choice
     // rest was not on the menu (rested twice already today) and the model rested anyway: ask once more, saying
     // so plainly. A small local model drifts back to "rest" on calm afternoons (74% rest on day 3, 13 Nov), which
     // made the daily rest limit meaningless. A second "rest" is recorded honestly as rest.
     if (String(j.act || '').toLowerCase().trim() === 'rest' && p.menu && !p.menu.includes('rest') && !p.retried) {
-      pending.set(`${qid}:again`, { ...p, retried: true, user: `${p.user}\nNote: you have already rested enough today, so rest is not possible right now. Choose one of the acts listed above.` });
-      continue;
+      pending.set(`${qid}:again`, { ...p, retried: true, at: Date.now(), user: `${p.user}\nNote: you have already rested enough today, so rest is not possible right now. Choose one of the acts listed above.` });
+      return;
     }
     // what was on the menu of each answered thought (owner, 17 Nov): byAct / offered is how often an act is
     // chosen when it is offered (voice is offered to about 1 in 4 a day, so its raw byAct count alone says little)
@@ -966,6 +987,14 @@ function chosenSince(d: any) {
   for (const id of ACTS) { const v = (Number(d.byAct[id]) || 0) - (Number(d.offeredBase?.[id]) || 0); if (v > 0) out[id] = v; }
   return out;
 }
+// is daily life moving? (16 Dec) when the tick and the poll last ran, how old the oldest waiting thought is, how many
+// were dropped (too old / failed) and the last failure, short; numbers and a cleaned message only
+function healthView(S: State) {
+  const h = S.daily?.health || {}; const now = Date.now();
+  let oldest = 0; for (const p of pending.values()) if (p.at && now - p.at > oldest) oldest = now - p.at;
+  return { lastTickAt: h.lastTickAt ?? null, lastPollAt: h.lastPollAt ?? null, oldestPendingSec: Math.round(oldest / 1000), maxPendingMin: PENDING_MAX_MS / 60000,
+    dropped: { stale: h.dropped?.stale || 0, error: h.dropped?.error || 0 }, lastError: h.lastError || null };
+}
 // lessons citizens wrote from what went wrong, and how many changed what they did next (per kind)
 function lessonView(S: State) { const L = lessonStats(S); return { written: { ...L.written }, applied: { ...L.applied } }; }
 // the citizens' ideas on their way to policy: aspirations by status, the most backed open one, policies that came from
@@ -980,14 +1009,66 @@ function ideasView(S: State) {
     policiesFromCitizens: pols.filter((p: any) => p.ideaFrom).length, fromAspirations: pols.filter((p: any) => p.aspirationId).length,
     spreadOffers: i.spreadOffers || 0, spreadBacked: i.spreadBacked || 0, revised: i.revised || 0 };
 }
+// ---------------------------------------------------------------- births (owner, 16 Dec; corrected the same day)
+// Every new day POPULATION_GROWTH_PER_DAY citizens are born (default 100, 0 = none, no total cap), dealt evenly over
+// the five cities by the founding generator (src/population.mjs): ids and names go on from those already living,
+// origin 'native', a starting wallet by the generator's rule, a home address, and a grant of 100 CAI each to the
+// treasury as for the founding population. Each is born a university STUDENT (src/school.ts enrol): trained by the
+// school until they graduate, and only then may they work, apply to the Academy and hold office. Nobody is born
+// into the underworld (its members do not go to school). Once per day number: the state keeps the last day with
+// births (saved with the citizens, flushed at once) and the ledger is asked before writing, so a restart, or a day
+// rolled over again, never births twice; the seed carries the day, so a replayed day births the same people.
+export const BIRTH_GRANT = 100;
+// The default 100 is for a real republic day; a clock squeezed for tests (DAY_SECONDS under an hour) has no births
+// unless POPULATION_GROWTH_PER_DAY is set, or a test republic would gain 100 people every few seconds.
+export function birthsPerDay(dayMs = 86400000) {
+  const v = process.env.POPULATION_GROWTH_PER_DAY; const dflt = dayMs >= 3600000 ? 100 : 0;
+  const n = v == null || v === '' ? dflt : Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(5000, Math.floor(n))) : dflt;
+}
+export function birthsDay(ctx: Ctx) {
+  const { S } = ctx; const d = D(S);
+  const B = (d.births ||= { lastDay: S.day - 1, total: 0, last: null });
+  if (!(S.day > B.lastDay)) return null;
+  B.lastDay = S.day;
+  const per = birthsPerDay(ctx.cfg?.dayMs || DAY_MS); if (!per) return null;
+  const before = S.citizens.length;
+  const born = growPopulation(S, before + per, { cities: CITIES, seed: `births|${(S as any).seedAt ?? S.foundedAt}|${S.day}`, day: S.day, even: true, underworldShare: 0 });
+  for (const a of born) enrol(a, S.day);
+  assignHomes(S);
+  const grant = born.length * BIRTH_GRANT; S.treasury = round(S.treasury + grant, 2);
+  const byCity: Record<string, number> = Object.fromEntries(CITIES.map(c => [c.id, 0])); for (const a of born) byCity[a.city] = (byCity[a.city] || 0) + 1;
+  const idsDigest = createHash('sha256').update(born.map(a => a.id).join(',')).digest('hex');
+  // the newborns' starting wallets are new money too (Security #1297): their total and per city on the entry, so the
+  // day's new money (grant + wallets) can be reconciled from the ledger alone
+  const walletsByCity: Record<string, number> = Object.fromEntries(CITIES.map(c => [c.id, 0]));
+  for (const a of born) walletsByCity[a.city] = round((walletsByCity[a.city] || 0) + (Number(a.wallet) || 0), 2);
+  const wallets = round(born.reduce((n, a) => n + (Number(a.wallet) || 0), 0), 2);
+  B.total += born.length; B.last = { day: S.day, born: born.length, byCity, grant, wallets };
+  if (!ctx.ledgerHas?.('births', { day: S.day })) ctx.record('births', 'state', { day: S.day, from: before, to: S.citizens.length, born: born.length, byCity, grant, wallets, walletsByCity, newMoney: round(grant + wallets, 2), idsDigest,
+    occupation: 'student', students: born.length, graduation: `${GRAD_DAYS} days, ${GRAD_LESSONS} lessons, ${Math.round(GRAD_ACCURACY * 100)}% right over the last ${GRAD_LESSONS}` });
+  ctx.log?.('state', `${born.length} citizens are born on day ${S.day} as university students: ${S.citizens.length} now live in ${CITIES.length} cities (grant ${grant} CAI)`);
+  ctx.flush?.();
+  return B.last;
+}
+const birthsView = (S: State) => { const B = S.daily?.births; return { perDay: birthsPerDay(DAY_MS), lastDay: B?.lastDay ?? null, total: B?.total || 0, last: B?.last || null }; };
+
 export const institution = {
   id: 'daily',
   channels: [{ id: 'life', name: 'life', desc: 'Daily life: citizens thinking about their day with the local brain and doing something about it.' }],
   fresh: () => ({ daily: { cursor: 0, thoughts: 0, byAct: {}, recent: [], carry: 0, lastAt: Date.now() } }),
+  // a new day: the trainees who are ready graduate, then the day's births (a failure is kept in daily.health, the
+  // other institutions' day goes on)
+  day(ctx: Ctx) {
+    try { graduate(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'graduation', message: safeMsg(e) }; }
+    try { birthsDay(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'births', message: safeMsg(e) }; }
+  },
   async tick(ctx: Ctx) {
     const { S } = ctx; const d = D(S);
-    DAY_MS = ctx.cfg?.dayMs || DAY_MS;
-    await feelingsTick(ctx); // moods drift, real events move feelings, poke grumbles are served (src/feelings.ts)
+    DAY_MS = ctx.cfg?.dayMs || DAY_MS; health(S).lastTickAt = Date.now();
+    // (16 Dec) feelings, then the waiting thoughts: a failure in either is kept in daily.health and the tick goes on,
+    // so new thoughts, the school, jobs and the news still run
+    try { await feelingsTick(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'feelings', message: safeMsg(e) }; }
     await poll(ctx);
     if (!localOnline() || nightOf(S, DAY_MS) != null) { d.lastAt = Date.now(); d.carry = 0; } // asleep: no day thoughts
     else {
@@ -1007,13 +1088,13 @@ export const institution = {
       }
     }
     // the school last: all night, and by day whoever daily life is not waiting on (src/school.ts)
-    await schoolTick(ctx, id => [...pending.values()].some(p => p.agent === id));
+    try { await schoolTick(ctx, id => [...pending.values()].some(p => p.agent === id)); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'school', message: safeMsg(e) }; }
     try { jobsTick(ctx); } catch (e) { ctx.log?.('state', `jobs: ${String((e as any)?.message || e).slice(0, 80)}`); }       // jobs for everyone (once), then the day's small job market (src/jobs.ts)
     try { reactToAspirations(ctx); } catch (e) { ctx.log?.('state', `aspirations: ${String((e as any)?.message || e).slice(0, 80)}`); } // the supporters hear the answer
     try { await newsTick(ctx); } catch (e) { ctx.log?.('state', `news: ${String((e as any)?.message || e).slice(0, 80)}`); } // Republic News from real events (src/news.ts)
   },
   stats: (S: State) => ({ lifeThoughts: S.daily?.todayDay === S.day ? S.daily.today || 0 : 0 }),
-  publicState: (S: State) => ({ daily: { thoughts: S.daily?.thoughts || 0, byAct: S.daily?.byAct || {}, offered: S.daily?.offered || {}, offeredSince: S.daily?.offeredSince ?? null, chosenSinceOffered: chosenSince(S.daily), offeredV1: S.daily?.offeredV1 || null, lessons: lessonView(S), ideas: ideasView(S), moments: S.daily?.moments || { temptation: { offered: 0, taken: 0, pulls: {}, pulls100: {} }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 0, backed: 0, own: 0, notNow: 0 } } /* zeros until the first moment (#1172) */, recent: (S.daily?.recent || []).slice(-20), inFlight: pending.size, perMin: PER_MIN, local: localStatus().online, clock: republicClock(S),
+  publicState: (S: State) => ({ daily: { thoughts: S.daily?.thoughts || 0, byAct: S.daily?.byAct || {}, offered: S.daily?.offered || {}, offeredSince: S.daily?.offeredSince ?? null, chosenSinceOffered: chosenSince(S.daily), offeredV1: S.daily?.offeredV1 || null, lessons: lessonView(S), ideas: ideasView(S), health: healthView(S), births: birthsView(S), moments: S.daily?.moments || { temptation: { offered: 0, taken: 0, pulls: {}, pulls100: {} }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 0, backed: 0, own: 0, notNow: 0 } } /* zeros until the first moment (#1172) */, recent: (S.daily?.recent || []).slice(-20), inFlight: pending.size, perMin: PER_MIN, local: localStatus().online, clock: republicClock(S),
     mischief: mischiefStats(S),
     night: nightView(S) }, school: schoolState(S) }),
 };

@@ -161,20 +161,26 @@ export function topFields(a, n = 3, now = Date.now(), dayMs = 86400000) {
     .sort((x, y) => y.skill - x.skill || x.id.localeCompare(y.id)).slice(0, n).map(x => ({ ...x, level: fieldLevel(x.skill) }));
 }
 
+// Citizens counted against MAX_CITIZENS (the border's limit on newcomers): the daily births (src/daily.ts, owner
+// 16 Dec, no total cap) do not take the places kept for immigrants and agents.
+export const borderCount = S => Math.max(0, (S?.citizens?.length || 0) - (Number(S?.daily?.births?.total) || 0));
+
 // Grow the population to `target` citizens. Returns the new citizens (already pushed).
-export function growPopulation(S, target, { cities, seed = 'country-ai', underworldShare = 0.02, day = S.day } = {}) {
+// even: true deals the newcomers out to the cities in turn (daily births, owner 16 Dec: split evenly over the
+// five cities); without it each goes to the least populated city (the founding growth).
+export function growPopulation(S, target, { cities, seed = 'country-ai', underworldShare = 0.02, day = S.day, even = false } = {}) {
   const have = new Set(S.citizens.map(a => a.id));
   const names = Object.fromEntries(cities.map(c => [c.id, c.name]));
   const counts = Object.fromEntries(cities.map(c => [c.id, 0]));
   for (const a of S.citizens) if (counts[a.city] != null) counts[a.city]++;
   const r = rng(`${seed}|${S.citizens.length}|${target}`);
-  const born = [];
-  for (let n = S.citizens.length; n < target; n++) {
+  const born = []; const start = S.citizens.length;
+  for (let n = start; n < target; n++) {
     const first = pick(r, FIRST), last = pick(r, LAST);
     let id = `${first}-${last}`.toLowerCase(), k = 2;
     while (have.has(id)) id = `${first}-${last}-${k++}`.toLowerCase();
     have.add(id);
-    const city = Object.keys(counts).sort((x, y) => counts[x] - counts[y])[0]; counts[city]++;
+    const city = even ? cities[(n - start) % cities.length].id : Object.keys(counts).sort((x, y) => counts[x] - counts[y])[0]; counts[city]++;
     const job = pick(r, JOBS);
     const crook = r() < underworldShare;
     const t = { integrity: crook ? Math.round((0.15 + r() * 0.3) * 100) / 100 : trait(r), wisdom: trait(r), diligence: trait(r), restraint: crook ? Math.round((0.2 + r() * 0.3) * 100) / 100 : trait(r) };

@@ -35,6 +35,9 @@ export function eligibility(S: State, a: Citizen, roleId: string) {
   const acc = p.n ? p.ok / p.n : 0;
   const recentCrime = (a.record || []).some(r => /jailed/.test(r) && Number((r.match(/^Day (\d+)/) || [])[1]) > S.day - 10);
   const missing = [];
+  // a citizen born in the republic is a student until they graduate (src/school.ts, owner 16 Dec): no application,
+  // no Academy, no office before that (the record is read here, careers.ts and school.ts do not import each other)
+  if ((a as any).enrolled && (a as any).enrolled.graduated == null) missing.push('graduate from the university first');
   if (ageDays(S, a) < q.days) missing.push(`citizen for ${q.days} days (now ${ageDays(S, a)})`);
   if (p.n < q.practice) missing.push(`${q.practice} practice questions (now ${p.n})`);
   if (acc < q.accuracy) missing.push(`practice accuracy ${Math.round(q.accuracy * 100)}% (now ${Math.round(acc * 100)}%)`);

@@ -140,6 +140,33 @@ for (let r = 0; r < 10 || (S.school.cards.length === before.cards && r < 40); r+
 }
 check('teachers are called only through teach() (the school\'s teacher prompts, nothing else paid)', paidCalls.length > 0 && paidCalls.every(q => q.system.includes(`teacher at the school of ${NATION}`)) && S.school.stats.teacherCalls > before.calls, `${paidCalls.length}`);
 check('teacher answers are counted in the public state', school.schoolState(S).teacherAnswers > 0 && school.schoolState(S).teacherCalls >= school.schoolState(S).teacherAnswers);
+// 16 Dec: a lesson waiting longer than 10 minutes is dropped (school.health), so nothing holds the school still for good
+{
+  const before = school.schoolState(S).health?.dropped?.stale || 0;
+  school._addPending({ id: 'school:stale:1', agent: kids[0].id, kind: 'mcq', at: Date.now() - 11 * 60000, system: 's', user: 'u', format: 'letter' });
+  await tick();
+  const sh = school.schoolState(S).health;
+  check('a lesson waiting over 10 minutes is dropped and counted (school.health.dropped.stale, maxPendingMin 10)',
+    !school._pending().some(L => L.id === 'school:stale:1') && sh.dropped.stale === before + 1 && sh.maxPendingMin === 10 && typeof sh.oldestPendingSec === 'number', JSON.stringify(sh));
+}
+// 16 Dec (owner): a citizen born in the republic is a student in training: first in the school's turn (with the
+// gifted) and every graded lesson counts toward graduating (src/school.ts enrol / trainingProgress)
+{
+  const keep = S.foundedAt; at(11); // by day: the gifted and the trainees first, everyone else after
+  const [t1, t2] = [kids[28], kids[29]]; const occ = [t1.occupation, t2.occupation];
+  school.enrol(t1, S.day); school.enrol(t2, S.day);
+  school._resetSchool(); for (const k of kids) k.schoolSession = null;
+  const gifted = kids.filter(k => school.giftedFields(S, k.id).length && !school.inTraining(k)).length;
+  give(gifted + 2, 20); await tick();
+  const started = school._pending().map(L => L.agent);
+  check('a newborn student in training is taught first (with the gifted), before the rest of the round-robin', started.includes(t1.id) && started.includes(t2.id), JSON.stringify({ gifted, started }));
+  for (let r = 0; r < 4; r++) { await tick(); answerAll(jobs(), { right: () => true }); await tick(); give(6, 20); await tick(); }
+  const p1 = school.trainingProgress(S, t1);
+  check('each graded lesson of a trainee counts toward graduating (lessons, recent right answers, what is still missing)', t1.enrolled.lessons >= 1 && t1.enrolled.recent.length === Math.min(t1.enrolled.lessons, 30) && p1.lessons === t1.enrolled.lessons && !p1.ready && p1.missing.some(m => /days at the university/.test(m)), JSON.stringify({ e: t1.enrolled, p1 }));
+  // back as they were for the rest of the test
+  for (const [k, o] of [[t1, occ[0]], [t2, occ[1]]]) { delete k.enrolled; if (o === undefined) delete k.occupation; else k.occupation = o; }
+  school._resetSchool(); for (const k of kids) k.schoolSession = null; S.foundedAt = keep;
+}
 const ex = S.school.examples;
 check('a teacher\'s explanation that matches the server\'s key becomes a worked example', Object.values(ex).some(l => l.length > 0), JSON.stringify(ex));
 check('worked examples are capped per subject', Object.values(ex).every(l => l.length <= 3));
