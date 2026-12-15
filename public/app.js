@@ -237,7 +237,7 @@ async function loadCitizen(id) {
 function openCitizen(id) {
   st.citizen = id; st.tab = 'citizen'; loadCitizen(id); renderTabs(); renderPanel(); // loadCitizen marks it loading first
 }
-// search the whole population (10,000 citizens) page by page, with the light list (no training records)
+// search the whole population (a growing number of citizens) page by page, with the light list (no training records)
 async function searchCitizens() {
   const q = st.cq || {}; const p = new URLSearchParams({ lite: '1', page: String(q.page || 1), size: '50' });
   if (q.q) p.set('q', q.q); if (q.city) p.set('city', q.city); if (q.status) p.set('status', q.status); if (q.job) p.set('job', q.job);
@@ -472,7 +472,7 @@ const PANELS = {
     const jobSel = h('select', { 'aria-label': 'Filter by job', onchange: e => { st.cq = { ...st.cq, job: e.target.value, page: 1 }; searchCitizens(); } },
       h('option', { value: '', text: 'all jobs' }), ...[['unemployed', 'Looking for work'], ['student', 'University student'], ['official', 'Public official'], ...(st.jobs?.list || []).map(x => [x.id, x.title + (x.isNew ? ' (new)' : '')])]
         .map(([v, t]) => h('option', { value: v, text: t, selected: st.cq.job === v })));
-    const input = h('input', { type: 'search', placeholder: 'Search 10,000 citizens by name', value: st.cq.q || '', onchange: e => { st.cq = { ...st.cq, q: e.target.value.trim(), page: 1 }; searchCitizens(); } });
+    const input = h('input', { type: 'search', placeholder: `Search ${(pop.total || 10000).toLocaleString('en')} citizens by name`, value: st.cq.q || '', onchange: e => { st.cq = { ...st.cq, q: e.target.value.trim(), page: 1 }; searchCitizens(); } });
     const city = h('select', { onchange: e => { st.cq = { ...st.cq, city: e.target.value, page: 1 }; searchCitizens(); } }, h('option', { value: '', text: 'all cities' }), ...Object.keys(pop.byCity || {}).map(c => h('option', { value: c, text: cityName(c), selected: st.cq.city === c })));
     const res = st.cres;
     const pager = res ? h('div', { class: 'list-row' }, h('button', { type: 'button', text: '‹ prev', disabled: (st.cq.page || 1) <= 1, onclick: () => { st.cq.page--; searchCitizens(); } }),

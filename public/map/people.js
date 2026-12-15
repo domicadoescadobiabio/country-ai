@@ -1,4 +1,4 @@
-// All the republic's citizens on the map (owner, 15 Nov: "really 10,000"). Plain data, no three.js objects per person:
+// All the republic's citizens on the map (owner, 15 Nov: "really all of them"; the number grows every day). Plain data, no three.js objects per person:
 // a Map of people with their real home (a housing building), where they are now (GET /api/whereabouts?city=) and the
 // building that means; those outside become robots (a limited number, nearest the camera first), everyone else is
 // counted on the card of the building they are in. Names come from the server and are only ever set as text.
@@ -26,10 +26,12 @@ export class People {
     this.counts = null; this.byCity = {}; this.real = false; this.bytes = 0; this.at = 0;
   }
   // every citizen of every city, light (/api/citizens?lite=1, 2,000 a page): one request per city, more only if a
-  // city has more than 2,000
+  // city has more than 2,000. The population grows every day (#1281/#1402), so the pages go on until the total, one
+  // after another per city, up to MAX_PAGES (100,000 citizens a city) so a wrong total can never loop for ever
   async load(cityIds) {
+    const MAX_PAGES = 50;
     await Promise.all(cityIds.map(async c => {
-      for (let page = 1; page <= 5; page++) {
+      for (let page = 1; page <= MAX_PAGES; page++) {
         const r = await fetch(`/api/citizens?lite=1&city=${encodeURIComponent(c)}&size=2000&page=${page}`);
         if (!r.ok) break;
         const txt = await r.text(); this.bytes += txt.length;

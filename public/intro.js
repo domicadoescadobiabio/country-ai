@@ -147,6 +147,7 @@ function start() {
     const held = (Number(by.jailed) || 0) + (Number(by.detained) || 0);
     const set = (id, v) => { const el = $(id); if (el) el.textContent = Number(v).toLocaleString('en-US'); };
     set('#liveDay', s.day || 1); set('#livePeople', people || 10000); set('#liveSeats', seats); set('#liveHeld', held);
+    if (people) set('#heroPeople', people); // the population grows every day: the opening line counts them too
     set('#liveThoughts', (s.daily?.recent || []).length);
   }).catch(() => { /* the beat keeps its placeholders */ });
 

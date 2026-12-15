@@ -5,6 +5,7 @@ import { TYPES, CITY_PLAN, REP } from './catalog.js';
 
 export const PITCH = 80;      // block + road
 export const BLOCK = 62;      // usable block width
+const MAP_RESIDENTS = 2000;   // residents a district is drawn for (more are welcome: see buildCity)
 const LOT_W = 15, LOT_D = 29; // housing lot inside a block (4 x 2 lots)
 
 export function hash(str) { let h = 2166136261 >>> 0; for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0; return h; }
@@ -64,7 +65,10 @@ export function nearestEdgeCorner(city, x, z) {
 
 function buildCity(out, c, plan) {
   const r = rng('country-ai|map|' + c.id);
-  const people = Math.max(1, c.residents || 2000) * REP;
+  // the drawn size of a district stops growing at MAP_RESIDENTS: the population grows every day (#1281/#1402), the
+  // five districts already sit edge to edge, and a bigger slab would overlap its neighbours and redraw the whole
+  // map. More people live in the same streets instead (the house grid is laid over the district: agents.realHome).
+  const people = Math.max(1, Math.min(MAP_RESIDENTS, c.residents || MAP_RESIDENTS)) * REP;
   const blocksWanted = Math.round(people / 58 * plan.scale);
   const N = Math.max(8, Math.round(Math.sqrt(blocksWanted / Math.PI)));
   const [cx, cz] = plan.pos;

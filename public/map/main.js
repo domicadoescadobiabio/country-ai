@@ -343,7 +343,7 @@ function goPerson(p) {
   showAgent(a);
 }
 
-// ------------------------------------------------------------ all 10,000: load, where they are, robots, the HUD
+// ------------------------------------------------------------ everyone (a growing number): load, where they are, robots, the HUD
 const night0 = () => { const hr = hourOf(); return hr >= 20 || hr < 6; };
 const ROBOT_CAP = mobile ? 1200 : 3000;
 let whereTimer = null, whereTurn = 0, whereWait = 0;
