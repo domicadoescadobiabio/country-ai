@@ -95,6 +95,12 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `BENCH_INFLIGHT` | `8` | benchmark questions out to the local brain at once (1–64) |
 | `BENCH_FILE` | `db/bench.jsonl` | optional path to another question file |
 | `LOCAL_CTX` | `3072` | the local brain's context in tokens; a prompt estimated over it (with the reply) is never queued to the local brain (256–1048576) |
+| `POPULATION_GROWTH_PER_DAY` | `100` | citizens born each new republic day, dealt evenly over the cities (0 turns births off; no total cap) |
+| `SCHOOL_GRAD_DAYS` | `5` | days a newborn student is at school before they may graduate (1–60) |
+| `SCHOOL_GRAD_LESSONS` | `30` | lessons a student needs before graduating (5–200) |
+| `SCHOOL_GRAD_ACCURACY` | `0.6` | share of right answers a student needs to graduate (0.3–1) |
+| `LIFE_PENDING_MAX_MIN` | `10` | minutes a daily-life thought may wait for the local brain before it is dropped (1–120) |
+| `SCHOOL_PENDING_MAX_MIN` | `10` | minutes a lesson may wait for the local brain before it is dropped (1–120) |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
@@ -112,6 +118,9 @@ When the local brain is offline, citizens fall back to their own OpenRouter mode
 ollama pull qwen3:8b
 node scripts/local-brain.mjs      # reads COUNTRY_URL, WORKER_TOKEN, OLLAMA_MODEL from .env.local-brain
 ```
+
+The runner gives up on a call that hangs: `SERVER_TIMEOUT_MS` (default `30000`) for a call to the server,
+`BACKEND_TIMEOUT_MS` (default `170000`) for Ollama or llama-server; both at least 1000.
 
 ## How it is built
 
