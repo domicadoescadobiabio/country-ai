@@ -96,7 +96,7 @@ try {
   check('/api/state publishes budget.train (spent, calls per provider, denied)', s.budget?.train && typeof s.budget.train.spent === 'number' && 'claude' in (s.budget.train.calls || {}) && 'openrouter' in s.budget.train.calls && typeof s.budget.train.denied === 'number', JSON.stringify(s.budget?.train));
   check('/api/state publishes budget.yesterday (null until a day has finished, #1242)', s.budget && 'yesterday' in s.budget && (s.budget.yesterday === null || typeof s.budget.yesterday.day === 'number'), JSON.stringify(s.budget?.yesterday));
   process.env.ANTHROPIC_BASE_URL = MOCK; // the SDK in this process talks to the same mock
-  const { teach, trainBudgetState, budgetState, workerPull, localStatus, saveExample, parseTeacherMix, _resetLocal, trainPaceView, teachRoomNow, questionHash, claudeTotal, behaviorWanted, distillBehavior } = await import('../src/brains.ts');
+  const { teach, trainBudgetState, budgetState, workerPull, workerAnswer, localStatus, saveExample, parseTeacherMix, _resetLocal, trainPaceView, teachRoomNow, questionHash, claudeTotal, behaviorWanted, distillBehavior } = await import('../src/brains.ts');
   const { makeLLM } = await import('../src/llm.ts');
   const llmT = makeLLM({ anthropicKey: 'test-claude', orKey: 'test-or', orBase: MOCK, llmPerMin: 5000, claudeModel: 'claude-opus-5-5' }, () => {});
   const OR_T = 'deepseek/deepseek-v4-pro-0813', CL_T = 'claude-sonnet-5-5';
@@ -359,6 +359,62 @@ try {
       JSON.stringify({ rVote, rLife, rFit, rPaid, paidCalls, queuedIds, st: localStatus() }));
     check('LOCAL_CTX: at most one log line per 10 minutes, with the kind and the size only (never the prompt text)',
       lines.length === 1 && /kind vote, ~\d+ tokens \(\d+ chars\) > LOCAL_CTX 3072/.test(lines[0]) && !logs.some(m => m.includes('zqzq') || m.includes('candidate candidate')), JSON.stringify(lines));
+  }
+  // 16 Dec (production, day 29 on): answered jobs whose caller stopped asking (a thought dropped when its citizen was
+  // detained...) were never cleared; at 400 of them every new job was refused as "queue full" while queued read 0
+  {
+    _resetLocal(); workerPull(0);
+    const realNow = Date.now; let shift = 0; Date.now = () => realNow() + shift;
+    try {
+      const u0 = localStatus().uncollected, a0 = localStatus().abandoned;
+      for (let i = 0; i < 400; i++) await think(qctx, cit('or' + i), `q-orph-${i}`, { system: 's', user: 'u', kind: 'life', paid: false });
+      let pulled = 0; for (let k = 0; k < 40; k++) for (const job of workerPull(16)) { workerAnswer(job.id, 'A'); pulled++; } // the runner answers all; nobody collects
+      const full = localStatus();
+      const refused = await think(qctx, cit('late1'), 'q-orph-late1', { system: 's', user: 'u', kind: 'life', paid: false });
+      check('reproduced: 400 answered jobs nobody collects fill the queue: queued reads 0, the runner gets nothing, a new thought is refused as queue full (the production signature of day 29-36)',
+        pulled === 400 && full.queued === 0 && full.jobs === 400 && refused.engine === 'offline (local queue full)' && workerPull(16).length === 0, JSON.stringify({ pulled, full: { q: full.queued, jobs: full.jobs }, refused }));
+      shift += 181000; workerPull(0); // three minutes on (the runner still pulling): those answers were never collected
+      const again = await think(qctx, cit('late2'), 'q-orph-late2', { system: 's', user: 'u', kind: 'life', paid: false });
+      const handed = workerPull(16).map(j => j.id);
+      check('fixed: an answer not collected within 3 minutes is swept (counted as uncollected), so new thoughts are queued again and the runner gets them',
+        again.pending === true && handed.includes('q-orph-late2') && localStatus().uncollected === u0 + 400 && localStatus().jobs === 1 && typeof localStatus().lastAnswerAt === 'number',
+        JSON.stringify({ again, handed, st: localStatus() }));
+      // a job taken by the runner and never answered, whose caller also stopped asking: swept after its wait plus a lease
+      shift += 180000 + 90000 + 1000;
+      workerPull(0);
+      check('fixed: a job leased and never answered, nobody asking for it, is swept after its wait plus one lease (counted as abandoned, not as expired)',
+        localStatus().jobs === 0 && localStatus().abandoned === a0 + 1, JSON.stringify(localStatus()));
+    } finally { Date.now = realNow; }
+  }
+  // owner, 16 Dec: the runner takes jobs and then goes silent (stuck connection) or away; the server must recover by
+  // itself (no restart): a leased job goes back to the queue, a caller never waits for ever, and the queue is not jammed
+  {
+    _resetLocal(); workerPull(0);
+    const realNow = Date.now; let shift = 0; Date.now = () => realNow() + shift;
+    try {
+      const e0 = localStatus().expired;
+      const ask = (id, qid) => think(qctx, cit(id), qid, { system: 's', user: 'u', kind: 'life', paid: false });
+      await ask('rs1', 'q-rs-1'); await ask('rs2', 'q-rs-2');
+      const first = workerPull(16).map(j => j.id);                 // the runner takes both, then hangs
+      shift += 30000; const hung = workerPull(16).map(j => j.id);  // 30 s later: still leased, not handed out twice
+      shift += 61000; const back = workerPull(16).map(j => j.id);  // past the 90 s lease: both go back to the queue
+      check('runner takes jobs and goes silent: they are not handed out twice within the lease, then go back to the queue for whoever pulls next',
+        first.includes('q-rs-1') && first.includes('q-rs-2') && hung.length === 0 && back.includes('q-rs-1') && back.includes('q-rs-2'), JSON.stringify({ first, hung, back }));
+      // still online (pulling) but never answering: the caller gets its expiry after 3 minutes, not a wait for ever
+      shift += 90000; workerPull(0);
+      const r1 = await ask('rs1', 'q-rs-1');
+      check('runner online but never answering: the caller stops waiting after 3 minutes (expired, its thought dropped) and the job is gone',
+        r1.pending !== true && r1.text == null && localStatus().expired === e0 + 1 && localStatus().jobs === 1, JSON.stringify({ r1, st: localStatus() }));
+      // the runner gone (no pull for over 20 s): the caller is answered offline at once and the queue is not kept
+      shift += 25000;
+      const r2 = await ask('rs2', 'q-rs-2');
+      check('runner gone: online turns false after 20 s without a pull, a caller is answered offline at once (no pending)', localStatus().online === false && r2.pending !== true && r2.engine === 'offline', JSON.stringify({ r2, online: localStatus().online }));
+      // the runner comes back after a long silence: what nobody asks for any more is swept, new thoughts flow again
+      shift += 600000; workerPull(0);
+      const r3 = await ask('rs3', 'q-rs-3'); const got = workerPull(16).map(j => j.id);
+      check('runner back after 10 minutes: stale jobs are swept, a new thought is queued and handed out (no restart needed)',
+        r3.pending === true && got.includes('q-rs-3') && !got.includes('q-rs-2') && localStatus().jobs === 1, JSON.stringify({ r3, got, st: localStatus() }));
+    } finally { Date.now = realNow; }
   }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 

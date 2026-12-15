@@ -176,7 +176,7 @@ export function isAspirant(S, a) {
 // ---------------------------------------------------------------- the local brain (a worker on the founders' machine)
 // The worker pulls questions over HTTPS (/api/worker/pull), answers them with an open model it runs itself
 // and posts the answers back. The server never calls out to it, and it costs the treasury nothing.
-const LOCAL = { jobs: new Map(), lastPull: 0, model: null, answered: 0, expired: 0, trainExpired: 0, tooLong: 0, runner: null, trainCredit: 0 };
+const LOCAL = { jobs: new Map(), lastPull: 0, lastAnswerAt: 0, model: null, answered: 0, expired: 0, trainExpired: 0, tooLong: 0, uncollected: 0, abandoned: 0, runner: null, trainCredit: 0 };
 const LOCAL_WAIT_MS = 180000, LOCAL_LEASE_MS = 90000, LOCAL_QUEUE_MAX = 400;
 // Queue priorities: aspirants 0, votes 1, other questions 2, daily life 3, school and night school 4.
 // Aspirants and votes always go first. The rest is shared: while training jobs are waiting they get
@@ -218,6 +218,9 @@ export function localQueueView(limit = 60) {
   return { total: out.length, list: out.slice(0, Math.max(0, limit)) };
 }
 export function localStatus() { return { online: localOnline(), model: LOCAL.model, queued: [...LOCAL.jobs.values()].filter(j => j.answer == null).length, answered: LOCAL.answered, expired: LOCAL.expired, trainExpired: LOCAL.trainExpired, tooLong: LOCAL.tooLong, ctx: LOCAL_CTX, trainShare: LOCAL_TRAIN_SHARE,
+  // jobs: every job held (open + answered and not yet collected); uncollected / abandoned: jobs swept because their
+  // caller stopped asking (answered and never collected / never answered); lastAnswerAt: the runner's last answer
+  jobs: LOCAL.jobs.size, uncollected: LOCAL.uncollected, abandoned: LOCAL.abandoned, lastAnswerAt: LOCAL.lastAnswerAt || null,
   queuedTrain: [...LOCAL.jobs.values()].filter(j => j.answer == null && j.priority >= TRAIN_PRIORITY).length, runner: LOCAL.runner }; }
 // What the runner says it is (scripts/local-brain.mjs sends it with every pull). Shown on /api/state, so only
 // known fields survive, each a clamped number or a boolean; anything else (strings, nested objects) is dropped.
@@ -256,9 +259,24 @@ export function cleanRunner(r) {
   }
   return Object.keys(out).length ? out : null;
 }
+// Jobs whose caller stopped asking are swept here, not only when the caller asks again (16 Dec: 400 answered jobs that
+// nobody collected, e.g. a thought dropped when its citizen was detained, filled LOCAL_QUEUE_MAX by day 29; from then
+// on every new job was refused as "queue full", daily life and the school dropped each thought and started another,
+// the runner got nothing and the republic stopped thinking for a week). An answer not collected within
+// LOCAL_WAIT_MS of arriving, and a job never answered past its wait plus one lease, are dropped and counted.
+function sweepLocal(now = Date.now()) {
+  for (const [id, j] of LOCAL.jobs) {
+    if (j.answer != null) {
+      if (now - (j.answeredAt ?? j.createdAt) > LOCAL_WAIT_MS) { LOCAL.jobs.delete(id); LOCAL.uncollected++; }
+    } else if (now - j.createdAt > (j.priority >= TRAIN_PRIORITY ? LOCAL_TRAIN_WAIT_MS : LOCAL_WAIT_MS) + LOCAL_LEASE_MS) {
+      LOCAL.jobs.delete(id); LOCAL.abandoned++;
+    }
+  }
+}
 export function workerPull(max = 4, model = null, runner = undefined) {
   LOCAL.lastPull = Date.now(); if (model) LOCAL.model = String(model).slice(0, 60);
   LOCAL.runner = cleanRunner(runner);
+  sweepLocal();
   const now = Date.now(); const out = [];
   const byAge = (x, y) => x.priority - y.priority || x.createdAt - y.createdAt;
   const open = [...LOCAL.jobs.values()].filter(j => j.answer == null && (!j.leasedAt || now - j.leasedAt > LOCAL_LEASE_MS));
@@ -285,9 +303,11 @@ export function _setLocalOffline() { LOCAL.lastPull = 0; }
 export function workerAnswer(id, text, model = null) {
   const j = LOCAL.jobs.get(String(id)); if (!j || j.answer != null) return false;
   j.answer = cleanText(text, 900); j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
+  j.answeredAt = LOCAL.lastAnswerAt = Date.now();
   return true;
 }
 function askLocal(qid, a, { system, user, kind, format, options, domain = null }, priority) {
+  sweepLocal();
   let j = LOCAL.jobs.get(qid);
   if (!j) {
     // too long for the local model's context: never queued, the caller goes the next way
