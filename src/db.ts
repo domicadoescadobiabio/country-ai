@@ -43,6 +43,7 @@ export const entryHash = (prev, e) => crypto.createHash('sha256').update(prev + 
 // save; the others are still saved, and saveState never throws.
 const PART_MIN = 1 << 20;
 const WARN_KEY = 64 << 20; // a single key this big is logged (at most once an hour per key)
+const SAVE_WARN_MS = 2000;  // a save that takes longer is logged (at most once an hour)
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 // what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
 function sizeHint(v): string {
@@ -183,6 +184,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   const partHash = new Map<string, string>(); // the same for the big parts of the state
   let head = q.last.get() || { seq: 0, hash: GENESIS };
   let sizesLogged: unknown = Symbol('boot'); // the day whose sizes were last logged
+  let lastSave: { ms: number; citizens: number; written: number; at: number } | null = null;
 
   function loadState() {
     const row = q.load.get();
@@ -223,10 +225,9 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     // returns true when saved; never throws (a failed save is logged and the last good save stays on disk)
     saveState(S) {
       try {
+        const t0 = performance.now();
         const { citizens = [], ...rest } = S || {};
         const { small, big, failed, sizes } = stateParts(rest);
-        // at boot and once a republic day: the largest keys, so the logs show what grows
-        if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}`); }
         const now = Date.now();
         const changed: [string, string][] = [], seen = new Set<string>();
         db.exec('BEGIN');
@@ -263,6 +264,12 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           for (const k of partGone) partHash.delete(k);
           for (const [id, h] of changed) written.set(id, h);
           for (const id of gone) written.delete(id);
+          // how long a save takes, as the population grows (daily births, 16 Dec): at boot and once a republic day
+          // with the largest keys, and a warning (at most hourly) when one save takes over SAVE_WARN_MS
+          const ms = Math.round(performance.now() - t0);
+          lastSave = { ms, citizens: seen.size, written: changed.length, at: now };
+          if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}; save ${ms} ms, ${seen.size} citizens (${changed.length} written)`); }
+          if (ms > SAVE_WARN_MS) logOnce('slow', `[state] a save took ${ms} ms (${seen.size} citizens, ${changed.length} written)`);
           return true;
         } catch (e) { try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ } throw e; }
       } catch (e) {
@@ -272,6 +279,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     },
     // the largest top-level keys of the state (JSON chars), for the boot log and tests
     stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
+    // the last successful save: how long it took, citizens held, citizen rows written
+    saveStats: () => lastSave,
     // anonymised ballots of finished elections (thousands per election) live here, not in the snapshot
     archiveBallots(election, digest, list) { q.ballotsPut.run(election, digest || '', JSON.stringify(list)); },
     ballotsOf(election) { const r = q.ballotsGet.get(election); return r ? JSON.parse(r.json) : null; },
@@ -362,6 +371,7 @@ function jsonStore(file: string) {
       catch (e) { logOnce('save', `[state] save failed, the last save is kept: ${(e as Error)?.message || e}`, 60000); return false; }
     },
     stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
+    saveStats: () => null,
     append(e) {
       const row = { seq: head.seq + 1, ts: Date.now(), day: e.day ?? 0, kind: String(e.kind), actor: String(e.actor || 'state'), data: JSON.parse(canon(e.data ?? {})) };
       const hash = entryHash(head.hash, row);

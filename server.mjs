@@ -12,7 +12,7 @@ import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
 import { ROLES, ROLE_ORDER, HANDBOOK, PORTFOLIO_FIELDS } from './src/roles.mjs';
 import { FOUNDERS, makeCitizen, randomTraits } from './src/citizens.mjs';
-import { growPopulation } from './src/population.mjs';
+import { growPopulation, borderCount } from './src/population.mjs';
 import { CITIES, assignCity } from './src/cities.ts';
 import { tierOf, budgetState, trainBudgetState, trainPaceView, questionHash, cleanDomain, workerPull, workerAnswer, localStatus, localOnline, ladderTick, localQueueView } from './src/brains.ts';
 import { borderCheck } from './src/military.ts';
@@ -133,6 +133,8 @@ function flush() {
 setInterval(flush, 4000).unref();
 // memory in use, numbers only (/api/health)
 function memView() { const m = process.memoryUsage(); return { heapUsedMB: Math.round(m.heapUsed / 1048576), rssMB: Math.round(m.rss / 1048576) }; }
+// the last save (numbers only): how long it took as the population grows with the daily births (/api/health)
+function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, written: s.written } : null; }
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(); store.close(); } finally { process.exit(0); } });
 
 // ---------------------------------------------------------------- SSE
@@ -328,6 +330,17 @@ function emitNews() {
 // ---------------------------------------------------------------- engine
 let busy = false;
 let lastStepAt = 0, stepDt = 0;
+// a part of the step that takes over STEP_SLOW_MS is logged by name (at most once per part per 10 minutes): the server
+// answers nobody while a step runs, so a slow part shows up as a frozen site (#1415: 135 s after boot at 20,000 citizens)
+const STEP_SLOW_MS = 1000;
+const slowNoted = new Map();
+async function timed(name, fn) {
+  const t = performance.now();
+  try { return await fn(); } finally {
+    const ms = Math.round(performance.now() - t);
+    if (ms > STEP_SLOW_MS && Date.now() - (slowNoted.get(name) || 0) > 600000) { slowNoted.set(name, Date.now()); console.log(`[step] slow: ${name} took ${ms} ms (${S.citizens.length} citizens)`); }
+  }
+}
 async function step() {
   if (S.paused || busy) return;
   busy = true;
@@ -336,14 +349,14 @@ async function step() {
     stepDt = Math.min(CFG.dayMs / 24, Math.max(S.tickSec * 1000, lastStepAt ? now - lastStepAt : S.tickSec * 1000));
     lastStepAt = now;
     S.tick++;
-    await academyTick(ctx);
+    await timed('academy', () => academyTick(ctx));
     // the day number follows the real clock since the founding
     const today = Math.floor((Date.now() - S.foundedAt) / CFG.dayMs) + 1;
     let rolled = 0;
     while (S.day < today && rolled < 3) {
       S.day++; rolled++;
-      payday(ctx);
-      for (const inst of INSTITUTIONS) if (inst.day) await inst.day(ctx);
+      await timed('payday', () => payday(ctx));
+      for (const inst of INSTITUTIONS) if (inst.day) await timed(`${inst.id}.day`, () => inst.day(ctx));
     }
     if (S.day < today) { logActivity('state', `Clock caught up from day ${S.day} to day ${today} after downtime`); S.day = today; }
     // free policies: grants and projects paid, finished ones expire, graded the day after they start (once a day)
@@ -351,13 +364,13 @@ async function step() {
     // the people's aspirations: open ones without enough supporters expire after their days (once a day)
     if (rolled) { try { aspirationsTick(ctx); } catch (e) { logActivity('state', `aspirations: ${String(e?.message || e).slice(0, 80)}`); } }
     alignRepublicClock(); // the day keeps its number; the next one starts at local midnight of CFG.tz
-    for (const inst of INSTITUTIONS) if (inst.tick) await inst.tick(ctx);
-    await lifeTick(ctx);
-    ladderTick(ctx);
+    for (const inst of INSTITUTIONS) if (inst.tick) await timed(`${inst.id}.tick`, () => inst.tick(ctx));
+    await timed('life', () => lifeTick(ctx));
+    await timed('ladder', () => ladderTick(ctx));
     // the daily fixed exam of the local brain, in the quiet hours, local and free only (waits while it is offline)
     try { await benchTick(ctx); } catch (e) { logActivity('state', `bench: ${String(e?.message || e).slice(0, 80)}`); }
-    census();
-    emitState(); // at most every SSE_STATE_MS, small, only when something changed
+    await timed('census', () => census());
+    await timed('emitState', () => emitState()); // at most every SSE_STATE_MS, small, only when something changed
     emitNews(); // new Republic News headlines, as they are published
     dirty = true;
   } catch (e) {
@@ -976,7 +989,8 @@ async function handlePoke(req, res, id) {
 
 async function handleImmigrate(req, res) {
   if (!CFG.allowImmigration) return send(res, 403, { error: 'immigration is closed' });
-  if (S.citizens.length >= CFG.maxCitizens) return send(res, 403, { error: 'the nation is full' });
+  // the daily births (src/daily.ts, owner 16 Dec) do not fill the places kept for immigrants (#1400)
+  if (borderCount(S) >= CFG.maxCitizens) return send(res, 403, { error: 'the nation is full' });
   const ip = clientIp(req);
   if (Date.now() - (hits.imm.get(ip) || 0) < 600000) return send(res, 429, { error: 'one application per 10 minutes' });
   if (windowFull(windows.imm, 3600000, IMMIGRANTS_PER_HOUR)) return send(res, 429, { error: 'the border office is busy, try again later' });
@@ -1038,7 +1052,7 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
-    if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true, day: S.day, build: BUILD, clock: clockView(), mem: memView() });
+    if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true, day: S.day, build: BUILD, clock: clockView(), mem: memView(), save: saveView() });
     if (p === '/api/worker/pull' || p === '/api/worker/answer') {
       // the local brain: only with WORKER_TOKEN, compared in constant time; without a token the door is closed
       const want = Buffer.from(CFG.workerToken || ''); const got = Buffer.from(String(req.headers['x-worker-token'] || ''));

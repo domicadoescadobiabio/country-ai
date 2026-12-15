@@ -16,6 +16,50 @@ const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-ai-'));
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'smoke-admin-token';
 
+// node scripts/smoke.mjs --load [population=50000] [rounds=3]
+// Not a test: boots a republic of that many citizens on real-length days and measures what the map loads
+// (/api/citizens?lite per city, /api/whereabouts per city, /api/map, /api/state): time and bytes on the wire (gzip),
+// first read and cached reads, plus memory and the save time from /api/health (#1415).
+if (process.argv.includes('--load')) {
+  const [pop = 50000, rounds = 3] = process.argv.slice(process.argv.indexOf('--load') + 1).map(Number).filter(n => n > 0);
+  const t0 = Date.now();
+  const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TICK_SECONDS: '2', DAY_SECONDS: '86400', POPULATION: String(pop), OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
+  // the server's own notes on slow parts of a step and on saves (stdout lines starting [step] or [state])
+  ch.stdout.on('data', d => { for (const l of String(d).split('\n')) if (/^\[(step|state)\]/.test(l)) console.log(`  server: ${l.slice(0, 220)}`); });
+  const probe = p => new Promise(res => {
+    const s = Date.now();
+    const rq = http.get(BASE + p, { headers: { 'accept-encoding': 'gzip' } }, r => { let n = 0; r.on('data', c => { n += c.length; }); r.on('end', () => res({ status: r.statusCode, ms: Date.now() - s, kb: Math.round(n / 1024), gz: r.headers['content-encoding'] === 'gzip', cache: r.headers['x-cache'] || null })); });
+    rq.on('error', e => res({ status: 0, ms: Date.now() - s, kb: 0, error: e.code }));
+  });
+  let up = false; for (let i = 0; i < 600 && !up; i++) { try { await fetch(BASE + '/api/health'); up = true; } catch { await new Promise(r => setTimeout(r, 500)); } }
+  const boot = Math.round((Date.now() - t0) / 1000);
+  if (!up) { console.log(`server did not come up in ${boot} s`); ch.kill(); process.exit(1); }
+  // a JSON read with no client timeout (undici gives up after 300 s): how long the server keeps us waiting is the finding
+  const getJson = p => new Promise((res, rej) => { const s = Date.now(); http.get(BASE + p, r => { let b = ''; r.on('data', c => { b += c; }); r.on('end', () => { try { res({ ms: Date.now() - s, body: JSON.parse(b) }); } catch (e) { rej(e); } }); }).on('error', rej); });
+  await new Promise(r => setTimeout(r, 6000)); // a first save and a few ticks
+  const h0 = await getJson('/api/health');
+  console.log(`first /api/health after boot: ${h0.ms} ms, mem ${JSON.stringify(h0.body.mem)} save ${JSON.stringify(h0.body.save)}`);
+  const sp = await getJson('/api/state?parts=cities,stats');
+  console.log(`first /api/state?parts=cities,stats: ${sp.ms} ms`);
+  const st = sp.body;
+  const cities = (Array.isArray(st.cities) ? st.cities : Object.values(st.cities || {})).map(c => c.id).filter(Boolean);
+  console.log(`population ${pop}: up in ${boot} s; cities ${cities.join(', ')}`);
+  const line = (label, r) => console.log(`  ${label.padEnd(44)} ${String(r.status).padStart(3)} ${String(r.ms).padStart(6)} ms ${String(r.kb).padStart(6)} KB${r.gz ? ' gz' : ''}${r.cache ? ` cache=${r.cache}` : ''}`);
+  for (let k = 1; k <= rounds; k++) {
+    console.log(`round ${k}`);
+    for (const c of cities) line(`/api/citizens?lite=1&city=${c}&size=2000`, await probe(`/api/citizens?lite=1&city=${encodeURIComponent(c)}&size=2000`));
+    for (const c of cities) line(`/api/whereabouts?city=${c}`, await probe(`/api/whereabouts?city=${encodeURIComponent(c)}`));
+    line('/api/map', await probe('/api/map'));
+    line('/api/state', await probe('/api/state'));
+  }
+  const h = await (await fetch(BASE + '/api/health')).json();
+  console.log(`health: mem ${JSON.stringify(h.mem)} save ${JSON.stringify(h.save)}`);
+  ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 5000); });
+  try { fs.rmSync(DATA, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  process.exit(0);
+}
+
 // node scripts/smoke.mjs --weigh [population=2000] [seconds=120] [daySeconds=600]
 // Not a test: runs a republic with long days (many ticks per day, as in production) and prints, every 20 s, how big
 // each top-level state key is in the saved database and how much it grew, to find what grows per tick.
@@ -170,6 +214,9 @@ try {
     let threw = null, ok2 = null;
     try { ok2 = st.saveState(S1); } catch (e) { threw = String(e?.message || e); } finally { console.error = ce; }
     const sizes = st.stateSizes({ v: 1, bigList: big, small: { a: 1 }, citizens: [] });
+    const ss = st.saveStats();
+    check('saveStats: the last save says how long it took, how many citizens it holds and how many rows it wrote (numbers only)',
+      ss && Number.isInteger(ss.ms) && ss.ms >= 0 && ss.citizens === 2 && ss.written === 1 && Object.keys(ss).sort().join() === 'at,citizens,ms,written', JSON.stringify(ss));
     st.close(); st = openStore(SD);
     const L = st.loadState();
     check('saveState never throws: a key that cannot be stringified is logged by name and left out, every other key and the citizens are still saved',
@@ -300,7 +347,16 @@ try {
   const hm = (await get('/api/health')).mem;
   check('/api/health shows memory in use as numbers only (heapUsedMB, rssMB)', hm && Object.keys(hm).sort().join() === 'heapUsedMB,rssMB' && Number.isInteger(hm.heapUsedMB) && hm.heapUsedMB > 0 && Number.isInteger(hm.rssMB) && hm.rssMB >= hm.heapUsedMB, JSON.stringify(hm));
   for (let i = 0; i < 60 && !/\[state\] largest keys/.test(stdoutLog); i++) await wait(200); // the first save comes within 4 s
-  check('the boot log names the largest state keys (first save)', /\[state\] largest keys \(JSON\) day \d+: \S+=/.test(stdoutLog), stdoutLog.slice(0, 300));
+  check('the boot log names the largest state keys and how long the save took (first save; then once a day)', /\[state\] largest keys \(JSON\) day \d+: \S+=.*; save \d+ ms, \d+ citizens \(\d+ written\)/.test(stdoutLog), stdoutLog.slice(0, 400));
+  const hsv = (await get('/api/health')).save;
+  check('/api/health shows the last save as numbers only (ms, citizens, written)', hsv && Object.keys(hsv).sort().join() === 'citizens,ms,written' && Number.isInteger(hsv.ms) && hsv.citizens > 0 && Number.isInteger(hsv.written), JSON.stringify(hsv));
+  // #1400: immigration counts the border's places without the daily births (borderCount, src/population.mjs)
+  {
+    const src = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+    const imm = src.slice(src.indexOf('async function handleImmigrate'), src.indexOf('async function handleImmigrate') + 600);
+    check('immigration is closed by borderCount (births do not fill the immigrants\' places), not by the whole population (#1400)',
+      /borderCount\(S\) >= CFG\.maxCitizens/.test(imm) && !/S\.citizens\.length >= CFG\.maxCitizens/.test(src), imm.slice(0, 200));
+  }
   const bi = buildInfo(ROOT, { RAILWAY_GIT_COMMIT_SHA: 'ABCDEF1234567', RAILWAY_DEPLOYMENT_ID: '3f5c7652-aa' });
   const bj = buildInfo(ROOT, { BUILD_COMMIT: '<script>', RAILWAY_DEPLOYMENT_ID: 'x y/../z' });
   check('build info shows a commit and deployment id only when they look like one', bi.commit === 'abcdef1234567' && bi.deployment === '3f5c7652-aa' && bj.commit === null && bj.deployment === null, JSON.stringify([bi, bj]));
