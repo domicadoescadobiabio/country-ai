@@ -45,6 +45,10 @@ async function lostSeatDrillChecks(check) {
   try { await training.tick(ctx); } catch (e) { err = e; }
   check('drill graded after the official lost the seat: no crash, no recall, drill closed', !err && S.training.current === null && S.training.recalls === 0 && a.drillFails === 1, String(err));
   check('Academy treats an unknown office id as not examinable', examEligible(S, a, 'nope') === false && examEligible(S, a, '__proto__') === false && qualifiedPool(S, 'nope').length === 0);
+  // #1407/#1412: a newborn still in training (enrolled, not graduated) sits no office exam; after graduation it may
+  const baby = { id: 'b', status: 'free', office: null, wallet: 500, quals: {}, enrolled: { day: 5, via: 'birth', graduated: null } };
+  const grad = { ...baby, id: 'g', enrolled: { ...baby.enrolled, graduated: 9 } };
+  check('Academy: a citizen still in training (enrolled, not graduated) cannot sit an office exam; a graduate can', ['police', 'council', 'minister'].every(r => examEligible(S, baby, r) === false) && examEligible(S, grad, 'police') === true && examEligible(S, grad, 'council') === true);
 }
 
 // ---------------- Kemandirian v1: officials decide themselves; code validates; laws run by themselves
@@ -769,6 +773,19 @@ async function electionsTrimChecks(check) {
     const cx = { ...ctx, S: { day: 20, constitutionVersion: 6, elections: { list: [w] } }, ballotsOf: id => (id === 5 ? list : null) };
     await ao.institution.tick(cx);
     check('audit office: an election in certification without its anonymised list in the state is recounted from the archive (ctx.ballotsOf) and matches', w.audit?.ok === true && !w.result.anonymisedBallots && cx.S.audit.mismatches === 0, JSON.stringify(w.audit));
+    // #1401: the daily audit explains the money the births bring (S.daily.births, the state's copy of the ledger 'births')
+    const old = Array.from({ length: 5 }, (_, k) => ({ id: `o${k}`, origin: 'native', joinedDay: 0, wallet: 1000 }));
+    const SB = { day: 24, constitutionVersion: 6, treasury: 10000, citizens: old, cities: {}, decisions: [], police: { incidents: [] }, daily: { births: { lastDay: 23, total: 0, last: null } } };
+    const dec = []; const cb = { ...ctx, S: SB, decide: d => dec.push(d) };
+    await ao.institution.day(cb); // first audit: no births yet, no word about them
+    for (let k = 0; k < 3; k++) SB.citizens.push({ id: `b${k}`, origin: 'native', joinedDay: 24, wallet: 300 });
+    SB.citizens.push({ id: 'imm', origin: 'immigrant', joinedDay: 24, wallet: 999 });
+    SB.treasury += 300; SB.daily.births = { lastDay: 24, total: 3, last: { day: 24, born: 3, grant: 300 } }; SB.day = 25;
+    await ao.institution.day(cb);
+    const line = dec.at(-1)?.inputs?.find(i => i[0] === 'Change since last audit')?.[1] || '';
+    check('audit office: the money-supply drift names the births (3 born, starting wallets 900, grant 300), not the immigrant, and only once', !/born/.test(dec[0].inputs.find(i => i[0] === 'Change since last audit')[1]) && /3 citizens born brought about 1,?200/.test(line) && /starting wallets about 900/.test(line) && /grant 300/.test(line) && SB.audit.reports.at(-1).births?.born === 3, line);
+    SB.day = 26; await ao.institution.day(cb);
+    check('audit office: the next day without new births says nothing about births', !/born/.test(dec.at(-1).inputs.find(i => i[0] === 'Change since last audit')[1]) && !SB.audit.reports.at(-1).births);
   }
   check('elections: the boot migration runs once, on the record (elections_trimmed with the count and the bytes)', m && m.elections >= 2 && m.bytesAfter < m.bytesBefore && ledger.filter(l => l.kind === 'elections_trimmed').length === 1 && el.migrateElections(ctx) === null && Math.abs(before - m.bytesBefore) < 10, JSON.stringify({ m, before }));
   // the list keeps every running election and the last FINAL_KEEP final ones

@@ -58,6 +58,9 @@ function suitability(a: Citizen, role: any) {
 export function examEligible(S: State, a: Citizen, roleId: string) {
   const role = ROLES[roleId]; if (!role || !Object.hasOwn(ROLES, roleId)) return false; // unknown office id
   if (a.status !== 'free' || (S.academy.cooldown[a.id]?.[roleId] || 0) > Date.now()) return false;
+  // a citizen born in the republic still in training (src/school.ts inTraining: enrolled, not yet graduated) sits no
+  // office exam: no short cut to an office before graduation (#1407, #1412)
+  if ((a as any).enrolled && (a as any).enrolled.graduated == null) return false;
   if ((role.appointed || role.elected) && a.quals?.[roleId]) return false;
   if (role.chiefOf) return a.office === role.chiefOf;
   if (role.elected) return a.office !== roleId; // anyone may qualify to run, except the holder

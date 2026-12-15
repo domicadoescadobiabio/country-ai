@@ -60,6 +60,24 @@ function moneySupply(S: State) {
   return round(S.citizens.reduce((n, a) => n + a.wallet, 0) + S.treasury + Object.values(S.cities || {}).reduce((n, c) => n + (c.budget || 0), 0) + (S.police?.budget || 0), 2);
 }
 
+// Money that the daily births bring in since the last audit (src/daily.ts, ledger kind 'births'): the treasury grant
+// as recorded, plus the newborns' starting wallets (their wallets now: "about", a day of wages may be in them).
+// Counted from S.daily.births, the state's copy of the ledger entries (total born, last entry), so it is never
+// counted twice whichever runs first at the turn of the day, the births or this audit.
+function birthsSince(S: State, au: any) {
+  const B = (S as any).daily?.births; const total = Number(B?.total) || 0;
+  // first audit after this release: only the last birth entry, if it is from the last day or today
+  const prev = au.lastBirthsTotal ?? (B?.last && B.last.day >= S.day - 1 ? total - (B.last.born || 0) : total);
+  au.lastBirthsTotal = total;
+  const born = Math.max(0, total - prev);
+  if (!born) return { born: 0, grant: 0, wallets: 0, money: 0 };
+  const grant = born * (B?.last?.born ? (B.last.grant || 0) / B.last.born : 100);
+  // the newest native citizens who joined since yesterday (an immigrant arriving later is not one of them)
+  const babies = S.citizens.filter(a => a.origin === 'native' && (a.joinedDay ?? 0) >= S.day - 1).slice(-born);
+  const wallets = round(babies.reduce((n, a) => n + (a.wallet || 0), 0), 2);
+  return { born, grant: round(grant, 2), wallets, money: round(grant + wallets, 2) };
+}
+
 async function dailyAudit(ctx: Ctx) {
   const { S } = ctx; const au = A(S);
   const findings = [];
@@ -75,12 +93,13 @@ async function dailyAudit(ctx: Ctx) {
   const supply = moneySupply(S);
   const drift = au.lastSupply != null ? round(supply - au.lastSupply, 2) : 0;
   au.lastSupply = supply;
-  const report = { day: S.day - 1, findings, decisionsChecked: today.length, supply, drift, treasury: Math.round(S.treasury) };
+  const births = birthsSince(S, au);
+  const report = { day: S.day - 1, findings, decisionsChecked: today.length, supply, drift, treasury: Math.round(S.treasury), ...(births.born ? { births } : {}) };
   au.reports.push(report); if (au.reports.length > 60) au.reports.shift();
   ctx.record('audit_report', 'audit_office', report);
   ctx.decide({
     agentId: 'state', role: 'state', type: 'audit', title: `Daily audit of the public accounts, day ${report.day}`,
-    inputs: [['Decisions checked', String(today.length)], ['Money supply', cai(supply)], ['Change since last audit', `${drift >= 0 ? '+' : ''}${cai(drift)} (wages and UBI create money; fines and tax move it)`]],
+    inputs: [['Decisions checked', String(today.length)], ['Money supply', cai(supply)], ['Change since last audit', `${drift >= 0 ? '+' : ''}${cai(drift)} (wages and UBI create money${births.born ? `; ${births.born} citizens born brought about ${cai(births.money)} (starting wallets about ${cai(births.wallets)}, treasury grant ${cai(births.grant)})` : ''}; fines and tax move it)`]],
     options: ['Clean', 'Findings'], chosen: findings.length ? 'Findings' : 'Clean',
     reason: findings.length ? findings.join(' | ') : 'No negative balances, no failed constitutional checks yesterday.',
     checks: [['Treasury not negative', S.treasury >= 0], ['No negative wallets', !neg.length]],
