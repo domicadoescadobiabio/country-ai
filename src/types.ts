@@ -27,6 +27,26 @@ export interface TrainingEntry { roleId: string; attempt: number; score: number;
 export interface Answer { q: string; chosen: string; right: string; ok: boolean; reason?: string; lesson?: string; from?: string; tests?: Trait }
 export interface Qualification { day: number; score: number; total: number; grandfathered?: boolean }
 
+export type BondKind = 'best_friend' | 'friend' | 'crush' | 'neighbour' | 'rival' | 'mentor' | 'partner';
+export interface Bond { id: string; w: number; kind: BondKind | string; since: number; n?: number; last?: number }
+/** a citizen's romance (src/feelings.ts): days are republic days, ids are citizen ids */
+export interface Romance {
+  crush: string | null;
+  crushSince?: number | null;
+  partner: string | null;
+  partnerSince?: number | null;
+  /** who said no, and how many times (private) */
+  refusedBy: Record<string, number>;
+  /** former partners -> the day until which neither may start again (private) */
+  exes: Record<string, number>;
+  cooldownUntil?: number;
+  lastConfessDay?: number;
+  /** a confession waiting for the other's answer (private) */
+  pending?: { qid: string; to: string; at: number } | null;
+  leaveOfferedDay?: number;
+  /** the partner who wronged them, when leaving is offered for that reason */
+  wronged?: string | null;
+}
 export interface Citizen {
   id: string;
   name: string;
@@ -53,8 +73,12 @@ export interface Citizen {
   heat?: number;
   /** feelings (src/feelings.ts): valence v and energy e in -1..1 / 0..1, the mood word and why */
   mood?: { v: number; e: number; label: string; why: string; ts: number };
-  /** the people this citizen cares about (or not): weight -1..1, best_friend / friend / crush / neighbour / rival / mentor */
-  bonds?: { id: string; w: number; kind: string; since: number }[];
+  /** the people this citizen cares about (or not): weight -1..1, best_friend / friend / crush / neighbour / rival / mentor
+   * / partner (src/feelings.ts BOND_KINDS); n = days spent together in the current run of contact, last = the last such day */
+  bonds?: Bond[];
+  /** romance (src/feelings.ts, owner 21 Dec). Server-only except crush/partner: refusedBy, exes and pending never leave the
+   * server (publicCitizen and the agent views name their fields one by one and leave this whole object out) */
+  romance?: Romance;
   /** pokes by visitors on the republic day `day` */
   pokes?: { day: number; n: number };
   /** 'student' (university, no work) or 'adult' (src/school.ts) */

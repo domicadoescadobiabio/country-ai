@@ -10,6 +10,13 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { cleanText } from './util.ts';
 
+// Text a model API can read: well-formed UTF-16. A string cut with slice() can end in half an emoji (a lone
+// surrogate), which the request body then carries and the API refuses (400); such a half is replaced by U+FFFD.
+export const wellFormed = (v: unknown): string => {
+  const s = String(v ?? '');
+  return typeof (s as any).toWellFormed === 'function' ? (s as any).toWellFormed() : s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '�');
+};
+
 export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: string) => void) {
   const calls = [];
   const hasClaude = !!cfg.anthropicKey, hasOR = !!cfg.orKey;
@@ -17,7 +24,7 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
   const claude = hasClaude ? new Anthropic({ apiKey: cfg.anthropicKey, maxRetries: 1, timeout: 120000 }) : null;
   const orBase = (cfg.orBase || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
   const usage = { calls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, errors: 0, claude: 0, openrouter: 0, fallbacks: 0, costUsd: 0,
-    errorsByModel: {} as Record<string, { errors: number; lastKind: string; lastStatus: number | null; lastAt: string }>,
+    errorsByModel: {} as Record<string, { errors: number; lastKind: string; lastStatus: number | null; lastAt: string; lastType?: string }>,
     openrouterPaused: null as null | { status: number; reason: string; until: string; skipped: number; strikes?: number } };
   // Per-model failure counts so a broken model can be spotted on /api/state. Only the kind, the HTTP status
   // and the time are kept (never the provider's message, which can echo request details). The key set is
@@ -38,6 +45,14 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
     if (Date.now() < orPausedUntil || orProbing) return true;
     return false;
   };
+  // a refused request explained in the server log (at most once per 10 minutes per explanation)
+  const badSeen = new Map<string, number>();
+  function badRequest(key: string, why: string) {
+    const k = `${key}|${why.slice(0, 60)}`, t = Date.now();
+    if (t - (badSeen.get(k) || 0) < 600000) return;
+    if (badSeen.size > 200) badSeen.clear();
+    badSeen.set(k, t); console.error(`[llm] ${key} refused the request: ${why}`);
+  }
   function noteError(key: string, kind: string, status: number | null = null) {
     usage.errors++;
     const m = usage.errorsByModel;
@@ -66,8 +81,14 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
   // repeated calls pay a tenth of the input price for it.
   // fallback: false = never the server-side fallback (the training teachers: a Sonnet call stays a Sonnet call)
   async function askClaude({ system, user, model, effort = 'low', fallback = true, maxTokens = 4000 }) {
+    // 21 Dec: 524 of the Opus calls were refused with 400. What the API cannot take is never sent: an emoji cut in half
+    // by a slice (a lone surrogate) is replaced, an empty system prompt is left out (an empty text block, with or without
+    // cache_control, is a 400), and an empty question is not asked at all
+    const sys = wellFormed(system), msg = wellFormed(user);
+    if (!msg.trim()) { badRequest(`claude:${model}`, 'empty question, not sent'); return null; }
     try {
-      const params = { model, max_tokens: maxTokens, output_config: { effort }, system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }], messages: [{ role: 'user', content: user }] };
+      const params: any = { model, max_tokens: maxTokens, output_config: { effort }, messages: [{ role: 'user', content: msg }] };
+      if (sys.trim()) params.system = [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }];
       const r = /haiku/.test(model) || !fallback
         ? await claude.messages.create(params)
         : await claude.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' });
@@ -85,7 +106,16 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
       else if (e instanceof Anthropic.APIConnectionError) { noteError(key, 'network'); log('engine', 'Claude unreachable: offline fallback'); }
       else if (e instanceof Anthropic.AuthenticationError) { noteError(key, 'auth', e.status ?? null); log('engine', 'Claude: invalid ANTHROPIC_API_KEY'); }
       else if (e instanceof Anthropic.RateLimitError) { noteError(key, 'rate-limit', e.status ?? null); log('engine', 'Claude: rate limited, offline fallback'); }
-      else if (e instanceof Anthropic.APIError) { noteError(key, 'http', e.status ?? null); log('engine', `Claude API ${e.status}: offline fallback`); }
+      else if (e instanceof Anthropic.APIError) {
+        noteError(key, 'http', e.status ?? null);
+        // why the API refused it: the error type (a plain word) goes to errorsByModel; the API's own message only to
+        // the server log, cut short, at most once per 10 minutes per message (never the prompt)
+        const body = (e as any).error?.error || {};
+        const type = /^[a-z_]{1,40}$/.test(String(body.type || '')) ? String(body.type) : null;
+        if (type && usage.errorsByModel[key]) usage.errorsByModel[key].lastType = type;
+        if (e.status === 400) badRequest(key, `${type || 'bad request'}: ${String(body.message || e.message || '').slice(0, 160)}`);
+        log('engine', `Claude API ${e.status}: offline fallback`);
+      }
       else if (e instanceof SyntaxError) { noteError(key, 'bad-json'); log('engine', 'Claude: unreadable reply, offline fallback'); }
       else { noteError(key, 'network'); log('engine', `Claude unreachable: ${String(e.message).slice(0, 50)}`); }
       return null;
@@ -100,7 +130,7 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
         headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.orKey}`, 'X-Title': 'Itera Nation' },
         // reasoning models: think a little, return only the answer; leave room so the answer is not cut off
         // usage.include: OpenRouter returns the real cost of the call, which the daily budget is charged with
-        body: JSON.stringify({ model, max_tokens: Math.max(maxTokens, 3000), reasoning: { effort, exclude: true }, usage: { include: true }, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+        body: JSON.stringify({ model, max_tokens: Math.max(maxTokens, 3000), reasoning: { effort, exclude: true }, usage: { include: true }, messages: [{ role: 'system', content: wellFormed(system) }, { role: 'user', content: wellFormed(user) }] }),
       });
       if (!r.ok) throw Object.assign(new Error(`openrouter ${r.status} (${model})`), { kind: r.status === 429 ? 'rate-limit' : r.status === 401 || r.status === 403 ? 'auth' : 'http', status: r.status });
       let j;

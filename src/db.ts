@@ -273,6 +273,19 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
             const h = citHash(j);
             if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
           }
+          // a couple is saved together (romance, 21 Dec): a citizen written now pulls their partner into this same
+          // transaction even when the partner's share comes later, so a crash never keeps one half of a new couple
+          if (!full) {
+            const inSave = new Set(changed.map(c => c[0]));
+            const pull = new Set<string>();
+            for (let pos = 0; pos < n; pos++) { const a = list[pos]; const p = inSave.has(a?.id) ? a?.romance?.partner : null; if (typeof p === 'string' && !inSave.has(p)) pull.add(p); }
+            if (pull.size) for (let pos = 0; pos < n; pos++) {
+              const a = list[pos]; if (!a?.id || !pull.has(a.id)) continue;
+              let j: string; try { j = JSON.stringify(a); } catch { continue; }
+              checked++; const h = citHash(j);
+              if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
+            }
+          }
           const gone = [...written.keys()].filter(id => !seen.has(id));
           for (const id of gone) q.citDel.run(id);
           db.exec('COMMIT');

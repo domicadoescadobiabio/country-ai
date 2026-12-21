@@ -31,6 +31,13 @@ const mock = http.createServer((req, res) => {
     if (!isClaude && req.headers.authorization === 'Bearer test-or-broke') { res.writeHead(402, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Insufficient credits"}}'); }
     // ...and 403 when one input is flagged by moderation (a visitor's words): that must not pause OpenRouter (#981)
     if (!isClaude && req.headers.authorization === 'Bearer test-or-mod') { res.writeHead(403, { 'content-type': 'application/json' }); return res.end('{"error":{"message":"Input flagged by moderation"}}'); }
+    // the Messages API refuses (400 invalid_request_error) a lone surrogate, an empty text block, and here FORCE_400
+    if (isClaude) {
+      const texts = [...(body.system || []).map(s => s.text), ...(body.messages || []).map(m => typeof m.content === 'string' ? m.content : '')];
+      const why = texts.some(t => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(t)) ? 'invalid unicode: lone surrogate'
+        : texts.some(t => t === '') ? 'text content blocks must be non-empty' : /FORCE_400/.test(String(prompt)) ? 'messages.0.content: something the test made up' : null;
+      if (why) { (seen.bad400 ||= []).push(why); res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: why } })); }
+    }
     res.writeHead(!isClaude && body.model === BROKEN ? 404 : 200, { 'content-type': 'application/json' });
     if (!isClaude && body.model === BROKEN) return res.end('{"error":{"message":"model not found"}}');
     // behaviour examples (19 Nov): a well-formed daily choice, or a reply in the wrong shape
@@ -111,6 +118,29 @@ try {
     const be = llmT.usage.errorsByModel[`openrouter:${BROKEN}`];
     check('a failing OpenRouter model costs no Claude call: that official thinks offline', rb.text == null && (seen.openrouter[BROKEN] || 0) === orB + 1 && Object.values(seen.claude).reduce((t, n) => t + n, 0) === clB && llmT.usage.fallbacks === 0, JSON.stringify({ rb, or: (seen.openrouter[BROKEN] || 0) - orB }));
     check('errors are counted per model with the kind of failure', be?.errors === 1 && be.lastKind === 'http' && be.lastStatus === 404 && typeof be.lastAt === 'string', JSON.stringify(llmT.usage.errorsByModel));
+  }
+  // 21 Dec: 524 Opus calls refused with 400. What the API cannot take is never sent (half an emoji left by a slice is
+  // replaced, an empty system prompt left out, an empty question not asked), and a 400 that still comes back is
+  // explained in the server log (type and the API's message, never the prompt) and typed in errorsByModel
+  {
+    const llmC = makeLLM({ anthropicKey: 'test-claude', orKey: 'test-or', orBase: MOCK, llmPerMin: 5000, claudeModel: 'claude-opus-5-5' }, () => {});
+    const sent = () => seen.claude['claude-opus-5-5'] || 0;
+    const c0 = sent(), b0 = (seen.bad400 || []).length;
+    const half = 'Vote now \u{1F600}'.slice(0, -1); // ends in a lone high surrogate, as a slice can leave it
+    const r1 = await llmC.askDetailed({ system: 'You judge. ' + half, user: 'Pick A or B. ' + half, claudeModel: 'claude-opus-5-5' });
+    const r2 = await llmC.askDetailed({ system: '', user: 'Pick A or B.', claudeModel: 'claude-opus-5-5' });
+    const errs = []; const ce = console.error; console.error = m => errs.push(String(m));
+    let r3, r4;
+    try {
+      r3 = await llmC.askDetailed({ system: 's', user: '   ', claudeModel: 'claude-opus-5-5' });
+      r4 = await llmC.askDetailed({ system: 's', user: 'FORCE_400 secret-words-here', claudeModel: 'claude-opus-5-5' });
+    } finally { console.error = ce; }
+    const e = llmC.usage.errorsByModel['claude:claude-opus-5-5'];
+    check('Claude requests the API would refuse are fixed or not sent: half an emoji is replaced, an empty system prompt is left out (both answered), an empty question is not sent',
+      !!r1.text && !!r2.text && r3.text == null && sent() - c0 === 3 && (seen.bad400 || []).length === b0 + 1, JSON.stringify({ r1: r1.via, r2: r2.via, r3: r3?.via, sent: sent() - c0, bad: (seen.bad400 || []).slice(b0) }));
+    check('a 400 from Claude is explained: errorsByModel says invalid_request_error, the server log names the API\'s reason once (never the prompt text)',
+      r4.text == null && e?.lastStatus === 400 && e.lastType === 'invalid_request_error' && errs.some(m => /refused the request: invalid_request_error: messages\.0\.content/.test(m))
+      && errs.some(m => /empty question, not sent/.test(m)) && !errs.some(m => m.includes('secret-words')), JSON.stringify({ e, errs }));
   }
   // OpenRouter with no credit (402): paused after the first failure, instead of 198 of 198 calls failing (17 Nov)
   {

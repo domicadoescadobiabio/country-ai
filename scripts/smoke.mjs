@@ -257,6 +257,15 @@ try {
         sFull.full === true && sFull.checked === 3000 && sFull.written === 3000 && s1.full === false && s1.checked === 1001 && s1.written === 2 && s2.checked === 1000 && s2.written === 0 && s3.checked === 1000 && s3.written === 1
         && RL.citizens.length === 3001 && byId.r10.cash === 2 && byId.r2900.cash === 3 && byId.baby?.cash === 0,
         JSON.stringify({ sFull, s1, s2, s3, n: RL.citizens.length }));
+      // romance (21 Dec): a new couple, one of them in this save's share (r10) and the other far outside it (r2500):
+      // both are written in the same save, so a crash right after cannot keep one half of the couple
+      const c10 = RL.citizens.find(a => a.id === 'r10'), c2500 = RL.citizens.find(a => a.id === 'r2500');
+      c10.romance = { crush: null, partner: 'r2500', refusedBy: {}, exes: {} }; c2500.romance = { crush: null, partner: 'r10', refusedBy: {}, exes: {} };
+      rs.saveState(RL); const sc = rs.saveStats();
+      rs.close(); rs = openStore(RD);   // as if the process stopped right after this one save
+      const RC = rs.loadState(); const byC = Object.fromEntries(RC.citizens.map(a => [a.id, a]));
+      check('rolling save keeps a new couple whole: the partner outside this save\'s share is written in the same save (a crash cannot leave one half)',
+        sc.written === 2 && byC.r10?.romance?.partner === 'r2500' && byC.r2500?.romance?.partner === 'r10', JSON.stringify({ sc, a: byC.r10?.romance, b: byC.r2500?.romance }));
       rs.close(); try { fs.rmSync(RD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
     // the JSON-era ledger (#1289): archived once to DATA_DIR/ledger-json-era.json, complete, before it leaves the snapshot
