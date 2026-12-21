@@ -32,6 +32,17 @@ export function pickNotable(S: any, max = 600): any[] {
   return [...first, ...rest].slice(0, Math.max(max, first.size));
 }
 
+// Runs fn and says how long it took on the wall clock and how much of that the event loop was really busy (blocked):
+// time spent awaiting a model or the network is idle time, when the server still answers requests (Pemerintah #1442:
+// a judge waiting on Claude made `[step] slow` fire while nothing was blocked). The busy time also counts other work
+// done meanwhile (a request served while fn waited), which is small.
+export async function measureBusy<T>(fn: () => T | Promise<T>): Promise<{ value: T; wallMs: number; busyMs: number }> {
+  const t0 = performance.now(), e0 = performance.eventLoopUtilization();
+  const value = await fn();
+  const d = performance.eventLoopUtilization(e0);
+  return { value, wallMs: Math.round(performance.now() - t0), busyMs: Math.round(d.active) };
+}
+
 export function codeHash(root: string): string {
   const files: string[] = [];
   const walk = (rel: string) => {

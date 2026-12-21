@@ -216,7 +216,7 @@ try {
     const sizes = st.stateSizes({ v: 1, bigList: big, small: { a: 1 }, citizens: [] });
     const ss = st.saveStats();
     check('saveStats: the last save says how long it took, how many citizens it holds and how many rows it wrote (numbers only)',
-      ss && Number.isInteger(ss.ms) && ss.ms >= 0 && ss.citizens === 2 && ss.written === 1 && Object.keys(ss).sort().join() === 'at,citizens,ms,written', JSON.stringify(ss));
+      ss && Number.isInteger(ss.ms) && ss.ms >= 0 && ss.citizens === 2 && ss.checked === 2 && ss.written === 1 && ss.full === false && ss.fullSaves === 0 && Object.keys(ss).sort().join() === 'at,checked,citizens,full,fullSaves,ms,written', JSON.stringify(ss));
     st.close(); st = openStore(SD);
     const L = st.loadState();
     check('saveState never throws: a key that cannot be stringified is logged by name and left out, every other key and the citizens are still saved',
@@ -239,6 +239,26 @@ try {
     const Lk = st.loadState();
     check('a small key that fails to stringify keeps its last saved value from the state row (it is not lost when the row is rewritten)', Lk?.small?.a === 7 && Lk.v === 1 && JSON.stringify(Lk.bigList) === '[1,2,3]', JSON.stringify({ small: Lk?.small }));
     st.close();
+    // owner, 16 Dec: a routine save checks a rolling share of the citizens (1/8, at least 1,000), a new citizen is always
+    // written, a full save checks everyone; nothing is lost across the rounds
+    {
+      const RD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-roll-'));
+      let rs = openStore(RD);
+      const pop = Array.from({ length: 3000 }, (_, i) => ({ id: `r${i}`, cash: 1 }));
+      const R = { v: 1, day: 1, citizens: pop };
+      rs.saveState(R, { full: true }); const sFull = rs.saveStats();
+      pop[10].cash = 2; pop[2900].cash = 3; pop.push({ id: 'baby', cash: 0 });
+      rs.saveState(R); const s1 = rs.saveStats();   // share 0-999: r10, and the newborn
+      rs.saveState(R); const s2 = rs.saveStats();   // share 1000-1999: nothing changed there
+      rs.saveState(R); const s3 = rs.saveStats();   // share 2000-2999: r2900
+      rs.close(); rs = openStore(RD);
+      const RL = rs.loadState(); const byId = Object.fromEntries(RL.citizens.map(a => [a.id, a]));
+      check('rolling save: a routine save checks 1,000 of 3,000 citizens in turn (a change is written when its share comes up), a newborn is written at once, a full save checks all; everything is on disk after the round',
+        sFull.full === true && sFull.checked === 3000 && sFull.written === 3000 && s1.full === false && s1.checked === 1001 && s1.written === 2 && s2.checked === 1000 && s2.written === 0 && s3.checked === 1000 && s3.written === 1
+        && RL.citizens.length === 3001 && byId.r10.cash === 2 && byId.r2900.cash === 3 && byId.baby?.cash === 0,
+        JSON.stringify({ sFull, s1, s2, s3, n: RL.citizens.length }));
+      rs.close(); try { fs.rmSync(RD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+    }
     // the JSON-era ledger (#1289): archived once to DATA_DIR/ledger-json-era.json, complete, before it leaves the snapshot
     const era = Array.from({ length: 1200 }, (_, i) => ({ seq: i + 1, kind: 'census', data: { n: i, pad: 'z'.repeat(900) }, hash: 'h' + (i + 1) })); // ~1.2 MB: a part row
     const ARCH = path.join(SD, 'ledger-json-era.json');
@@ -328,6 +348,16 @@ try {
       JSON.stringify(am2.map(e => [e.data?.version, e.actor])));
   }
 
+  // #1442: `[step] slow` counts the time the event loop is busy, not the wall time: awaiting a model is idle (the site
+  // still answers), a long synchronous loop is busy (the site is frozen)
+  {
+    const { measureBusy } = await import('../src/util.ts');
+    const waiting = await measureBusy(() => new Promise(r => setTimeout(() => r('ok'), 400)));
+    const blocking = await measureBusy(() => { const end = performance.now() + 400; let x = 0; while (performance.now() < end) x++; return x; });
+    check('measureBusy: 400 ms awaiting (a model thinking) is wall time but not busy time; 400 ms of synchronous work is busy time',
+      waiting.value === 'ok' && waiting.wallMs >= 380 && waiting.busyMs < 150 && blocking.busyMs >= 350 && blocking.wallMs >= 380, JSON.stringify({ waiting: { w: waiting.wallMs, b: waiting.busyMs }, blocking: { w: blocking.wallMs, b: blocking.busyMs } }));
+  }
+
   startServer(); // now, not earlier: see startServer
   // up to 30 s: on a busy machine (other test suites running) the boot can take longer than 5 s (Security #1254)
   for (let i = 0; i < 300; i++) { try { await get('/api/health'); break; } catch { await wait(100); } }
@@ -347,9 +377,16 @@ try {
   const hm = (await get('/api/health')).mem;
   check('/api/health shows memory in use as numbers only (heapUsedMB, rssMB)', hm && Object.keys(hm).sort().join() === 'heapUsedMB,rssMB' && Number.isInteger(hm.heapUsedMB) && hm.heapUsedMB > 0 && Number.isInteger(hm.rssMB) && hm.rssMB >= hm.heapUsedMB, JSON.stringify(hm));
   for (let i = 0; i < 60 && !/\[state\] largest keys/.test(stdoutLog); i++) await wait(200); // the first save comes within 4 s
-  check('the boot log names the largest state keys and how long the save took (first save; then once a day)', /\[state\] largest keys \(JSON\) day \d+: \S+=.*; save \d+ ms, \d+ citizens \(\d+ written\)/.test(stdoutLog), stdoutLog.slice(0, 400));
+  check('the boot log names the largest state keys and how long the save took (first save; then once a day)', /\[state\] largest keys \(JSON\) day \d+: \S+=.*; save \d+ ms, \d+ citizens \(\d+ checked, \d+ written\)/.test(stdoutLog), stdoutLog.slice(0, 400));
   const hsv = (await get('/api/health')).save;
-  check('/api/health shows the last save as numbers only (ms, citizens, written)', hsv && Object.keys(hsv).sort().join() === 'citizens,ms,written' && Number.isInteger(hsv.ms) && hsv.citizens > 0 && Number.isInteger(hsv.written), JSON.stringify(hsv));
+  check('/api/health shows the last save as numbers only (ms, citizens, checked, written, fullSaves)', hsv && Object.keys(hsv).sort().join() === 'checked,citizens,fullSaves,ms,written' && Number.isInteger(hsv.checked) && Number.isInteger(hsv.fullSaves) && Number.isInteger(hsv.ms) && hsv.citizens > 0 && Number.isInteger(hsv.written), JSON.stringify(hsv));
+  // Security #1479: every day rollover (payday, grants, fines) is followed by one full save, so the treasury and every
+  // wallet reach the disk together (the routine save checks only a share of the citizens)
+  {
+    const a = await get('/api/health'); await wait(3000); const b = await get('/api/health');
+    const days = b.day - a.day, more = (b.save?.fullSaves ?? 0) - (a.save?.fullSaves ?? 0);
+    check('a day rollover is followed by a full save (fullSaves grows with the days that rolled)', days >= 2 && more >= 1 && more <= days + 2, JSON.stringify({ days, more, a: a.save, b: b.save }));
+  }
   // #1400: immigration counts the border's places without the daily births (borderCount, src/population.mjs)
   {
     const src = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
@@ -827,6 +864,15 @@ try {
     const seatIds = Object.values(st.seats || {}).flatMap(v => Array.isArray(v) ? v : v ? [v] : []);
     const missing = seatIds.filter(id => !listed.has(id));
     check('/api/state.citizens lists every seat holder (all ids in seats)', seatIds.length > 0 && missing.length === 0, JSON.stringify({ seats: seatIds.length, missing: missing.slice(0, 10) }));
+  }
+  // owner, 16 Dec: a newborn still at the university is not yet a citizen; stats and /api/map say citizens (everyone
+  // else), trainees (newborns in training) and residents (all), which always add up, and the graduations so far
+  {
+    const st = (await get('/api/state')).stats, mp = (await get('/api/map')).population;
+    const sums = o => Number.isInteger(o?.citizens) && Number.isInteger(o?.trainees) && Number.isInteger(o?.residents) && o.citizens + o.trainees === o.residents && o.trainees >= 0 && o.citizens > 0;
+    check('stats: citizens (graduated and grown-up) + trainees (newborns still training) = residents (everyone)', sums(st), JSON.stringify({ citizens: st?.citizens, trainees: st?.trainees, residents: st?.residents }));
+    check('/api/map population carries the same citizens / trainees / residents and the graduations (graduatedTotal, graduatedToday) for the intro and the map',
+      sums(mp) && Number.isInteger(mp.graduatedTotal) && Number.isInteger(mp.graduatedToday) && mp.residents === st.residents, JSON.stringify(mp && { citizens: mp.citizens, trainees: mp.trainees, residents: mp.residents, g: mp.graduatedTotal, gt: mp.graduatedToday }));
   }
   // #1298: an election that left the list of the newest 60 still answers from the ballot archive and the ledger
   {

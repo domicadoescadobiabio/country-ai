@@ -44,6 +44,9 @@ export const entryHash = (prev, e) => crypto.createHash('sha256').update(prev + 
 const PART_MIN = 1 << 20;
 const WARN_KEY = 64 << 20; // a single key this big is logged (at most once an hour per key)
 const SAVE_WARN_MS = 2000;  // a save that takes longer is logged (at most once an hour)
+// a routine save checks n / CIT_ROUNDS citizens (at least CIT_SLICE_MIN): with a save every 4 s, everyone is checked
+// about every 32 s; a full save (saveState(S, { full: true })) checks all
+const CIT_ROUNDS = 8, CIT_SLICE_MIN = 1000;
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 // what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
 function sizeHint(v): string {
@@ -184,7 +187,9 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   const partHash = new Map<string, string>(); // the same for the big parts of the state
   let head = q.last.get() || { seq: 0, hash: GENESIS };
   let sizesLogged: unknown = Symbol('boot'); // the day whose sizes were last logged
-  let lastSave: { ms: number; citizens: number; written: number; at: number } | null = null;
+  let lastSave: { ms: number; citizens: number; checked: number; written: number; full: boolean; at: number } | null = null;
+  let citCursor = 0; // where the next routine save's share of citizens starts
+  let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
   function loadState() {
     const row = q.load.get();
@@ -223,13 +228,15 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     kind: 'sqlite',
     loadState,
     // returns true when saved; never throws (a failed save is logged and the last good save stays on disk)
-    saveState(S) {
+    // opts.full: check every citizen (shutdown, one-off flags, amendments); otherwise a rolling share and the new ones
+    saveState(S, opts: { full?: boolean } = {}) {
       try {
         const t0 = performance.now();
         const { citizens = [], ...rest } = S || {};
         const { small, big, failed, sizes } = stateParts(rest);
         const now = Date.now();
         const changed: [string, string][] = [], seen = new Set<string>();
+        const full = opts?.full === true; let checked = 0;
         db.exec('BEGIN');
         try {
           // a small key that could not be written now keeps the copy the state row had (no part row holds it)
@@ -249,14 +256,23 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           for (const [k, j] of big) { const h = citHash(j); if (partHash.get(k) !== h) { q.partPut.run(k, j, now); partNow.push([k, h]); } }
           const partGone: string[] = [];
           for (const r of q.partKeys.all()) if (!keep.has(r.key)) { q.partDel.run(r.key); partGone.push(r.key); }
-          (Array.isArray(citizens) ? citizens : []).forEach((a, pos) => {
-            if (!a?.id) return;
+          // citizens: a routine save checks a rolling share of them (CIT_ROUNDS saves cover everyone), a new citizen is
+          // always written, and a full save (shutdown, a one-off flag, an amendment) checks every one (owner, 16 Dec:
+          // 517 ms a save for 10,100 citizens, of whom 69 had changed)
+          const list = Array.isArray(citizens) ? citizens : [], n = list.length;
+          const share = full ? n : Math.min(n, Math.max(CIT_SLICE_MIN, Math.ceil(n / CIT_ROUNDS)));
+          const start = full || !n ? 0 : citCursor % n;
+          for (let pos = 0; pos < n; pos++) {
+            const a = list[pos];
+            if (!a?.id) continue;
             seen.add(a.id);
+            if (written.has(a.id) && ((pos - start + n) % n) >= share) continue; // not in this save's share
+            checked++;
             let j: string;
-            try { j = JSON.stringify(a); } catch (e) { logOnce(`cit:${a.id}`, `[state] citizen ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); return; }
+            try { j = JSON.stringify(a); } catch (e) { logOnce(`cit:${a.id}`, `[state] citizen ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); continue; }
             const h = citHash(j);
             if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
-          });
+          }
           const gone = [...written.keys()].filter(id => !seen.has(id));
           for (const id of gone) q.citDel.run(id);
           db.exec('COMMIT');
@@ -264,12 +280,14 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           for (const k of partGone) partHash.delete(k);
           for (const [id, h] of changed) written.set(id, h);
           for (const id of gone) written.delete(id);
+          if (!full && n) citCursor = (start + share) % n;
+          if (full) fullSaves++;
           // how long a save takes, as the population grows (daily births, 16 Dec): at boot and once a republic day
           // with the largest keys, and a warning (at most hourly) when one save takes over SAVE_WARN_MS
           const ms = Math.round(performance.now() - t0);
-          lastSave = { ms, citizens: seen.size, written: changed.length, at: now };
-          if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}; save ${ms} ms, ${seen.size} citizens (${changed.length} written)`); }
-          if (ms > SAVE_WARN_MS) logOnce('slow', `[state] a save took ${ms} ms (${seen.size} citizens, ${changed.length} written)`);
+          lastSave = { ms, citizens: seen.size, checked, written: changed.length, full, at: now };
+          if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}; save ${ms} ms, ${seen.size} citizens (${checked} checked, ${changed.length} written)`); }
+          if (ms > SAVE_WARN_MS) logOnce('slow', `[state] a save took ${ms} ms (${seen.size} citizens, ${checked} checked, ${changed.length} written)`);
           return true;
         } catch (e) { try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ } throw e; }
       } catch (e) {
@@ -280,7 +298,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     // the largest top-level keys of the state (JSON chars), for the boot log and tests
     stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
     // the last successful save: how long it took, citizens held, citizen rows written
-    saveStats: () => lastSave,
+    saveStats: () => (lastSave ? { ...lastSave, fullSaves } : null),
     // anonymised ballots of finished elections (thousands per election) live here, not in the snapshot
     archiveBallots(election, digest, list) { q.ballotsPut.run(election, digest || '', JSON.stringify(list)); },
     ballotsOf(election) { const r = q.ballotsGet.get(election); return r ? JSON.parse(r.json) : null; },

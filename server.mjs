@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable } from './src/util.ts';
+import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
@@ -35,7 +35,7 @@ import { applyAmendments } from './src/constitution.mjs';
 import { requirement, TERMS, goalView } from './src/careers.ts';
 import { reputationOf } from './src/underworld.ts';
 import { poke, moodView, bondsView } from './src/feelings.ts';
-import { schoolView, teacherPace, schoolState } from './src/school.ts';
+import { schoolView, teacherPace, schoolState, inTraining } from './src/school.ts';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // what is running (commit when known, fingerprint of the engine code, boot time): shown on /api/health
@@ -124,18 +124,20 @@ let S = freshState();
 S.seedAt ??= S.foundedAt;
 let dirty = false;
 // a save never takes the process down: saveState logs what failed and returns false; then it is tried again
-function flush() {
+// full: check every citizen (shutdown, a one-off flag, an amendment), so a flag is never saved without the citizens it
+// changed; the routine save every 4 s checks a rolling share of the citizens (src/db.ts, everyone within ~32 s)
+function flush(full = false) {
   if (!dirty) return; dirty = false;
   let ok = false;
-  try { ok = store.saveState(S) !== false; } catch (e) { console.error('[state] save threw:', e?.message || e); }
+  try { ok = store.saveState(S, { full }) !== false; } catch (e) { console.error('[state] save threw:', e?.message || e); }
   if (!ok) dirty = true;
 }
-setInterval(flush, 4000).unref();
+setInterval(() => flush(false), 4000).unref();
 // memory in use, numbers only (/api/health)
 function memView() { const m = process.memoryUsage(); return { heapUsedMB: Math.round(m.heapUsed / 1048576), rssMB: Math.round(m.rss / 1048576) }; }
 // the last save (numbers only): how long it took as the population grows with the daily births (/api/health)
-function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, written: s.written } : null; }
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(); store.close(); } finally { process.exit(0); } });
+function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, checked: s.checked ?? s.citizens, written: s.written, fullSaves: s.fullSaves ?? 0 } : null; }
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(true); store.close(); } finally { process.exit(0); } });
 
 // ---------------------------------------------------------------- SSE
 const clients = new Set();
@@ -236,14 +238,18 @@ const ctx = {
   pendingGuest: null,
   save() { dirty = true; },
   // write the state to disk now, not at the next autosave (a one-off sets its flag, then flushes)
-  flush: () => { dirty = true; flush(); },
+  flush: () => { dirty = true; flush(true); },
 };
 
 function stats() {
   const seated = ROLE_ORDER.reduce((n, r) => n + (S.seats[r]?.length || 0), 0);
-  const out = { day: S.day, citizens: S.citizens.length, treasury: Math.round(S.treasury), seated, seats: totalSeats(), messages: S.counters.messages };
+  // owner, 16 Dec: a newborn student is not yet a citizen; citizens = everyone who is not a trainee (officials and the
+  // older university students included), trainees = newborns still at the university, residents = everyone. All three
+  // come from one cached count so they always add up (residents = citizens + trainees)
+  const pop = populationSummary();
+  const out = { day: S.day, citizens: pop.citizens, trainees: pop.trainees, residents: pop.total, treasury: Math.round(S.treasury), seated, seats: totalSeats(), messages: S.counters.messages };
   for (const inst of INSTITUTIONS) Object.assign(out, inst.stats?.(S) || {});
-  out.students = populationSummary().students; // university students (no work), for the header
+  out.students = pop.students; // university students (no work), for the header
   return out;
 }
 // What a citizen does (owner, 15 Nov: every citizen is an adult): 'student' at the university (no work), 'official'
@@ -330,15 +336,18 @@ function emitNews() {
 // ---------------------------------------------------------------- engine
 let busy = false;
 let lastStepAt = 0, stepDt = 0;
-// a part of the step that takes over STEP_SLOW_MS is logged by name (at most once per part per 10 minutes): the server
-// answers nobody while a step runs, so a slow part shows up as a frozen site (#1415: 135 s after boot at 20,000 citizens)
+// a part of the step that keeps the event loop busy for over STEP_SLOW_MS is logged by name (at most once per part per
+// 10 minutes): while the loop is busy the server answers nobody, so such a part shows up as a frozen site (#1415: 135 s
+// after boot at 20,000 citizens). Only busy time counts: awaiting a model is idle time, the site still answers (#1442)
 const STEP_SLOW_MS = 1000;
 const slowNoted = new Map();
 async function timed(name, fn) {
-  const t = performance.now();
-  try { return await fn(); } finally {
-    const ms = Math.round(performance.now() - t);
-    if (ms > STEP_SLOW_MS && Date.now() - (slowNoted.get(name) || 0) > 600000) { slowNoted.set(name, Date.now()); console.log(`[step] slow: ${name} took ${ms} ms (${S.citizens.length} citizens)`); }
+  let r;
+  try { r = await measureBusy(fn); return r.value; } finally {
+    if (r && r.busyMs > STEP_SLOW_MS && Date.now() - (slowNoted.get(name) || 0) > 600000) {
+      slowNoted.set(name, Date.now());
+      console.log(`[step] slow: ${name} kept the server busy ${r.busyMs} ms (of ${r.wallMs} ms, ${S.citizens.length} citizens)`);
+    }
   }
 }
 async function step() {
@@ -363,6 +372,9 @@ async function step() {
     if (rolled) { try { applyPolicies(ctx); } catch (e) { logActivity('state', `policies: ${String(e?.message || e).slice(0, 80)}`); } }
     // the people's aspirations: open ones without enough supporters expire after their days (once a day)
     if (rolled) { try { aspirationsTick(ctx); } catch (e) { logActivity('state', `aspirations: ${String(e?.message || e).slice(0, 80)}`); } }
+    // the day's payday, grants and fines moved the treasury and every wallet: save all of it together once (a routine
+    // save checks only a share of the citizens, so the treasury could be on disk before some wallets; Security #1479)
+    if (rolled) { dirty = true; await timed('daySave', () => flush(true)); }
     alignRepublicClock(); // the day keeps its number; the next one starts at local midnight of CFG.tz
     for (const inst of INSTITUTIONS) if (inst.tick) await timed(`${inst.id}.tick`, () => inst.tick(ctx));
     await timed('life', () => lifeTick(ctx));
@@ -422,7 +434,8 @@ function census() {
   const by = k => S.citizens.filter(a => a.status === k).length;
   const snap = {
     hour, day: S.day, ts: Date.now(),
-    citizens: S.citizens.length, free: by('free'), detained: by('detained'), jailed: by('jailed'),
+    // citizens here stays everyone (the ledger's census keeps its meaning); trainees = newborns still at the university
+    citizens: S.citizens.length, trainees: st.trainees || 0, free: by('free'), detained: by('detained'), jailed: by('jailed'),
     seated: st.seated, seats: st.seats, treasury: Math.round(S.treasury),
     moneySupply: Math.round(S.treasury + S.citizens.reduce((n, a) => n + (a.wallet || 0), 0)),
     debt: Math.round(S.citizens.reduce((n, a) => n + (a.debt || 0), 0)),
@@ -476,8 +489,12 @@ function populationSummary() {
   const family = a => String(a.brain ? a.brain.provider || 'own' : a.model).split('/')[0];
   const wallets = S.citizens.map(a => a.wallet).sort((x, y) => x - y);
   const byOccupation = { student: 0, official: 0, citizen: 0 };
-  for (const a of S.citizens) byOccupation[occupationOf(a)]++;
-  const v = { total: S.citizens.length, students: byOccupation.student, byOccupation, byCity: count(a => a.city || 'none'), byStatus: count(a => a.status), byFaction: count(a => a.faction || 'civilian'), byOrigin: count(a => a.origin), byFamily: count(family),
+  let trainees = 0;
+  for (const a of S.citizens) { byOccupation[occupationOf(a)]++; if (inTraining(a)) trainees++; }
+  // graduations so far and today (src/school.ts graduate(): S.school.training)
+  const T = S.school?.training || {};
+  const graduatedTotal = Number(T.graduatedTotal) || 0, graduatedToday = T.day === S.day ? Number(T.lastGraduated) || 0 : 0;
+  const v = { total: S.citizens.length, citizens: S.citizens.length - trainees, trainees, graduatedTotal, graduatedToday, students: byOccupation.student, byOccupation, byCity: count(a => a.city || 'none'), byStatus: count(a => a.status), byFaction: count(a => a.faction || 'civilian'), byOrigin: count(a => a.origin), byFamily: count(family),
     wallets: { min: Math.round(wallets[0] ?? 0), median: Math.round(wallets[Math.floor(wallets.length / 2)] ?? 0), max: Math.round(wallets[wallets.length - 1] ?? 0) }, minWallet: Math.round(wallets[0] ?? 0) };
   popCache = { at: Date.now(), v };
   return v;
@@ -561,7 +578,8 @@ function mapState() {
     police: { incidents: (c.police?.incidents || []).filter(i => Array.isArray(i.perps) && i.perps.length) },
     court: { cases: (c.court?.cases || []).filter(x => x.status === 'open') },
     elections: (c.elections || []).filter(e => e.stage === 'voting').map(e => ({ id: e.id, title: e.title, city: e.city || null, voted: e.voted, electorate: e.electorate })),
-    population: { byStatus: populationSummary().byStatus, students: populationSummary().students },
+    // the intro (#heroPeople) and the map HUD count the same citizens as the header (trainees apart)
+    population: (({ byStatus, students, citizens, trainees, total, graduatedTotal, graduatedToday }) => ({ byStatus, students, citizens, trainees, residents: total, graduatedTotal, graduatedToday }))(populationSummary()),
     held: S.citizens.filter(a => a.status === 'jailed' || a.status === 'detained').slice(0, 500).map(lite),
   };
 }
@@ -1249,7 +1267,7 @@ const server = http.createServer(async (req, res) => {
         store = openStore(CFG.dataDir);
         S = freshState(); ctx.pendingGuest = null; schedule();
         ctx.record('genesis', 'founders', { nation: NATION, refounded: true, backup: stamp, citizens: S.citizens.length });
-        applyAmendments(ctx); dirty = true; flush();
+        applyAmendments(ctx); dirty = true; flush(true);
         logActivity('state', 'Nation re-founded at day 1'); emit('reset', {});
         return send(res, 200, { ok: true, day: S.day, backup: moved.map(f => `${f}.bak-${stamp}`) });
       }
