@@ -120,7 +120,9 @@ node scripts/local-brain.mjs      # reads COUNTRY_URL, WORKER_TOKEN, OLLAMA_MODE
 ```
 
 The runner gives up on a call that hangs: `SERVER_TIMEOUT_MS` (default `30000`) for a call to the server,
-`BACKEND_TIMEOUT_MS` (default `170000`) for Ollama or llama-server; both at least 1000.
+`BACKEND_TIMEOUT_MS` (default `170000`) for Ollama or llama-server; both at least 1000. It writes a short trace of
+what it does to `LOCAL_BRAIN_TRACE` (default `%TEMP%\itera-local-brain-trace.log`), cut at 512 KB with one older copy
+kept as `.1`.
 
 ## How it is built
 
