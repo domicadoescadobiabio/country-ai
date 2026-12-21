@@ -335,7 +335,7 @@ try {
     check('voice: a reply choosing voice goes through the local brain to an aspiration, counted as voice in byAct', st.daily?.byAct?.voice > 0 && aspv.total > 0 && (aspv.aspirations || []).some(x => x.supporters >= 1 || x.supporters?.length >= 1),
       JSON.stringify({ byAct: st.daily?.byAct, total: aspv.total, first: aspv.aspirations?.[0] }));
     const off = st.daily?.offered || {};
-    check('daily.offered counts what each answered thought was offered (voice offered >= voice chosen; no wrongs listed)', off.voice >= st.daily.byAct.voice && off.rest > 0 && Object.keys(off).every(k => ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice'].includes(k)) && typeof st.daily.offeredSince === 'number',
+    check('daily.offered counts what each answered thought was offered (voice offered >= voice chosen; no wrongs listed)', off.voice >= st.daily.byAct.voice && off.rest > 0 && Object.keys(off).every(k => ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up'].includes(k)) && typeof st.daily.offeredSince === 'number',
       JSON.stringify({ offered: off, since: st.daily?.offeredSince }));
     // (26 Nov: one run in two read 0 moments; a tempted citizen's turn may come later in a 3-second day, so wait for it)
     let mst = st;

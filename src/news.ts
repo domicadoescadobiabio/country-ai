@@ -21,8 +21,11 @@ const KEEP = 50, QUEUE_MAX = 30, IN_FLIGHT = 2, SEEN_MAX = 500, BACKLOG_MS = 6 *
 const NEWS_KINDS: Record<string, string[]> = {
   parliament: ['law', 'vote', 'veto', 'oath', 'aspiration'], palace: ['veto', 'order'], court: ['law', 'oath'], police: ['arrest', 'release', 'cold', 'report'],
   election: ['vote', 'law', 'term', 'pass', 'fail'], academy: ['pass', 'review'], cityhall: ['oath', 'veto', 'order', 'aspiration'], border: ['raid', 'admitted'],
-  streets: ['law', 'payday', 'departure'], life: ['job', 'night'],
+  streets: ['law', 'payday', 'departure'], life: ['job', 'night', 'couple'],
 };
+// (21 Dec) a new couple is news only when one of the two is a public official ({ official: true } from src/feelings.ts);
+// a couple of private citizens never is
+const privateNews = (ch: string, m: any) => ch === 'life' && m.kind === 'couple' && m.official !== true;
 // ---------------------------------------------------------------- breaking news (owner, 16 Nov: the TV window)
 // An item is `breaking: true` only for a big event of the whole republic, decided by the code from the event's channel
 // and kind (never from a model's words):
@@ -109,6 +112,7 @@ export async function newsTick(ctx: Ctx) {
   for (const [ch, kinds] of Object.entries(NEWS_KINDS)) for (const m of S.feed?.[ch] || []) {
     if (!m || !(Number(m.ts) > s.cursor) || !kinds.includes(m.kind) || seen.has(String(m.id)) || queued.has(String(m.id)) || inflight.has(String(m.id))) continue;
     if (ch === 'cityhall' && /\bthe policy "/.test(String(m.text))) continue; // told once, from the policy itself (below)
+    if (privateNews(ch, m)) continue;
     if (m.agentId !== 'state' && ch !== 'academy' && ch !== 'cityhall' && ch !== 'border' && ch !== 'court') { const a = (S.citizens || []).find((x: Citizen) => x.id === m.agentId); if (!a?.office) continue; }
     s.queue.push(eventOf(S, ch, m)); queued.add(String(m.id)); if (Number(m.ts) > cursor) cursor = Number(m.ts);
   }

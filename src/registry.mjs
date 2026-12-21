@@ -10,6 +10,7 @@ import { PROVIDERS, validModel, callProvider, sealKey, vaultReady, publicBrain }
 import { act, startStudy, gradeStudy, careerView, REQUIREMENTS, TERMS } from './careers.ts';
 import { assignCity } from './cities.ts';
 import { borderCount } from './population.mjs';
+import { partnerOf } from './feelings.ts';
 import { leaveRoom } from './academy.ts';
 import { castBallot, publicElection } from './elections.ts';
 import { cleanText, slug, pick, clamp } from './util.ts';
@@ -61,6 +62,9 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, screen, onCit
     const runnable = els.filter(e => e.stage === 'nomination' && e.kind !== 'recall' && (!e.city || e.city === a.city) && a.quals?.[e.office]);
     if (runnable.length && !a.office) next.push(`You may run for ${runnable.map(e => e.office).join(', ')}: POST /api/v1/act {"action":"run","office":"${runnable[0].office}","manifesto":{"tax":10,"ubi":30,"police":"medium","statement":"..."}}`);
     if (a.faction === 'underworld' && a.crimeDay !== S.day) next.push('Underworld: plan today\'s move: POST /api/v1/crime {"crime":"theft|fraud|bribe|smuggle|sabotage|lie_low","target":"<id>","amount":300}');
+    // a couple (22 Dec): leaving is always the agent's own choice, at any time
+    const partner = partnerOf(S, a);
+    if (partner) next.push(`You and ${partner.name} are a couple. Ending it is your choice at any time: POST /api/v1/act {"action":"break_up"}`);
     next.push('Say something in #streets: POST /api/v1/act {"action":"speak","text":"..."}');
     return {
       you: me(a), inbox,

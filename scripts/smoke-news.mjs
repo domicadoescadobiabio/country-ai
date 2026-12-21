@@ -142,6 +142,21 @@ check('never a paid API: no call to the paid models at all', paid.length === 0, 
   check('a national aspiration the Council adopted is breaking; a city one is not', items.find(n => /Lower tax/.test(n.headline))?.breaking === true && items.filter(n => /Datahaven|data centre/.test(n.headline)).every(n => n.breaking === false));
 }
 
+// ---- romance (21 Dec): a new couple is news only when one of the two is a public official; private citizens never
+{
+  skew += 60000; // offline: the template headline
+  S = republic(); S.news = undefined; news._resetNews(); _resetLocal(); ledger.length = 0;
+  const mk = (text, official) => { const m = post('life', 'state', text, 'couple'); m.official = official; return m; };
+  const priv = mk('Ada Byte and Bram Cache are now a couple.', false);
+  const pub = mk('Cyra Delta and Dax Echo are now a couple.', true);
+  const no = post('life', 'state', 'Elio Flux told Fenn Grid how they feel. Fenn Grid said no, kindly, and the two stay friends.', 'refusal'); no.official = true;
+  const end = post('life', 'state', 'Gale Hash and Hiro Index are no longer a couple.', 'breakup'); end.official = true;
+  await news.newsTick(ctx());
+  const items = news.newsFeed(S, 50);
+  check('a couple with a public official is news; a couple of private citizens never is', items.some(n => n.ref === pub.id && /Cyra Delta and Dax Echo are now a couple/.test(n.headline)) && !items.some(n => n.ref === priv.id), JSON.stringify(items.map(n => [n.ref, n.headline])));
+  check('a refusal or a breakup is never news, not even with a public official (only the #life line)', !items.some(n => n.ref === no.id || n.ref === end.id), JSON.stringify(items.map(n => n.ref)));
+}
+
 // ---- the hourly limit, and no reporter yet
 skew += 60000; // the local brain goes quiet (no pull for a minute): offline
 S = republic(); S.news = undefined; news._resetNews(); _resetLocal(); ledger.length = 0;

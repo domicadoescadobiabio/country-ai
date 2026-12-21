@@ -131,12 +131,18 @@ export function onSworn(ctx: Ctx, a: Citizen, roleId: string) {
 }
 
 // ---------------------------------------------------------------- actions (shared by API and hosted brains)
-export const ACTIONS = ['speak', 'study', 'apply', 'withdraw', 'run', 'work', 'rest'];
+export const ACTIONS = ['speak', 'study', 'apply', 'withdraw', 'run', 'work', 'rest', 'break_up'];
 
 export async function act(ctx: Ctx, a: Citizen, input: any) {
   const { S } = ctx;
   const action = String(input.action || '').toLowerCase();
   if (!ACTIONS.includes(action)) return { ok: false, error: `unknown action, use one of: ${ACTIONS.join(', ')}` };
+  // (22 Dec) leaving a couple is always the citizen's own choice, held or not; the other cannot block it
+  if (action === 'break_up') {
+    const F = await import('./feelings.ts'); // (call time only: feelings.ts and careers.ts do not import each other at load)
+    if (!F.partnerOf(S, a)) return { ok: false, error: 'you are not in a couple' };
+    return F.endCouple(ctx, a) ? { ok: true } : { ok: false, error: 'could not end it now' };
+  }
   if (a.status !== 'free' && action !== 'rest') return { ok: false, error: 'you are in jail' };
   a.lastActDay = S.day;
 
