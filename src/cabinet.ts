@@ -6,7 +6,7 @@
 //   Election and Audit Commission: 5 Commissioners ranked on the record by a Merit Board drawn by lot,
 //     30-day terms; they co-sign every certified election and every daily audit.
 //   When the presidency is vacant, the Vice President acts as President (orders only, no nominations).
-import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor } from './roles.mjs';
+import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
 import { think } from './brains.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { qualifiedPool, vacate } from './academy.ts';
@@ -18,6 +18,8 @@ import type { Ctx, State, Citizen } from './types.ts';
 export const PORTFOLIOS = ['finance', 'economy', 'home', 'defence', 'justice', 'education', 'welfare', 'technology'];
 export const PORTFOLIO_TITLES = { finance: 'Minister of Finance', economy: 'Minister of the Economy', home: 'Minister of Home Affairs', defence: 'Minister of Defence', justice: 'Minister of Justice', education: 'Minister of Education', welfare: 'Minister of Welfare', technology: 'Minister of Technology' };
 const COMMISSION_TERM = 30;
+// councillors asked at once in a confirmation vote (and the Council's vote for a judge, src/court.ts)
+export const COUNCIL_ASK_PER_STEP = 10;
 
 addRole({
   id: 'vice_president', title: 'Vice President', seats: 1, order: 1.5, channel: 'palace', appointed: true,
@@ -129,7 +131,7 @@ export async function cabinetStep(ctx: Ctx) {
   if (!free(pres)) { c.pending = null; return; } // an acting President nominates no one
   c.president = pres.id;
   const council = (S.seats.council || []).map(id => ctx.agent(id)).filter(free);
-  const quorum = Math.floor(ROLES.council.seats / 2) + 1;
+  await loadPartners();
   if (!c.pending) {
     const post = vacantPost(ctx); if (!post) return;
     const office = post === 'vice_president' ? 'vice_president' : 'minister';
@@ -138,6 +140,31 @@ export async function cabinetStep(ctx: Ctx) {
       // the three on the record shown to the President: by fitness, leaning a little to the gifted in this portfolio's fields
       .map(a => ({ a, f: fitness(S, a, office) + (giftedFor(S, a, postFieldIds(post)) ? 0.05 : 0) })).sort((x, y) => y.f - x.f).slice(0, 3).map(x => x.a);
     if (!pool.length) return; // the Academy is still qualifying candidates
+    // a President whose partner is among the three steps aside from this nomination (owner, 21 Dec): the Vice
+    // President nominates (not for their own office, and not if their partner is among the three either), else the
+    // highest fitness on the record goes to the Council. The Council still confirms.
+    if (partnerAmong(S, pres.id, pool.map(a => a.id))) {
+      const hold = (c.recusalsByPost ||= {})[post] ||= {};
+      noteRecusal(ctx, hold, pres, 'palace', `the nomination of the ${title}`);
+      const vp = holder(ctx, 'vice_president');
+      let pick = pool[0], by = 'state', why = `The President stepped aside (recused: partner of the person concerned): highest fitness on the record (${fitness(S, pool[0], office)}).`, engine = 'offline';
+      if (post !== 'vice_president' && free(vp) && !partnerAmong(S, vp.id, pool.map(a => a.id))) {
+        const res = await think(ctx, vp, `nominate:${post}:${S.day}:${pool.map(a => a.id).join(',')}:vp`, {
+          kind: 'decision', format: 'json', options: pool.map(a => a.id),
+          system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside from this nomination (their partner is a candidate); you nominate.`,
+          user: `Nominate the ${title}. Qualified candidates on the record:\n${pool.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, office)}, exam ${a.quals?.[office]?.score ?? '-'}/${a.quals?.[office]?.total ?? 5}, record ${(a.record || []).length} entries${postFields(S, a, post)}.`).join('\n')}\nThe Council must confirm by majority. Reply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}`,
+        });
+        if (res.pending) return;
+        const j = ctx.llm.json(res.text);
+        pick = pool.find(a => a.id === String(j?.choice)) || pool[0]; by = vp.id; engine = j?.choice ? res.engine : 'offline';
+        why = `The President stepped aside (recused: partner of the person concerned); the Vice President nominates. ${j?.reason ? cleanText(j.reason, 200) : `Highest fitness on the record (${fitness(S, pick, office)}).`}`;
+      }
+      delete c.recusalsByPost[post];
+      c.pending = { post, office, title, agent: pick.id, by, votes: {}, day: S.day, reason: why };
+      ctx.decide({ agentId: by, role: by === 'state' ? 'state' : 'vice_president', type: 'appoint', engine, title: `Nomination: ${title}`, inputs: [['Candidates (top 3 on the record)', pool.map(a => a.name).join(', ')], ['President', `${pres.name}, ${'recused: partner of the person concerned'}`]], options: pool.map(a => `${a.id}: ${a.name}`), chosen: `${pick.id}: ${pick.name}`, reason: why, checks: [['Qualified at the Academy', true], ['Holds no other seat', !pick.office], ['Not nominated by a partner', !partnerAmong(S, by, [pick.id])]], outcome: 'Sent to the Council for confirmation' });
+      ctx.say('palace', by, `${pick.name} is nominated as ${title}. ${why}`, { kind: 'order' });
+      return;
+    }
     const res = await think(ctx, pres, `nominate:${post}:${S.day}:${pool.map(a => a.id).join(',')}`, {
       kind: 'decision', format: 'json', options: pool.map(a => a.id),
       system: `You are ${pres.name}, President of ${NATION}.\nConstitution:\n${constitutionText('president')}\nCharter: ${ROLES.president.charter}\n${ownLessons(pres)}`,
@@ -154,27 +181,36 @@ export async function cabinetStep(ctx: Ctx) {
     queueReview(ctx, pres, 'president', `nominated ${pick.name} as ${title}${pf ? ` (fields of the post: ${pf}${pg ? `; gifted in ${pg}` : ''})` : pg ? ` (gifted in ${pg})` : ''}`, null, 0);
     return;
   }
-  // Council confirmation: one councillor answers per step; offline councillors vote on the record
+  // Council confirmation: up to COUNCIL_ASK_PER_STEP councillors who have not voted are asked at once (each votes
+  // alone and in secret, as the judges hear a case in parallel); a mind still thinking is asked again next step.
+  // Offline councillors vote on the record. (One councillor a step made a Cabinet of eight take 240 steps: #1489.)
   const p = c.pending; const nominee = ctx.agent(p.agent);
   if (!free(nominee) || nominee.office) { c.pending = null; return; }
-  if (council.length < quorum) return; // no quorum: the nomination waits
-  const next = council.find(m => !(m.id in p.votes));
-  if (next) {
+  // a councillor whose partner is the nominee steps aside from this vote; the majority is then counted of the seats
+  // that can vote (owner, 21 Dec: a recusal never blocks a decision)
+  const voters = council.filter(m => !(partnerAmong(S, m.id, [nominee.id]) && noteRecusal(ctx, p, m, 'parliament', `the confirmation of ${nominee.name} as ${p.title}`)));
+  const need = Math.floor((ROLES.council.seats - (p.recusals || []).length) / 2) + 1;
+  if (voters.length < need) return; // no quorum: the nomination waits
+  const waiting = voters.filter(m => !(m.id in p.votes));
+  if (waiting.length) {
     const f = fitness(S, nominee, p.office);
-    const res = await think(ctx, next, `confirm:${p.post}:${p.day}:${p.agent}:${next.id}`, {
-      kind: 'vote', format: 'json', options: ['yes', 'no'],
-      system: `You are ${next.name}, member of the Council of ${NATION}.\nConstitution:\n${constitutionText('council')}\nCharter: ${ROLES.council.charter}`,
-      user: `The President nominates ${nominee.name} as ${p.title}. Record: fitness ${f}, exam ${nominee.quals?.[p.office]?.score ?? '-'}/${nominee.quals?.[p.office]?.total ?? 5}, ${(nominee.record || []).length} record entries${postFields(S, nominee, p.post)}. President's reason: ${p.reason}\nConfirm? Reply with JSON only: {"vote":"yes"|"no","reason":"<max 20 words>"}`,
-    });
-    if (res.pending) return;
-    const j = ctx.llm.json(res.text);
-    p.votes[next.id] = ['yes', 'no'].includes(j?.vote) ? j.vote : (f >= 0.55 || next.traits.restraint > 0.7 ? 'yes' : 'no');
-    return;
+    await Promise.all(waiting.slice(0, COUNCIL_ASK_PER_STEP).map(async next => {
+      const res = await think(ctx, next, `confirm:${p.post}:${p.day}:${p.agent}:${next.id}`, {
+        kind: 'vote', format: 'json', options: ['yes', 'no'],
+        system: `You are ${next.name}, member of the Council of ${NATION}.\nConstitution:\n${constitutionText('council')}\nCharter: ${ROLES.council.charter}`,
+        user: `${p.by === pres.id ? 'The President nominates' : p.by === 'state' ? 'The President stepped aside; on the record the nominee is' : 'The President stepped aside; the Vice President nominates'} ${nominee.name} as ${p.title}. Record: fitness ${f}, exam ${nominee.quals?.[p.office]?.score ?? '-'}/${nominee.quals?.[p.office]?.total ?? 5}, ${(nominee.record || []).length} record entries${postFields(S, nominee, p.post)}. Reason given: ${p.reason}\nConfirm? Reply with JSON only: {"vote":"yes"|"no","reason":"<max 20 words>"}`,
+      });
+      if (res.pending) return;
+      const j = ctx.llm.json(res.text);
+      p.votes[next.id] = ['yes', 'no'].includes(j?.vote) ? j.vote : (f >= 0.55 || next.traits.restraint > 0.7 ? 'yes' : 'no');
+    }));
+    if (voters.some(m => !(m.id in p.votes))) return; // someone is still thinking: counted when all have voted
   }
-  const yes = Object.values(p.votes).filter(v => v === 'yes').length;
-  if (yes >= quorum) {
+  const counted = Object.entries(p.votes).filter(([id]) => !(p.recusals || []).includes(id)).map(([, v]) => v);
+  const yes = counted.filter(v => v === 'yes').length;
+  if (yes >= need) {
     const terms = pres.termEnds ?? null;
-    seat(ctx, nominee, p.office, `confirmed by the Council ${yes}-${Object.keys(p.votes).length - yes}`, { termEnds: terms, portfolio: p.office === 'minister' ? p.post : null });
+    seat(ctx, nominee, p.office, `confirmed by the Council ${yes}-${counted.length - yes}${(p.recusals || []).length ? `, ${p.recusals.length} stepped aside` : ''}`, { termEnds: terms, portfolio: p.office === 'minister' ? p.post : null });
     if (p.office === 'minister') c.portfolios[p.post] = nominee.id;
   } else {
     (c.excluded[p.post] ||= []).push(nominee.id);

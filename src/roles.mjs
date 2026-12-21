@@ -97,6 +97,42 @@ export function civilOnDuty(S, type, city, now) {
   if (!EXPERTISE || typeof EXPERTISE.onDuty !== 'function' || !city) return [];
   try { const r = EXPERTISE.onDuty(S, type, city, now); return Array.isArray(r) ? r : []; } catch { return []; }
 }
+// ---------------------------------------------------------------- recusal for a partner (owner, 21 Dec)
+// Citizens can be a couple (src/feelings.ts, Rakyat: arePartners). An official whose decision concerns their own
+// partner steps aside for that one decision, with one plain line on the record; the next eligible person decides,
+// a quorum counts those who can vote, and with nobody else the existing default applies. Being a couple is never a
+// crime and never evidence (nothing here reaches a case file); a couple may hold two seats; secret ballots in
+// elections are untouched. Loaded lazily (feelings.ts imports military.ts): until it loads, nobody is a partner.
+let FEELINGS = null; // null: not loaded yet; false: no module
+export async function loadPartners() {
+  if (FEELINGS === null) { try { const m = await import('./feelings.ts'); FEELINGS = typeof m.arePartners === 'function' ? m : false; } catch { FEELINGS = false; } }
+  return !!FEELINGS;
+}
+export function setPartnersSource(mod) { FEELINGS = mod || false; } // tests: a stand-in ({ arePartners(S, a, b) }), or none
+export function resetPartners() { FEELINGS = null; }
+export function arePartnersOf(S, aId, bId) {
+  if (!FEELINGS || !aId || !bId || String(aId) === String(bId)) return false;
+  try { return !!FEELINGS.arePartners(S, String(aId), String(bId)); } catch { return false; }
+}
+// the first of `ids` who is the official's partner, or null
+export function partnerAmong(S, officialId, ids) {
+  for (const id of ids || []) if (id && arePartnersOf(S, officialId, id)) return String(id);
+  return null;
+}
+export const RECUSAL_LINE = 'recused: partner of the person concerned';
+// put an official's recusal on the record once per decision (`holder` keeps the list: a case, a nomination...).
+// The line names the official and the decision, never the partner. Returns true (the official steps aside).
+export function noteRecusal(ctx, holder, official, channel, what) {
+  const id = String(official?.id || official || ''); if (!id) return true;
+  const list = (holder.recusals ||= []);
+  if (!list.includes(id)) {
+    list.push(id);
+    const name = official?.name || ctx.agent?.(id)?.name || id;
+    ctx.say?.(channel, 'state', `${name} ${RECUSAL_LINE}: ${what}.`, { kind: 'term' });
+    ctx.record?.('recused', id, { what: String(what).slice(0, 160), reason: 'partner of the person concerned' });
+  }
+  return true;
+}
 export function setExpertiseSource(mod) { EXPERTISE = mod || false; } // tests: a stand-in, or none
 export function resetExpertise() { EXPERTISE = null; } // tests: load the real modules again on the next loadExpertise()
 // an Academy question from a field's bank (src/school.ts BANKS): a calculation (fresh numbers) at about level L,

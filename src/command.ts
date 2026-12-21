@@ -10,7 +10,7 @@
 //   Promotions: every 10 days per force, the Merit Board ranks members with enough time in rank;
 //     quota 1, fixed before it sits. Ranks: Recruit -> Officer -> Senior Officer.
 // Every step: decision log (#decisions) + national ledger.
-import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise } from './roles.mjs';
+import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
 import { think } from './brains.ts';
 import { qualifiedPool } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
@@ -87,7 +87,9 @@ async function councilShortlist(ctx: Ctx, f: any, proc: any) {
   const pool = qualifiedPool(S, f.chief).filter(a => !proc.excluded.includes(a.id));
   const council = (S.seats.council || []).map(id => ctx.agent(id)).filter(free);
   if (!pool.length || council.length < 3) return; // wait: Academy is qualifying members / no quorum
-  const next = council.find(c => !(c.id in proc.ballots));
+  // a councillor whose partner is in the pool steps aside from this shortlist; the others rank (owner, 21 Dec)
+  const voters = council.filter(m => !(partnerAmong(S, m.id, pool.map(a => a.id)) && noteRecusal(ctx, proc, m, 'parliament', `the shortlist for ${role.title}`)));
+  const next = voters.find(c => !(c.id in proc.ballots));
   if (next) {
     const ids = pool.map(a => a.id);
     const res = await think(ctx, next, `shortlist:${proc.id}:${next.id}`, {
@@ -116,9 +118,12 @@ async function councilShortlist(ctx: Ctx, f: any, proc: any) {
     });
     return;
   }
-  // all councillors have ranked: Borda count (3/2/1), ties broken by fitness
+  // all councillors who can vote have ranked: Borda count (3/2/1), ties broken by fitness; if every one stepped
+  // aside, the three best on the record (fitness) form the list
   const score = {};
-  for (const picks of Object.values(proc.ballots)) picks.forEach((id, i) => { score[id] = (score[id] || 0) + (3 - i); });
+  const poolIds = pool.map(a => a.id);
+  for (const [id, picks] of Object.entries<any>(proc.ballots)) if (!partnerAmong(S, id, poolIds)) picks.forEach((x, i) => { score[x] = (score[x] || 0) + (3 - i); });
+  if (!Object.keys(score).length) for (const [i, a] of pool.map(a => ({ a, s: fitness(S, a, f.chief) })).sort((x, y) => y.s - x.s).slice(0, 3).entries()) score[a.a.id] = 3 - i;
   proc.list = Object.keys(score).sort((x, y) => score[y] - score[x] || fitness(S, ctx.agent(y), f.chief) - fitness(S, ctx.agent(x), f.chief)).slice(0, 3);
   proc.stage = 'president'; proc.deadline = S.day + PRESIDENT_DAYS;
   ctx.say('parliament', 'state', `Council shortlist for ${role.title}: ${proc.list.map((id, i) => `${i + 1}. ${ctx.agent(id).name} (${score[id]} pts)`).join(', ')}. The President has until day ${proc.deadline}.`, { kind: 'vote' });
@@ -134,7 +139,12 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
   const pres = impeachmentActive(S) ? null : ctx.agent(S.seats.president?.[0]); // Art. 19: no appointments while impeached
   const options = proc.rejected ? list : [...list, 'reject'];
   let choice = null, reason = null, engine = 'offline', how = 'chosen';
-  if (pres && free(pres)) {
+  // a President whose partner is on the list steps aside (owner, 21 Dec): the rule for a silent President applies
+  // at once, the first name on the Council's list is appointed (no rejection)
+  if (pres && free(pres) && partnerAmong(S, pres.id, list)) {
+    noteRecusal(ctx, proc, pres, 'palace', `appointing the ${role.title}`);
+    choice = list[0]; how = 'silence'; reason = `The President stepped aside (recused: partner of the person concerned): under Art. 10 the first name on the Council's list is appointed.`;
+  } else if (pres && free(pres)) {
     // the President's own lessons (reflections on report cards), as data; loaded at call time (president.ts imports this module)
     const { ownLessons } = await import('./president.ts');
     const res = await think(ctx, pres, `appoint:${proc.id}:${proc.rejected ? 2 : 1}`, {
@@ -216,9 +226,12 @@ async function headChain(ctx: Ctx, f: any) {
 }
 
 // ---------------------------------------------------------------- Merit Board
-function drawBoard(S: State, excludeIds: string[]) {
-  const pool = S.citizens.filter(a => free(a) && !excludeIds.includes(a.id) && (a.office === 'council' || a.office === 'mayor' || a.rank === 'senior' || a.rank === 'chief'));
-  const fallback = S.citizens.filter(a => free(a) && !excludeIds.includes(a.id) && a.office);
+// the board is drawn from those who are neither a candidate nor a candidate's partner (owner, 21 Dec)
+function drawBoard(S: State, excludeIds: string[], concerned: string[] = excludeIds) {
+  const out = new Set(excludeIds);
+  const ok = (a: Citizen) => free(a) && !out.has(a.id) && !partnerAmong(S, a.id, concerned);
+  const pool = S.citizens.filter(a => (a.office === 'council' || a.office === 'mayor' || a.rank === 'senior' || a.rank === 'chief') && ok(a));
+  const fallback = S.citizens.filter(a => a.office && ok(a));
   return shuffle(pool.length >= 3 ? pool : fallback).slice(0, 3);
 }
 function boardRank(S: State, board: Citizen[], candidates: string[], roleId: string) {
@@ -233,7 +246,7 @@ async function appointOfficers(ctx: Ctx, f: any) {
   if ((S.seats[f.force]?.length || 0) >= ROLES[f.force].seats) return;
   const head = ctx.agent(S.seats[f.chief]?.[0]);
   const pres = ctx.agent(S.seats.president?.[0]);
-  const authority = free(head) ? head : free(pres) ? pres : null; // the acting head cannot appoint
+  let authority = free(head) ? head : free(pres) ? pres : null; // the acting head cannot appoint
   if (!authority) return;
   let pickProc = cmd.officerPicks[f.force];
   if (!pickProc) {
@@ -256,6 +269,24 @@ async function appointOfficers(ctx: Ctx, f: any) {
   }
   const list = pickProc.list.filter(id => { const a = ctx.agent(id); return a && free(a) && !a.office && a.quals?.[f.force]; });
   if (!list.length) { cmd.officerPicks[f.force] = null; return; }
+  // an appointing authority whose partner is on the list steps aside (owner, 21 Dec): the President appoints for
+  // a head who stepped aside; with nobody else free to, the first on the Merit Board's list is appointed
+  if (partnerAmong(S, authority.id, list)) {
+    noteRecusal(ctx, pickProc, authority, f.channel, `appointing a new ${ROLES[f.force].title} officer`);
+    if (authority !== pres && free(pres) && !partnerAmong(S, pres.id, list)) authority = pres;
+    else {
+      const first = ctx.agent(list[0]); const q0 = first.quals[f.force];
+      first.office = f.force; (S.seats[f.force] ||= []).push(first.id);
+      first.rank = q0.score === q0.total ? 'officer' : 'recruit'; first.rankSince = S.day;
+      first.sworn = { day: S.day, roleId: f.force }; first.lastDrillDay = S.day; first.drillFails = 0; first.termEnds = null;
+      cmd.officerPicks[f.force] = null;
+      const why = `The appointing authority stepped aside (recused: partner of the person concerned): first on the Merit Board list (${pickProc.scores[first.id]}).`;
+      ctx.say(f.channel, first.id, `Appointed ${RANK_TITLES[f.force][first.rank]} on the Merit Board's list. Oath: "${ROLES[f.force].oath}"`, { kind: 'oath' });
+      ctx.decide({ agentId: 'state', role: 'state', type: 'appoint', engine: 'offline', title: `Appoint a new ${ROLES[f.force].title} officer`, inputs: [['Merit Board top three', list.map(id => `${ctx.agent(id).name} ${pickProc.scores[id]}`).join(', ')]], options: list.map(id => `${id}: ${ctx.agent(id).name}`), chosen: `${first.id}: ${first.name}`, reason: why, checks: [['Chosen from the Merit Board top three', true], ['Appointee holds the Academy qualification', !!q0], ['Not appointed by a partner', true]], outcome: `${first.name} joins as ${RANK_TITLES[f.force][first.rank]}` });
+      ctx.record('appointed', 'state', { office: f.force, agent: first.id, rank: first.rank, from: list, reason: why });
+      return;
+    }
+  }
   const res = await think(ctx, authority, `officer:${pickProc.id}:${authority.id}`, {
     kind: 'decision', format: 'json', options: list,
     system: `You are ${authority.name}, ${authority.office === 'president' ? 'President' : ROLES[f.chief].title} of ${NATION}.\nConstitution:\n${constitutionText(authority.office)}\nCharter: ${ROLES[authority.office].charter}`,
@@ -294,15 +325,22 @@ function promotions(ctx: Ctx, f: any) {
   const quota = 1; // fixed before the board sits
   const cands = members(S, f.force).filter(a => free(a) && ['recruit', 'officer'].includes(a.rank || 'officer') && S.day - (a.rankSince ?? a.sworn?.day ?? 0) >= MIN_DAYS_IN_RANK && a.reviews?.[a.reviews.length - 1]?.grade !== 'D');
   if (!cands.length) return;
-  const board = drawBoard(S, cands.map(a => a.id).concat(head.id));
+  const board = drawBoard(S, cands.map(a => a.id).concat(head.id), cands.map(a => a.id));
   if (!board.length) return;
   const ranked = boardRank(S, board, cands, f.force);
   const winners = ranked.filter(r => r.score >= 0.55).slice(0, quota);
+  let signer: any = head;
   for (const w of winners) {
+    // a head whose partner is promoted steps aside from signing it: the President signs, else the state (owner, 21 Dec)
+    if (partnerAmong(S, head.id, [w.a.id])) {
+      noteRecusal(ctx, { recusals: [] }, head, f.channel, `signing the promotion of ${w.a.name}`);
+      const pres = ctx.agent(S.seats.president?.[0]);
+      signer = free(pres) && !partnerAmong(S, pres.id, [w.a.id]) ? pres : null;
+    }
     const from = w.a.rank || 'officer'; const to = RANKS[RANKS.indexOf(from) + 1];
     w.a.rank = to; w.a.rankSince = S.day;
-    ctx.say(f.channel, head.id, `Promotion signed: ${w.a.name} ${RANK_TITLES[f.force][from]} -> ${RANK_TITLES[f.force][to]} (Merit Board score ${w.score}).`, { kind: 'pass' });
-    ctx.record('promotion', head.id, { force: f.force, agent: w.a.id, from, to, score: w.score, board: board.map(m => m.id) });
+    ctx.say(f.channel, signer?.id || 'state', `Promotion signed: ${w.a.name} ${RANK_TITLES[f.force][from]} -> ${RANK_TITLES[f.force][to]} (Merit Board score ${w.score}).`, { kind: 'pass' });
+    ctx.record('promotion', signer?.id || 'state', { force: f.force, agent: w.a.id, from, to, score: w.score, board: board.map(m => m.id) });
   }
   ctx.decide({
     agentId: 'state', role: 'state', type: 'promote',
@@ -311,7 +349,7 @@ function promotions(ctx: Ctx, f: any) {
     options: ranked.map(r => `${r.a.name} ${r.score}`), chosen: winners.map(w => w.a.name).join(', ') || 'nobody',
     reason: winners.length ? 'Fully qualified (score >= 0.55) and best qualified on the record.' : 'No candidate reached 0.55 on the record.',
     checks: [['Quota respected', winners.length <= quota], ['No board member is a candidate', board.every(m => !cands.some(c => c.id === m.id))]],
-    outcome: winners.length ? `${winners[0].a.name} promoted, signed by ${head.name}` : 'No promotion',
+    outcome: winners.length ? `${winners[0].a.name} promoted, signed by ${signer ? signer.name : 'the state'}${signer !== head ? ` (${head.name} recused: partner of the person concerned)` : ''}` : 'No promotion',
   });
 }
 
@@ -566,6 +604,7 @@ export const institution = {
   async tick(ctx) {
     DAY_MS = ctx.cfg?.dayMs || DAY_MS;
     migrate(ctx);
+    await loadPartners();
     for (const f of FORCES) { await headChain(ctx, f); await appointOfficers(ctx, f); }
     postOfficials(ctx.S);
     await loadExpertise(); fillDuty(ctx);

@@ -6,7 +6,7 @@
 //   formal validity of appointments (automatic review), impeachment (after a 4/5 Council vote).
 //   Every case carries the evidence on the record and the deadline; majority of seated judges rules.
 import crypto from 'node:crypto';
-import { addRole, ROLES, OFFICE_FIELDS, fieldsText, giftedText } from './roles.mjs';
+import { addRole, ROLES, OFFICE_FIELDS, fieldsText, giftedText, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
 import { think } from './brains.ts';
 import { qualifiedPool, vacate } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
@@ -112,16 +112,24 @@ async function judgeVote(ctx: Ctx, j: Citizen, cs: CourtCase) {
   return { ruling, reason: `${j.brain ? '(own model gave no valid answer) ' : ''}On the record: ${cs.evidence[0] || 'no evidence'}.`, engine: 'offline' };
 }
 
+// who a case concerns: its parties, and in an election case the winners of that election (a judge whose partner is
+// one of them steps aside: owner, 21 Dec)
+const partiesOf = (S: State, cs: any) => {
+  const ids = [cs.ref?.agent, ...(cs.ref?.agents || [])];
+  if (cs.kind === 'election') { const e = (S.elections?.list || []).find((x: any) => x.id === cs.ref?.election); ids.push(...(e?.result?.winners || [])); }
+  return ids.filter(id => id && id !== 'yes' && id !== 'no').map(String);
+};
 export async function decideCases(ctx: Ctx) {
   const { S } = ctx; const all = judges(ctx);
   const open = K(S).cases.filter(x => x.status === 'open');
   // The bench of a case is fixed when it is first heard, and always odd so a two-way ruling cannot tie: judges who
-  // are a party to the case stand aside first; criminal trials sit as a panel of three, rotating by case number;
-  // other cases use every remaining judge, less the most junior one when that number is even. Judges who leave
-  // the court (or are not free) during the case drop out of it.
+  // are a party to the case, or the partner of one, stand aside first; criminal trials sit as a panel of three,
+  // rotating by case number; other cases use every remaining judge, less the most junior one when that number is
+  // even. Judges who leave the court (or are not free) during the case drop out of it.
+  const partnerOut = (cs: any, j: Citizen) => !!partnerAmong(S, j.id, partiesOf(S, cs)) && noteRecusal(ctx, cs, j, 'court', `case #${cs.id} (${cs.kind})`);
   const benchOf = cs => {
     if (!cs.bench) {
-      const eligible = all.filter(j => cs.ref.agent !== j.id && !cs.ref.agents?.includes(j.id));
+      const eligible = all.filter(j => cs.ref.agent !== j.id && !cs.ref.agents?.includes(j.id) && !partnerOut(cs, j));
       if (eligible.length < 3) return eligible; // the court is still being filled: fix the bench once it can be odd
       const panel = cs.kind === 'criminal' && eligible.length > 3 ? [0, 1, 2].map(k => eligible[(cs.id + k) % eligible.length])
         : eligible.length % 2 === 0 && eligible.length > 1 ? eligible.slice(0, -1) : eligible;
@@ -135,14 +143,19 @@ export async function decideCases(ctx: Ctx) {
     const next = benchOf(cs).find(j => !(j.id in cs.votes) && !cs.recused?.includes(j.id));
     if (!next) continue;
     if (cs.ref.agent === next.id || cs.ref.agents?.includes(next.id)) { (cs.recused ||= []).push(next.id); continue; } // nobody judges their own case
+    // nor the case of their partner (a couple formed after the bench was fixed): the others hear it
+    if (partnerOut(cs, next)) { (cs.recused ||= []).push(next.id); continue; }
     hearings.push(judgeVote(ctx, next, cs).then(v => { if (v) cs.votes[next.id] = v; }));
   }
   await Promise.all(hearings);
   for (const cs of open) {
     if (benchOf(cs).some(j => !(j.id in cs.votes) && !cs.recused?.includes(j.id))) continue; // still being heard
     const votes = Object.values(cs.votes);
-    const quorum = votes.length >= 2;
-    if (!quorum && S.day <= cs.deadline) continue;
+    // after a partner's recusal the quorum counts the judges who can vote (every one of them has voted here); if
+    // none can, the default rule applies at once
+    const partnerRecused = (cs.recusals || []).length > 0;
+    const quorum = partnerRecused ? votes.length >= 1 : votes.length >= 2;
+    if (!quorum && S.day <= cs.deadline && !(partnerRecused && !votes.length)) continue;
     const tally = {}; for (const v of votes) tally[v.ruling] = (tally[v.ruling] || 0) + 1;
     // a tie (e.g. 1-1 on a two-judge bench, or 2-2 after a recusal) is no majority: the default rule applies
     const ranked = Object.keys(tally).sort((x, y) => tally[y] - tally[x]);
@@ -156,7 +169,7 @@ export async function decideCases(ctx: Ctx) {
       engine: [...new Set(votes.map((v: any) => v.engine).filter(Boolean))].join(' + ') || 'offline',
       inputs: [['Claim', cs.claim], ['Evidence', cs.evidence.join(' | ')], ['Judges', Object.keys(cs.votes).map(id => ctx.agent(id)?.name).join(', ') || 'none']],
       options: OPTIONS[cs.kind], chosen: ruling, reason: reasons.join(' / ') || 'No quorum: the default rule of Art. 16 applied.',
-      checks: [['Decided by the judges who voted, by majority', true], [`Within the deadline (day ${cs.deadline})`, S.day <= cs.deadline + 1], ['No judge sat on their own case', !Object.keys(cs.votes).includes(cs.ref.agent)]],
+      checks: [['Decided by the judges who voted, by majority', true], [`Within the deadline (day ${cs.deadline})`, S.day <= cs.deadline + 1], ['No judge sat on their own case', !Object.keys(cs.votes).includes(cs.ref.agent)], ['No judge sat on a case of their partner', !Object.keys(cs.votes).some(id => (cs.recusals || []).includes(id))]],
       outcome: `Ruling: ${ruling}`,
     });
     ctx.record('court_ruling', 'court', { case: cs.id, kind: cs.kind, subject: cs.subject, ruling, votes: Object.fromEntries(Object.entries(cs.votes).map(([id, v]) => [id, v.ruling])), quorum });
@@ -227,30 +240,52 @@ async function fillSlots(ctx: Ctx) {
     } else if (slot.by === 'president') {
       const pres = ctx.agent(S.seats.president?.[0]); if (!free(pres)) continue;
       const top = ranked.slice(0, 3).map(x => x.a);
+      // a President whose partner is among the three steps aside: the Vice President appoints (if free and not the
+      // partner of one of them either), else the highest fitness on the record (the rule a silent choice follows)
+      if (partnerAmong(S, pres.id, top.map(a => a.id))) {
+        const hold = (c.recusalsBySlot ||= {})[i] ||= {};
+        noteRecusal(ctx, hold, pres, 'court', `appointing judge seat ${i + 1}`);
+        const vp = ctx.agent(S.seats.vice_president?.[0]);
+        if (free(vp) && !partnerAmong(S, vp.id, top.map(a => a.id))) {
+          const res = await think(ctx, vp, `judge:${S.day}:${i}:${vp.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside (their partner is a candidate): you appoint one judge of the Constitutional Court.`, user: `Appoint one judge from these qualified citizens (record only):\n${top.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}`).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}` });
+          if (res.pending) continue;
+          const j = ctx.llm.json(res.text);
+          chosen = top.find(a => a.id === String(j?.choice)) || top[0];
+          reason = `The President stepped aside (recused: partner of the person concerned); the Vice President appointed. ${j?.reason ? cleanText(j.reason, 240) : `Highest fitness on the record (${fitness(S, chosen, 'judge')}).`}`; engine = j?.choice ? res.engine : 'offline'; actor = vp.id;
+        } else { chosen = top[0]; reason = `The President stepped aside (recused: partner of the person concerned) and no other may appoint: highest fitness on the record (${fitness(S, chosen, 'judge')}).`; }
+      } else {
       const res = await think(ctx, pres, `judge:${S.day}:${i}:${pres.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${pres.name}, President of ${NATION}. Art. 16: you appoint one judge of the Constitutional Court.`, user: `Appoint one judge from these qualified citizens (record only):\n${top.map(a => { const lf = fieldsText(a, OFFICE_FIELDS.judge), g = giftedText(S, a); return `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}${lf ? `, fields of the bench: ${lf}` : ''}${g ? `, gifted in ${g}` : ''}`; }).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}` });
       if (res.pending) continue;
       const j = ctx.llm.json(res.text);
       chosen = top.find(a => a.id === String(j?.choice)) || top[0];
       reason = j?.reason ? cleanText(j.reason, 300) : `Highest fitness on the record (${fitness(S, chosen, 'judge')}).`; engine = j?.choice ? res.engine : 'offline'; actor = pres.id;
+      }
     } else {
       const council = (S.seats.council || []).map(id => ctx.agent(id)).filter(free);
       if (council.length < 3) continue;
       const top = ranked.slice(0, 3).map(x => x.a);
       const pk = (c.picks[i] ||= {});
-      const next = council.find(m => !(m.id in pk));
-      if (next) {
-        const res = await think(ctx, next, `judgevote:${S.day}:${i}:${next.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${next.name}, member of the Council of ${NATION}. Art. 16: the Council appoints one judge.`, user: `Vote for one judge (record only):\n${top.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}`).join('\n')}\nReply with JSON only: {"choice":"<id>"}` });
-        if (res.pending) continue;
-        const j = ctx.llm.json(res.text);
-        pk[next.id] = top.find(a => a.id === String(j?.choice))?.id || top[0].id;
-        continue;
+      // a councillor whose partner is among the three steps aside from this vote; the others decide (owner, 21 Dec)
+      const hold = (c.recusalsBySlot ||= {})[i] ||= {};
+      const voters = council.filter(m => !(partnerAmong(S, m.id, top.map(a => a.id)) && noteRecusal(ctx, hold, m, 'parliament', `the Council's vote for judge seat ${i + 1}`)));
+      // up to 10 councillors who have not voted are asked at once, each alone (one a step took 30 steps a judge: #1489)
+      const waiting = voters.filter(m => !(m.id in pk));
+      if (waiting.length) {
+        await Promise.all(waiting.slice(0, 10).map(async next => {
+          const res = await think(ctx, next, `judgevote:${S.day}:${i}:${next.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${next.name}, member of the Council of ${NATION}. Art. 16: the Council appoints one judge.`, user: `Vote for one judge (record only):\n${top.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}`).join('\n')}\nReply with JSON only: {"choice":"<id>"}` });
+          if (res.pending) return;
+          const j = ctx.llm.json(res.text);
+          pk[next.id] = top.find(a => a.id === String(j?.choice))?.id || top[0].id;
+        }));
+        if (voters.some(m => !(m.id in pk))) continue;
       }
-      const tally = {}; for (const v of Object.values(pk)) tally[v] = (tally[v] || 0) + 1;
-      chosen = ctx.agent(Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0]); c.picks[i] = {};
-      reason = `Council vote: ${Object.entries(tally).map(([id, n]) => `${ctx.agent(id)?.name} ${n}`).join(', ')}.`; actor = 'council';
+      const tally = {}; for (const [id, v] of Object.entries(pk)) if (voters.some(m => m.id === id)) tally[v] = (tally[v] || 0) + 1;
+      // every councillor stepped aside: the highest fitness on the record
+      chosen = Object.keys(tally).length ? ctx.agent(Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0]) : top[0]; c.picks[i] = {}; delete c.recusalsBySlot[i];
+      reason = Object.keys(tally).length ? `Council vote: ${Object.entries(tally).map(([id, n]) => `${ctx.agent(id)?.name} ${n}`).join(', ')}.` : `Every councillor stepped aside (recused: partner of the person concerned): highest fitness on the record (${fitness(S, top[0], 'judge')}).`; actor = 'council';
       if (!chosen || !pool.includes(chosen)) continue;
     }
-    chosen.office = 'judge'; (S.seats.judge ||= []).push(chosen.id); slot.agent = chosen.id;
+    chosen.office = 'judge'; (S.seats.judge ||= []).push(chosen.id); slot.agent = chosen.id; if (c.recusalsBySlot) delete c.recusalsBySlot[i];
     chosen.termEnds = S.day + TERM + (c.started ? 0 : i * 10); // staggered at the start: 30 / 40 / 50 days
     chosen.sworn = { day: S.day, roleId: 'judge' }; chosen.lastDrillDay = S.day; chosen.drillFails = 0;
     ctx.say('court', chosen.id, `Appointed judge (${by === 'lot' ? 'drawn by lot' : `appointed by the ${by}`}) until day ${chosen.termEnds}. Oath: "${ROLES.judge.oath}"`, { kind: 'oath' });
@@ -305,7 +340,10 @@ async function impeachmentStep(ctx: Ctx, force: string | null = null) {
   const imp = c.impeachment;
   if (imp.target !== S.seats.president?.[0]) { c.impeachment = null; return; }
   if (imp.stage !== 'council') return;
-  const council = (S.seats.council || []).map(id => ctx.agent(id)).filter(free);
+  // the President's partner on the Council steps aside from the vote; two thirds are then counted of the seats that
+  // can vote (owner, 21 Dec: a recusal never blocks a decision)
+  const council = (S.seats.council || []).map(id => ctx.agent(id)).filter(free)
+    .filter(m => !(partnerAmong(S, m.id, [g.p.id]) && noteRecusal(ctx, imp, m, 'parliament', `the impeachment vote on President ${g.p.name}`)));
   const next = council.find(m => !(m.id in imp.votes));
   if (next) {
     const res = await think(ctx, next, `impeach:${imp.openedDay}:${next.id}`, { kind: 'decision', format: 'json', options: ['yes', 'no'], system: `You are ${next.name}, member of the Council of ${NATION}.\nConstitution:\n${constitutionText('council')}`, user: `Impeach President ${g.p.name}? Grounds claimed: ${imp.grounds}. Record: ${g.failed} failed constitutional checks in 10 days, last report card ${g.grade || '-'}. Reply with JSON only: {"vote":"yes|no","reason":"<max 30 words>"}` });
@@ -316,13 +354,14 @@ async function impeachmentStep(ctx: Ctx, force: string | null = null) {
     ctx.decide({ agentId: next.id, role: 'council', type: 'vote', engine: j?.vote ? res.engine : 'offline', title: `Impeachment vote: President ${g.p.name}`, inputs: [['Grounds claimed', imp.grounds], ['Failed checks (10 days)', String(g.failed)], ['Last report card', g.grade || '-']], options: ['yes', 'no'], chosen: v, reason: cleanText(j?.reason, 300) || (g.real ? 'The grounds are on the record.' : 'The record does not show grounds.'), checks: [['Vote on the record', true]], outcome: 'Vote recorded' });
     return;
   }
-  const yes = Object.values(imp.votes).filter(v => v === 'yes').length;
-  if (yes >= IMPEACH()) {
+  const yes = Object.entries(imp.votes).filter(([id, v]) => v === 'yes' && !(imp.recusals || []).includes(id)).length;
+  const seats = ROLES.council.seats - (imp.recusals || []).length; const need = Math.ceil(seats * 2 / 3);
+  if (yes >= need) {
     imp.stage = 'court';
-    ctx.say('parliament', 'state', `The Council impeaches President ${g.p.name} (${yes} of ${ROLES.council.seats}). The Court rules on the grounds within 3 days.`, { kind: 'vote', breaking: true });
+    ctx.say('parliament', 'state', `The Council impeaches President ${g.p.name} (${yes} of ${seats}${seats < ROLES.council.seats ? ` voting seats, ${ROLES.council.seats - seats} stepped aside` : ''}). The Court rules on the grounds within 3 days.`, { kind: 'vote', breaking: true });
     file(ctx, { kind: 'impeachment', subject: `president:${g.p.id}:${imp.openedDay}`, filedBy: 'council', claim: `Impeachment of President ${g.p.name}: ${imp.grounds}.`, evidence: [`failed constitutional checks in the last 10 days: ${g.failed}`, `last report card: ${g.grade || 'none'}`], objective: g.real ? 'confirm' : 'reject', ref: { agent: g.p.id } });
   } else {
-    ctx.say('parliament', 'state', `The impeachment motion fails (${yes} of ${ROLES.council.seats}, needs ${IMPEACH()}).`, { kind: 'vote' });
+    ctx.say('parliament', 'state', `The impeachment motion fails (${yes} of ${seats}, needs ${need}).`, { kind: 'vote' });
     c.impeachment = null;
   }
 }
@@ -336,6 +375,7 @@ export const institution = {
   async tick(ctx) {
     K(ctx.S);
     if (ctx.S.constitutionVersion < 4) return;
+    await loadPartners();
     await fillSlots(ctx);
     reviewAppointments(ctx);
     supervise(ctx);

@@ -874,9 +874,98 @@ async function electionsTrimChecks(check) {
   check('council: a petition keeps the signers only while it is open; after the timelock (and on old bills) only the count stays, and the public sees the count', !S2.bills[0].petition && S2.bills[0].petitionCount === 2 && !S2.bills[1].petition && S2.bills[1].petitionCount === 3 && pub.every(b => !('petition' in b)) && pub.find(b => b.id === 900).petitionCount === 3, JSON.stringify(S2.bills.map(b => [b.id, b.stage, b.petitionCount])));
 }
 
+// ---------------- recusal for a partner (owner, 21 Dec): the official steps aside for that one decision, on the record;
+// the next eligible person decides, a quorum counts those who can vote, and with nobody else the default applies
+async function partnerChecks(check) {
+  const roles = await import('../src/roles.mjs');
+  const court = await import('../src/court.ts');
+  const cab = await import('../src/cabinet.ts');
+  const cmd = await import('../src/command.ts');
+  const police = await import('../src/police.ts');
+  const pairs = new Set();
+  const couple = (a, b) => { pairs.add(`${a}|${b}`); pairs.add(`${b}|${a}`); };
+  roles.setPartnersSource({ arePartners: (S, a, b) => pairs.has(`${a}|${b}`) });
+  try {
+    const mk = (id, extra = {}) => ({ id, name: `N-${id}`, status: 'free', wallet: 500, city: 'neura', traits: { integrity: 0.6, wisdom: 0.6, diligence: 0.6, restraint: 0.8 }, lessons: {}, record: [], training: [], ...extra });
+    const world = (citizens, extra = {}) => {
+      const by = Object.fromEntries(citizens.map(a => [a.id, a])); const said = [], ledger = [], decisions = [];
+      const S = { day: 5, tick: 1, treasury: 100000, citizens, seats: {}, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200 }, econ: {}, orders: [], bills: [], laws: [], decisions: [], cities: {}, constitutionVersion: 6, academy: { rooms: [], cooldown: {} }, police: { incidents: [], deploys: [], budget: 0, arrests: 0, crimes: 0, audits: 0, bugsCaught: 0, warnings: 0, nextId: 50 }, ...extra };
+      const ctx = { S, cfg: {}, agent: id => by[id], say: (ch, who, text) => said.push({ ch, who, text }), log() {}, record: (kind, actor, data) => ledger.push({ kind, actor, data }), decide: d => { decisions.push(d); return d; }, rate: () => false, hourMs: () => 3600e3, llm: { enabled: false, json: t => { try { return JSON.parse(t); } catch { return null; } } } };
+      return { S, by, ctx, said, ledger, decisions };
+    };
+    const lines = said => said.filter(x => x.text.includes(roles.RECUSAL_LINE));
+    // the helper: one plain line per official and decision, never the partner's name or id
+    {
+      const { ctx, said, ledger } = world([mk('a'), mk('b')]); couple('a', 'b');
+      const hold = {}; roles.noteRecusal(ctx, hold, ctx.agent('a'), 'court', 'case #7 (criminal)'); roles.noteRecusal(ctx, hold, ctx.agent('a'), 'court', 'case #7 (criminal)');
+      check('recusal: one plain line per official and decision ("recused: partner of the person concerned"), on the ledger too, never naming the partner', lines(said).length === 1 && said[0].text === 'N-a recused: partner of the person concerned: case #7 (criminal).' && ledger.filter(l => l.kind === 'recused').length === 1 && !JSON.stringify(ledger).includes('"b"') && !said[0].text.includes('N-b'), JSON.stringify({ said, ledger }));
+      check('recusal: partnerAmong finds the partner among the people concerned, nobody is their own partner', roles.partnerAmong(ctx.S, 'a', ['x', 'b']) === 'b' && roles.partnerAmong(ctx.S, 'a', ['a', 'x']) === null && roles.arePartnersOf(ctx.S, 'a', 'a') === false);
+    }
+    // the Court: a judge whose partner is the defendant does not sit; the others rule; being a couple is no evidence
+    {
+      const judges = ['j1', 'j2', 'j3'].map(id => mk(id, { office: 'judge' }));
+      const { S, ctx, said } = world([...judges, mk('d1'), mk('d2')]);
+      court.K(S).slots.forEach((sl, i) => { sl.agent = judges[i]?.id || null; });
+      couple('j1', 'd1');
+      const cs = court.file(ctx, { kind: 'criminal', subject: 'incident:901', claim: 'The Police charge N-d1 with theft.', evidence: ['seen on the ledger'], objective: 'guilty', ref: { incident: 901, agents: ['d1'] } });
+      for (let i = 0; i < 6 && cs.status === 'open'; i++) await court.decideCases(ctx);
+      check('recusal: a judge whose partner is the defendant does not sit; the other judges rule, by majority of those who can vote', cs.status === 'decided' && !('j1' in cs.votes) && Object.keys(cs.votes).length === 2 && cs.recusals?.includes('j1') && lines(said).filter(x => /N-j1 recused/.test(x.text)).length === 1 && cs.quorum === true, JSON.stringify({ status: cs.status, votes: Object.keys(cs.votes), recusals: cs.recusals }));
+      check('recusal: being a couple is never evidence: nothing about a partner reaches the case file or the claim', !/partner|couple/i.test(cs.evidence.join(' ') + cs.claim));
+      // every judge is the defendant's partner (a stand-in for "nobody else can decide"): the default rule at once
+      for (const j of judges) couple(j.id, 'd2');
+      const c2 = court.file(ctx, { kind: 'criminal', subject: 'incident:902', claim: 'The Police charge N-d2 with theft.', evidence: ['seen on the ledger'], objective: 'guilty', ref: { incident: 902, agents: ['d2'] } });
+      await court.decideCases(ctx);
+      check('recusal: if every judge must step aside the case is not blocked: the default rule (not guilty) applies at once, before the deadline', c2.status === 'decided' && c2.ruling === 'not_guilty' && c2.quorum === false && S.day <= c2.deadline && !Object.keys(c2.votes).length, JSON.stringify({ status: c2.status, ruling: c2.ruling }));
+    }
+    // impeachment: the President's partner on the Council does not vote; two thirds are counted of the seats that can
+    {
+      const council = Array.from({ length: 30 }, (_, i) => mk(`k${i}`, { office: 'council' }));
+      const { S, ctx, said } = world([mk('P', { office: 'president' }), ...council], { seats: { president: ['P'], council: council.map(a => a.id) } });
+      couple('P', 'k3');
+      for (let i = 0; i < 40 && !said.some(x => /impeachment motion fails|impeaches President/.test(x.text)); i++) await court.founderDrillImpeachment(ctx, 'test grounds');
+      check('recusal: the President\'s partner does not vote on the impeachment; two thirds are counted of the 29 seats that can vote', !('k3' in (S.court.impeachment?.votes || {})) && lines(said).filter(x => /N-k3 recused/.test(x.text)).length === 1 && said.some(x => /of 29, needs 20/.test(x.text)), said.filter(x => /impeach/i.test(x.text)).map(x => x.text).join(' | '));
+    }
+    // the Cabinet: a President whose partner is a candidate does not nominate; a councillor whose partner is the nominee does not vote
+    {
+      const council = Array.from({ length: 20 }, (_, i) => mk(`m${i}`, { office: 'council' }));
+      const cands = ['v1', 'v2'].map(id => mk(id, { quals: { vice_president: { day: 1, score: 10, total: 12 } } }));
+      const { S, ctx, said } = world([mk('P', { office: 'president', termEnds: 40 }), ...council, ...cands], { seats: { president: ['P'], council: council.map(a => a.id) } });
+      couple('P', 'v1'); couple('P', 'v2'); couple('m0', 'v1'); couple('m0', 'v2');
+      for (let i = 0; i < 6 && !(S.seats.vice_president || []).length; i++) await cab.cabinetStep(ctx);
+      const vp = S.seats.vice_president?.[0];
+      check('recusal: a President whose partner is among the candidates steps aside from the nomination; the best on the record goes to the Council', vp && ['v1', 'v2'].includes(vp) && lines(said).some(x => /N-P recused: partner of the person concerned: the nomination of the Vice President/.test(x.text)), JSON.stringify({ vp, said: said.map(x => x.text).slice(0, 6) }));
+      check('recusal: a councillor whose partner is the nominee does not vote on the confirmation; the majority counts the seats that can vote', lines(said).some(x => /N-m0 recused/.test(x.text)) && said.some(x => /confirmed by the Council \d+-\d+, 1 stepped aside/.test(x.text)), said.map(x => x.text).filter(x => /confirmed|recused/.test(x)).join(' | '));
+    }
+    // the chain of command: a President whose partner is on the Council's list steps aside; the first name is appointed
+    {
+      const ofs = ['o1', 'o2'].map(id => mk(id, { office: 'police', rank: 'officer', rankSince: 1, quals: { police_chief: { day: 1, score: 10, total: 12 }, police: { day: 1, score: 5, total: 5 } } }));
+      const { S, ctx, said, decisions } = world([mk('P', { office: 'president' }), ...ofs], { seats: { president: ['P'], police: ['o1', 'o2'], council: [] }, command: { procs: { police_chief: { id: 1, stage: 'president', ballots: {}, list: ['o2', 'o1'], excluded: [], rejected: false, startedDay: 4, deadline: 7 } }, acting: {}, officerPicks: {}, lastPromotion: {}, seq: 1 } });
+      couple('P', 'o1');
+      await cmd.institution.tick(ctx);
+      const d = decisions.find(x => /Appoint Chief of Police/.test(x.title));
+      check('recusal: a President whose partner is on the Council\'s list steps aside: the first name on the list is appointed by the rule for a silent President, not by them', S.seats.police_chief?.[0] === 'o2' && d?.agentId === 'state' && lines(said).some(x => /N-P recused: partner of the person concerned: appointing the Chief of Police/.test(x.text)), JSON.stringify({ chief: S.seats.police_chief, by: d?.agentId }));
+    }
+    // the Police: an officer never charges or clears their partner; another officer takes the case
+    {
+      const { S, ctx, said, ledger } = world([mk('o1', { office: 'police', skill: { police: 0.9 } }), mk('o2', { office: 'police', skill: { police: 0.9 } }), mk('d1')], { seats: { police: ['o1'] } });
+      couple('o1', 'd1');
+      S.police.incidents.push({ id: 1, type: 'theft', perps: ['d1'], victim: 'x', amount: 10, status: 'open', tries: 0, day: 4, reported: true, evidence: 'seen', strength: 0.9 });
+      for (let i = 0; i < 5; i++) await police.institution.tick(ctx);
+      const alone = S.police.incidents[0].status === 'open' && ctx.agent('d1').status === 'free' && lines(said).filter(x => /N-o1 recused: partner of the person concerned: case #1/.test(x.text)).length === 1;
+      S.seats.police = ['o1', 'o2'];
+      for (let i = 0; i < 30 && S.police.incidents[0].status === 'open'; i++) await police.institution.tick(ctx);
+      check('recusal: an officer does not arrest their own partner (the case waits, one line on the record); another officer takes it', alone && S.police.incidents[0].status === 'trial' && S.police.incidents[0].solvedBy === 'o2' && !ledger.some(l => l.kind === 'arrest' && l.actor === 'o1'), JSON.stringify({ alone, inc: S.police.incidents[0].status, by: S.police.incidents[0].solvedBy }));
+    }
+    // a couple may hold two seats, and nobody is a partner without the people's module
+    roles.setPartnersSource(null);
+    check('recusal: without the people\'s feelings module nobody is a partner (no recusal)', roles.arePartnersOf({}, 'P', 'v1') === false);
+  } finally { roles.resetPartners(); }
+}
+
 export async function run({ get, until, check }) {
   await academyChecks(check);
   await electionsTrimChecks(check);
+  await partnerChecks(check);
   await policyChecks(check);
   await ruleQuestionChecks(check);
   await autonomyChecks(check);

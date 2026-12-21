@@ -4,7 +4,7 @@
 // - Arrests happen only in code, only when an incident with evidence exists. Arrested suspects are
 //   DETAINED and tried by the Constitutional Court (Art. 21); the Court decides guilt and the sentence.
 //   Officers bought by a suspect leave that suspect's cases alone (src/underworld.mjs).
-import { ROLES } from './roles.mjs';
+import { ROLES, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
 import { vacate, leaveRoom } from './academy.ts';
 import { EXTRA_ORDERS } from './president.ts';
 import { BILL_TYPES } from './council.ts';
@@ -239,12 +239,15 @@ function audit(ctx: Ctx, officer: Citizen, d: any) {
 async function patrol(ctx: Ctx) {
   const { S } = ctx; const pol = P(S);
   const busy = new Set();
+  // an officer never audits, clears, detains or charges their own partner (owner, 21 Dec): they step aside for that
+  // one case (once on the record) and another officer takes it; a case nobody else can take waits as before
+  const partnerCase = (o: Citizen, holder: any, ids: string[], what: string) => !!partnerAmong(S, o.id, ids) && noteRecusal(ctx, holder, o, 'police', what);
   for (const o of officers(ctx)) {
-    const d = pol.deploys.find(x => x.status === 'pending' && !busy.has('d' + x.id) && x.by !== o.id);
+    const d = pol.deploys.find(x => x.status === 'pending' && !busy.has('d' + x.id) && x.by !== o.id && !partnerCase(o, x, [x.by], `the audit of ${x.name}`));
     if (d) { busy.add('d' + d.id); await audit(ctx, o, d); continue; }
     // a bought officer leaves the briber's cases alone (another officer may still take them)
     const { favourFor } = await import('./underworld.ts');
-    const inc = pol.incidents.find(x => x.status === 'open' && !busy.has('i' + x.id) && !x.perps.includes(o.id) && !x.perps.some(p => favourFor(S, o.id, p)));
+    const inc = pol.incidents.find(x => x.status === 'open' && !busy.has('i' + x.id) && !x.perps.includes(o.id) && !x.perps.some(p => favourFor(S, o.id, p)) && !partnerCase(o, x, x.perps, `case #${x.id}`));
     if (!inc) continue;
     busy.add('i' + inc.id); inc.tries++; inc.firstTry ??= S.day;
     const skill = o.skill?.police ?? 0.6;
@@ -445,6 +448,7 @@ export const institution = {
     const scale = Math.min(4, Math.max(1, Math.sqrt(ctx.S.citizens.filter(simulated).length / 24)));
     if (ctx.rate(2 * scale)) deploy(ctx);   // ~2 code deployments an hour per small town
     if (ctx.rate(0.5 * scale)) crime(ctx);  // ~12 petty crimes a day per small town
+    await loadPartners();
     await patrol(ctx);
   },
   day: releaseDay,
