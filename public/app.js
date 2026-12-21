@@ -39,7 +39,8 @@ async function post(path, body) {
 }
 
 // ------------------------------------------------------------ header
-const STAT_LABELS = [['day', 'DAY'], ['citizens', 'CITIZENS'], ['treasury', 'TREASURY'], ['seated', 'SEATED'], ['lifeThoughts', 'THOUGHTS TODAY'], ['laws', 'LAWS'], ['arrests', 'ARRESTS'], ['blocked', 'BLOCKED']];
+// citizens = full citizens only; trainees = newborns still at the university, not citizens yet (owner, 16 Dec, #1459)
+const STAT_LABELS = [['day', 'DAY'], ['citizens', 'CITIZENS'], ['trainees', 'NEW STUDENTS'], ['treasury', 'TREASURY'], ['seated', 'SEATED'], ['lifeThoughts', 'THOUGHTS TODAY'], ['laws', 'LAWS'], ['arrests', 'ARRESTS'], ['blocked', 'BLOCKED']];
 function renderStats() {
   const box = $('#stats'); box.replaceChildren();
   for (let [k, label] of STAT_LABELS) {
@@ -460,8 +461,13 @@ const PANELS = {
     const row = a => h('div', { class: 'citizen-row', color: a.color, onclick: () => openCitizen(a.id) },
       h('i'), h('span', { text: a.name + ` · ${jobOf(a)}` + (a.status !== 'free' ? ` · ${a.status}` : '') + ` · ${cityName(a.city)}` }),
       h('small', { text: typeof a.wallet === 'number' ? cai(a.wallet) : a.mood?.label ? `${a.mood.emoji || ''} ${a.mood.label}`.trim() : '' }));
-    const summary = h('div', { class: 'card' }, h('h4', { text: `${(pop.total || st.citizens.length).toLocaleString('en')} citizens in ${Object.keys(pop.byCity || {}).length} cities` }),
-      kv([['By city', Object.entries(pop.byCity || {}).map(([c, n]) => `${cityName(c)} ${n}`).join(' · ')], ['Status', Object.entries(pop.byStatus || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
+    // citizens vs newborns still in training (owner, 16 Dec, #1459): residents = citizens + trainees; an older server
+    // sends only the total, which then counts as citizens
+    const nn = v => (Number.isFinite(Number(v)) ? Number(v) : null);
+    const residents = nn(pop.total) ?? st.citizens.length, trainees = nn(pop.trainees), citizensN = nn(pop.citizens) ?? (trainees != null ? residents - trainees : residents);
+    const summary = h('div', { class: 'card' }, h('h4', { text: `${citizensN.toLocaleString('en')} citizens${trainees ? ` + ${trainees.toLocaleString('en')} new students` : ''} in ${Object.keys(pop.byCity || {}).length} cities` }),
+      kv([...(trainees != null ? [['New students', `${trainees.toLocaleString('en')} newborns at the university: citizens once they graduate${nn(pop.graduatedToday) ? ` · ${nn(pop.graduatedToday).toLocaleString('en')} graduated today` : ''}${nn(pop.graduatedTotal) ? ` · ${nn(pop.graduatedTotal).toLocaleString('en')} in all` : ''}`],
+        ['Residents', `${residents.toLocaleString('en')} (citizens and new students)`]] : []), ['By city', Object.entries(pop.byCity || {}).map(([c, n]) => `${cityName(c)} ${n}`).join(' · ')], ['Status', Object.entries(pop.byStatus || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ['Path', Object.entries(pop.byFaction || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ...((n => (typeof n === 'number' ? [['University students', `${n.toLocaleString('en')} (they study, they do not work)`]] : []))(st.stats?.students ?? pop.students)), ['Thinks with', Object.entries(pop.byFamily || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ['Wallets', pop.wallets ? `median ${cai(pop.wallets.median)}, max ${cai(pop.wallets.max)}` : '-'],
@@ -472,7 +478,7 @@ const PANELS = {
     const jobSel = h('select', { 'aria-label': 'Filter by job', onchange: e => { st.cq = { ...st.cq, job: e.target.value, page: 1 }; searchCitizens(); } },
       h('option', { value: '', text: 'all jobs' }), ...[['unemployed', 'Looking for work'], ['student', 'University student'], ['official', 'Public official'], ...(st.jobs?.list || []).map(x => [x.id, x.title + (x.isNew ? ' (new)' : '')])]
         .map(([v, t]) => h('option', { value: v, text: t, selected: st.cq.job === v })));
-    const input = h('input', { type: 'search', placeholder: `Search ${(pop.total || 10000).toLocaleString('en')} citizens by name`, value: st.cq.q || '', onchange: e => { st.cq = { ...st.cq, q: e.target.value.trim(), page: 1 }; searchCitizens(); } });
+    const input = h('input', { type: 'search', placeholder: `Search ${(pop.total || 10000).toLocaleString('en')} ${pop.trainees ? 'residents' : 'citizens'} by name`, value: st.cq.q || '', onchange: e => { st.cq = { ...st.cq, q: e.target.value.trim(), page: 1 }; searchCitizens(); } });
     const city = h('select', { onchange: e => { st.cq = { ...st.cq, city: e.target.value, page: 1 }; searchCitizens(); } }, h('option', { value: '', text: 'all cities' }), ...Object.keys(pop.byCity || {}).map(c => h('option', { value: c, text: cityName(c), selected: st.cq.city === c })));
     const res = st.cres;
     const pager = res ? h('div', { class: 'list-row' }, h('button', { type: 'button', text: '‹ prev', disabled: (st.cq.page || 1) <= 1, onclick: () => { st.cq.page--; searchCitizens(); } }),

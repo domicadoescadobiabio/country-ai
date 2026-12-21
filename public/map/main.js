@@ -200,7 +200,7 @@ function details(b) {
   switch (b.type) {
     case 'city_hall': {
       const c = s.cities?.find(x => x.id === b.city); if (!c) break;
-      out.push(h('h4', { text: 'City' }), kv([['Mayor', c.mayor ? nameOf(c.mayor) : 'vacant'], ['Budget left', cai(c.budget)], ['Spent', cai(c.spent)], ['City health', `${c.health ?? '-'}/100`], ['AI citizens', (c.residents || 0).toLocaleString('en-US')]]));
+      out.push(h('h4', { text: 'City' }), kv([['Mayor', c.mayor ? nameOf(c.mayor) : 'vacant'], ['Budget left', cai(c.budget)], ['Spent', cai(c.spent)], ['City health', `${c.health ?? '-'}/100`], ['Residents', (c.residents || 0).toLocaleString('en-US')]]));
       break;
     }
     case 'central_bank': {
@@ -303,7 +303,8 @@ function peopleSection(b) {
   const housing = HOUSING.has(b.type) || b.type === 'police_housing' || b.type === 'military_housing';
   const list = housing ? people.residents(b) : (people.inB.get(b.idx) || []).slice();
   const ORDER = { asleep: 0, home: 1, work: 2, prison: 2, out: 3 };
-  list.sort((x, y) => (ORDER[kindOf(x)] - ORDER[kindOf(y)]) || x.name.localeCompare(y.name));
+  // (named first; on a phone some are known by the whereabouts only and are named when opened)
+  list.sort((x, y) => (ORDER[kindOf(x)] - ORDER[kindOf(y)]) || (!x.name - !y.name) || (x.name || '').localeCompare(y.name || ''));
   if (housing) {
     const c = { asleep: 0, home: 0, out: 0 }; for (const p of list) { const k = kindOf(p); if (k === 'asleep') c.asleep++; else if (k === 'home') c.home++; else c.out++; }
     box.append(h('h4', { text: `Residents: ${list.length.toLocaleString('en-US')} citizen${list.length === 1 ? '' : 's'}` }),
@@ -318,17 +319,19 @@ function peopleSection(b) {
   let page = 0, q = '';
   const ul = h('ul', { class: 'people-list' }); const nav = h('div', { class: 'pager' });
   const draw = () => {
-    const f = q ? list.filter(p => p.name.toLowerCase().includes(q)) : list; const pages = Math.max(1, Math.ceil(f.length / 50)); page = Math.min(page, pages - 1);
+    const f = q ? list.filter(p => (p.name || '').toLowerCase().includes(q)) : list; const pages = Math.max(1, Math.ceil(f.length / 50)); page = Math.min(page, pages - 1);
     ul.replaceChildren(...f.slice(page * 50, page * 50 + 50).map(p => h('li', { onclick: () => goPerson(p) },
-      h('span', { class: 'em', text: emoji(p.mood || 'calm') }), h('b', { text: p.name }), h('small', { text: `${jobText(p)} · ${shortStatus(p, b)}` }))));
+      h('span', { class: 'em', text: emoji(p.mood || 'calm') }), h('b', { text: p.name || 'A citizen (tap for the name)' }), h('small', { text: `${p.name ? jobText(p) + ' · ' : ''}${shortStatus(p, b)}` }))));
     nav.replaceChildren(...(pages > 1 ? [h('button', { type: 'button', text: '‹', disabled: page === 0, onclick: () => { page--; draw(); } }), h('span', { text: `${page + 1} / ${pages} · ${f.length}` }), h('button', { type: 'button', text: '›', disabled: page >= pages - 1, onclick: () => { page++; draw(); } })] : []));
   };
   if (list.length > 12) box.append(h('input', { type: 'search', class: 'people-q', placeholder: 'Find a name here', maxlength: '40', oninput: e => { q = e.target.value.trim().toLowerCase(); page = 0; draw(); } }));
   box.append(ul, nav); draw();
   return box;
 }
-// open a person from a list or the search: their robot if they are out, else their card where they are
-function goPerson(p) {
+// open a person from a list or the search: their robot if they are out, else their card where they are. Someone known
+// only from the whereabouts (a phone with the first page of names) is named first, from /api/citizens/:id.
+async function goPerson(p) {
+  if (p.stub) { await people.fill(p, fetchCitizen); if (!p.stub) { p.b = people.placeOf(p); } if (!p.name) { mapToast('This citizen could not be loaded'); return; } }
   let a = agents.byId.get(p.id);
   if (a && (a.vs > 0 || a.state === 'walk')) { flyTo(a.x, a.z, 260, 1000); markOn(a); showAgent(a); return; }
   const b = p.b || p.h?.b; if (!b) { mapToast(`${p.name}: no place on the map`); return; }
@@ -356,7 +359,10 @@ async function whereabouts(city) {
 async function loadPeople() {
   people = new People(data, agents);
   const ids = Object.keys(data.cities);
-  try { await people.load(ids); } catch { /* keep what came */ }
+  // a phone loads the first page of names of each city only (#1438); the rest are counted from the whereabouts.
+  // (?names=all forces the whole list, ?names=first the phone's way, ?namepage=N names a page: for the self-tests)
+  const nq = new URLSearchParams(location.search); const nm = nq.get('names');
+  try { await people.load(ids, { firstPageOnly: nm === 'first' || (mobile && nm !== 'all'), size: nq.get('namepage') || 2000 }); } catch { /* keep what came */ }
   if (!people.byId.size) { people = null; return false; }
   let ok = 0;
   for (const c of ids) { try { const v = await whereabouts(c); if (v) { people.apply(c, v); ok++; } } catch { /* this city stays an estimate */ } }
@@ -384,7 +390,8 @@ async function syncCity(city, at) {
 }
 // robots for the people outside: the city in view and the nearest to the camera first, up to ROBOT_CAP robots in all
 function syncRobots(moved = []) {
-  const keep = new Set(); for (const p of people.byId.values()) if (kindOf(p) === 'out') keep.add(p.id);
+  // (robots are a sample of the people outside: only those with a name, on a phone that loaded the first page only)
+  const keep = new Set(); for (const p of people.byId.values()) if (kindOf(p) === 'out' && p.name) keep.add(p.id);
   // someone who went in: their robot walks to the building and is gone; someone who came out leaves from it
   for (const a of agents.list.slice()) if (a.person && !keep.has(a.id)) {
     const p = people.byId.get(a.id);
@@ -408,17 +415,44 @@ function renderPeopleHud() {
   box.hidden = false; const est = people.real ? '' : ' (estimate)';
   // students: counted from the loaded citizens (the same data as the badges); the server's stats.students when
   // the list did not say
-  const stu = c.students || (Number.isFinite(st.state?.stats?.students) ? st.state.stats.students : 0);
-  $('#peopleCounts').textContent = `${c.total.toLocaleString('en-US')} citizens${stu ? ` (${stu.toLocaleString('en-US')} students)` : ''} · outside ${c.out.toLocaleString('en-US')} · at home ${c.home.toLocaleString('en-US')} · asleep ${c.asleep.toLocaleString('en-US')} · at work/school ${c.work.toLocaleString('en-US')} · held ${c.prison}${est}`;
+  // (with only the first page of names, the loaded count of students is a part: the server's figure then)
+  const srv = Number.isFinite(st.state?.stats?.students) ? st.state.stats.students : 0;
+  const stu = people.partial ? srv || c.students : c.students || srv;
+  // everyone on the map is a resident; with the server's split (owner, 16 Dec, #1459): citizens + newborns in training
+  const S = st.state?.stats || {}; const tr = Number.isFinite(Number(S.trainees)) && S.trainees != null ? Number(S.trainees) : null;
+  // (the full citizens are in the clock's corner; the HUD line stays one line: everyone, and how many are in training)
+  const who = tr != null ? `${c.total.toLocaleString('en-US')} residents (${tr.toLocaleString('en-US')} new students)`
+    : `${c.total.toLocaleString('en-US')} citizens${stu ? ` (${stu.toLocaleString('en-US')} students)` : ''}`;
+  $('#peopleCounts').textContent = `${who} · outside ${c.out.toLocaleString('en-US')} · at home ${c.home.toLocaleString('en-US')} · asleep ${c.asleep.toLocaleString('en-US')} · at work/school ${c.work.toLocaleString('en-US')} · held ${c.prison}${est}`;
   const drawn = agents.list.filter(a => a.person).length;
   $('#peopleCounts').title = `${drawn.toLocaleString('en-US')} of the ${c.out.toLocaleString('en-US')} outside are drawn as robots (nearest to the camera first)`;
 }
 function peopleSearchUi() {
   const q = $('#peopleQ'), out = $('#peopleHits');
-  q.addEventListener('input', () => {
-    const hits = people ? people.find(q.value) : [];
-    out.replaceChildren(...hits.map(p => h('li', { onclick: () => { out.replaceChildren(); q.value = ''; goPerson(p); } }, h('span', { class: 'em', text: emoji(p.mood || 'calm') }), h('b', { text: p.name }), h('small', { text: `${jobText(p)} · ${data.cities[p.city]?.name || p.city} · ${statusOf(p)}` }))));
+  const draw = hits => {
+    out.replaceChildren(...hits.map(p => h('li', { onclick: () => { out.replaceChildren(); q.value = ''; goPerson(p); } }, h('span', { class: 'em', text: emoji(p.mood || 'calm') }), h('b', { text: p.name || 'A citizen' }), h('small', { text: `${jobText(p)} · ${data.cities[p.city]?.name || p.city} · ${statusOf(p)}` }))));
     out.hidden = !hits.length;
+  };
+  // a phone has the first page of names only: a name it does not know is asked from the server (?q=, light list),
+  // once the typing pauses, and matched to the person the whereabouts already placed
+  let asked = 0;
+  q.addEventListener('input', () => {
+    const hits = people ? people.find(q.value) : []; draw(hits);
+    const s = q.value.trim(); if (!people?.partial || s.length < 2 || hits.length >= 8) return;
+    const my = ++asked;
+    setTimeout(async () => {
+      if (my !== asked) return;
+      try {
+        const r = await fetch(`/api/citizens?lite=1&size=8&q=${encodeURIComponent(s.slice(0, 40))}`); if (!r.ok || my !== asked) return;
+        const j = await r.json(); const more = [];
+        for (const x of Array.isArray(j?.citizens) ? j.citizens : []) {
+          const p = x && people.byId.get(x.id); if (!p || hits.includes(p) || more.includes(p)) continue;
+          if (p.stub) await people.fill(p, () => Promise.resolve(x)); // the light row names them
+          more.push(p);
+        }
+        if (my === asked && more.length) draw([...hits, ...more].slice(0, 8));
+      } catch { /* the local hits stay */ }
+    }, 350);
   });
   q.addEventListener('keydown', e => { if (e.key === 'Enter') { const p = people?.find(q.value, 1)[0]; if (p) { out.replaceChildren(); out.hidden = true; q.value = ''; goPerson(p); } } });
 }
@@ -439,7 +473,7 @@ function peopleTest() {
     const c = people?.counts; const res = performance.getEntriesByType('resource').filter(r => /\/api\/(citizens\?lite|whereabouts)/.test(r.name));
     const wire = res.reduce((n, r) => n + (r.transferSize || r.encodedBodySize || 0), 0);
     const drawn = agents.list.filter(a => a.person).length, visible = agents.list.filter(a => a.vs > 0).length;
-    out.textContent = `people test · ${people ? people.byId.size.toLocaleString('en-US') : 0} citizens loaded (${people?.real ? 'real whereabouts' : 'estimate'}) · outside ${c?.out ?? '-'}, home ${c?.home ?? '-'}, asleep ${c?.asleep ?? '-'}, work/school ${c?.work ?? '-'}, held ${c?.prison ?? '-'} · robots: ${drawn} citizens outside drawn, ${agents.list.length} robots in all, ${visible} on screen now · first download ${Math.round((people?.bytes || 0) / 1024)} KB raw, ${Math.round(wire / 1024)} KB over the wire (${res.length} requests) · ${fps.toFixed(0)} fps`;
+    out.textContent = `people test · ${people ? people.byId.size.toLocaleString('en-US') : 0} citizens loaded${people?.partial ? ` (names for ${people.named.toLocaleString('en-US')}: first page only)` : ''} (${people?.real ? 'real whereabouts' : 'estimate'}) · outside ${c?.out ?? '-'}, home ${c?.home ?? '-'}, asleep ${c?.asleep ?? '-'}, work/school ${c?.work ?? '-'}, held ${c?.prison ?? '-'} · robots: ${drawn} citizens outside drawn, ${agents.list.length} robots in all, ${visible} on screen now · first download ${Math.round((people?.bytes || 0) / 1024)} KB raw, ${Math.round(wire / 1024)} KB over the wire (${res.length} requests) · ${fps.toFixed(0)} fps`;
     // and a home's card, to see the residents list
     const home = data.buildings.find(b => HOUSING.has(b.type) && people?.residents(b).length > 3);
     if (home) { flyTo(home.x, home.z, 300, 600); showBuilding(home); }

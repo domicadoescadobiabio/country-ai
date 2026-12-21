@@ -24,15 +24,19 @@ export class People {
     this.data = data; this.agents = agents;
     this.byId = new Map(); this.inB = new Map(); // building idx -> people
     this.counts = null; this.byCity = {}; this.real = false; this.bytes = 0; this.at = 0;
+    this.partial = false; this.totals = {}; // partial: only the first page of names (a phone), see load()
   }
   // every citizen of every city, light (/api/citizens?lite=1, 2,000 a page): one request per city, more only if a
   // city has more than 2,000. The population grows every day (#1281/#1402), so the pages go on until the total, one
-  // after another per city, up to MAX_PAGES (100,000 citizens a city) so a wrong total can never loop for ever
-  async load(cityIds) {
-    const MAX_PAGES = 50;
+  // after another per city, up to MAX_PAGES (100,000 citizens a city) so a wrong total can never loop for ever.
+  // firstPageOnly (a phone, #1438: 50,000 citizens are ~2 MB of names): the first 2,000 names of each city only; the
+  // rest are still counted, from the whereabouts (apply() adds them without a name), and named when they are opened
+  // (size: names a page, 2,000; a self-test may ask fewer to see the phone's way on a small local republic)
+  async load(cityIds, { firstPageOnly = false, size = 2000 } = {}) {
+    const MAX_PAGES = firstPageOnly ? 1 : 50; size = Math.max(10, Math.min(2000, Math.round(Number(size) || 2000)));
     await Promise.all(cityIds.map(async c => {
       for (let page = 1; page <= MAX_PAGES; page++) {
-        const r = await fetch(`/api/citizens?lite=1&city=${encodeURIComponent(c)}&size=2000&page=${page}`);
+        const r = await fetch(`/api/citizens?lite=1&city=${encodeURIComponent(c)}&size=${size}&page=${page}`);
         if (!r.ok) break;
         const txt = await r.text(); this.bytes += txt.length;
         let j; try { j = JSON.parse(txt); } catch { break; }
@@ -42,10 +46,27 @@ export class People {
           this.byId.set(x.id, { id: x.id, name: x.name.slice(0, 40), city: typeof x.city === 'string' ? x.city : c, status: x.status, office: x.office || null, color: x.color,
             mood: MOODS[mood] ? mood : null, student: x.occupation === 'student' && !x.office, job: cleanJob(x.job), home: x.home && typeof x.home === 'object' ? x.home : null, goal: x.goal || null, where: null, act: null, at: null, b: null, h: null });
         }
-        const total = Number(j?.total) || 0; if (page * 2000 >= total) break;
+        const total = Number(j?.total) || 0; this.totals[c] = total;
+        if (page * size >= total) break;
+        if (page === MAX_PAGES) this.partial = true; // more people than names loaded
       }
     }));
     return this.byId.size;
+  }
+  // how many have a name loaded (the rest are counted from the whereabouts only)
+  get named() { let n = 0; for (const p of this.byId.values()) if (p.name) n++; return n; }
+  // a citizen known only from the whereabouts gets their name and card data from /api/citizens/:id (fetch: the
+  // page's own fetchCitizen, cached); every text is checked as in load()
+  async fill(p, fetchCitizen) {
+    if (!p?.stub) return p;
+    const x = await fetchCitizen(p.id).catch(() => null);
+    if (x && typeof x.name === 'string') {
+      const mood = typeof x.mood === 'object' ? x.mood?.label : x.mood;
+      Object.assign(p, { name: x.name.slice(0, 40), city: typeof x.city === 'string' ? x.city : p.city, status: x.status, office: x.office || null, color: x.color,
+        mood: MOODS[mood] ? mood : null, student: x.occupation === 'student' && !x.office, job: cleanJob(x.job), home: x.home && typeof x.home === 'object' ? x.home : null, goal: x.goal || null, stub: false });
+      p.h = null; // their real home now that the address is known
+    }
+    return p;
   }
   // the real home: the server's address laid on the map (agents.realHome), else a housing block by hash
   homeOf(p) {
@@ -80,7 +101,13 @@ export class People {
     const moved = []; const seen = new Set();
     for (const row of Array.isArray(view?.people) ? view.people : []) {
       if (!Array.isArray(row)) continue;
-      const p = this.byId.get(row[0]); if (!p) continue;
+      let p = this.byId.get(row[0]);
+      if (!p) {
+        // only the first page of names was loaded (a phone): the others are counted too, without a name until opened
+        if (!this.partial || typeof row[0] !== 'string' || !ID.test(row[0])) continue;
+        p = { id: row[0], name: null, stub: true, city, status: 'free', office: null, color: null, mood: null, student: false, job: null, home: null, goal: null, where: null, act: null, at: null, b: null, h: null };
+        this.byId.set(p.id, p);
+      }
       let where = typeof row[1] === 'string' ? row[1] : 'home'; const act = typeof row[2] === 'string' ? row[2].slice(0, 40) : null;
       if (where === 'unknown') where = 'home'; // not known: counted at home (asleep now arrives as itself)
       const was = p.b;
@@ -114,7 +141,7 @@ export class People {
   residents(b) { const out = []; for (const p of this.byId.values()) if (this.homeOf(p)?.b === b) out.push(p); return out; }
   find(q, n = 8) {
     const s = String(q || '').trim().toLowerCase(); if (s.length < 2) return [];
-    const out = []; for (const p of this.byId.values()) { if (p.name.toLowerCase().includes(s)) { out.push(p); if (out.length >= n) break; } }
+    const out = []; for (const p of this.byId.values()) { if (p.name && p.name.toLowerCase().includes(s)) { out.push(p); if (out.length >= n) break; } }
     return out;
   }
 }

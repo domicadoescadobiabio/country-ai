@@ -143,7 +143,9 @@ function start() {
   fetch('/api/map').then(r => (r.ok ? r.json() : null)).then(s => {
     if (!s) return;
     const seats = Object.values(s.seats || {}).reduce((n, ids) => n + (Array.isArray(ids) ? ids.length : 0), 0);
-    const by = s.population?.byStatus || {}; const people = Object.values(by).reduce((n, v) => n + (Number(v) || 0), 0);
+    // full citizens (owner, 16 Dec: a newborn still at the university is not a citizen yet); an older server: everyone
+    const by = s.population?.byStatus || {}; const all = Object.values(by).reduce((n, v) => n + (Number(v) || 0), 0);
+    const people = Number.isFinite(Number(s.population?.citizens)) && s.population.citizens != null ? Number(s.population.citizens) : all;
     const held = (Number(by.jailed) || 0) + (Number(by.detained) || 0);
     const set = (id, v) => { const el = $(id); if (el) el.textContent = Number(v).toLocaleString('en-US'); };
     set('#liveDay', s.day || 1); set('#livePeople', people || 10000); set('#liveSeats', seats); set('#liveHeld', held);
