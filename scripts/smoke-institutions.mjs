@@ -313,6 +313,11 @@ async function dutyChecks(check) {
     const empty = PLACE_TYPES.flatMap(t => CITIES.flatMap(c => [DAY, NIGHT].map(now => [t, c, now]))).filter(([t, c, now]) => !placeView(S, t, c, { now })?.occupants.length);
     check('duty: before any roster is filled, a stand-in keeps every building of every city open', empty.length === 0, empty.slice(0, 5).join(' '));
     cmd.postOfficials(S); cmd.fillDuty(ctx);
+    // #1439: a share of the empty posts per tick (40), the rest on the next ticks
+    const cityOf = () => new Set(Object.values(S.command.duty.posts).map(p => p.city));
+    const firstTick = Object.keys(S.command.duty.posts).length, firstCities = cityOf().size; let ticks = 1;
+    while (Object.keys(S.command.duty.posts).length < cmd.dutySlots(S).length && ticks < 30) { cmd.fillDuty(ctx); ticks++; }
+    check('duty: an empty roster is filled one city a tick, at most 40 posts, over a few ticks, not in one long step (#1439)', firstTick > 0 && firstTick <= 40 && firstCities === 1 && ticks >= 5 && ticks < 30 && Object.keys(S.command.duty.posts).length === cmd.dutySlots(S).length, `${firstTick} first in ${firstCities} city, ${ticks} ticks for ${cmd.dutySlots(S).length}`);
     // the first fill's decisions, kept apart: later blocks add their own (never read this list through `decisions`)
     const firstFill = decisions.slice();
     const posts = Object.values(S.command.duty.posts);

@@ -397,6 +397,10 @@ const D = (S: State) => { const cmd = C(S); cmd.duty ||= { posts: {}, hired: 0, 
 // a ministry's posts carry their portfolio as `unit`; placeKeys() in server.mjs (Negara box) reads it to place a
 // guard or clerk in their own ministry: keep the field name and the eight portfolio ids in step with them
 const unitsOf = (type: string) => (type === 'ministry' ? Object.keys(PORTFOLIO_FIELDS) : ['']);
+// the civil-post holders read at the start of a burst of filling, per state (see fillDuty)
+const civilBursts = new WeakMap<object, { day: number; ids: Set<string> }>();
+// empty posts filled per tick (env DUTY_FILL_PER_TICK, 1-500): the rest wait for the next tick, the view stands someone in
+const DUTY_FILL_PER_TICK = (() => { const v = Number(process.env.DUTY_FILL_PER_TICK); return Number.isFinite(v) && v >= 1 ? Math.min(500, Math.floor(v)) : 40; })();
 // every post the plan wants now: key "type|city|unit|post#|shift|n"
 export function dutySlots(S: State) {
   const out = [];
@@ -421,28 +425,53 @@ export function fillDuty(ctx: Ctx) {
     note(p.corps).dismissed.push({ id: p.id, name: a?.name || p.id, role: p.role, type: p.type, city: p.city, why: a && a.city !== p.city ? 'moved city' : unfitWhy(a) });
     delete d.posts[k];
   }
-  const vacant = slots.filter(s => !d.posts[s.key]);
+  // a share of the empty posts per tick (#1439): a new republic (or a mass dismissal) fills its ~250 posts over a few
+  // ticks instead of one long step that answers nobody (5.7 s at 50,000 citizens)
+  // One city a tick (at most DUTY_FILL_PER_TICK posts): a tick ranks one city's people (about 25 ms a kind of post at
+  // 50,000 citizens). Every tick that changes the posts also makes the people's civil roster rebuild (src/daily.ts,
+  // keyed on the duty posts, about 2 s at 50,000), so the posts go in a few large batches, not many small ones.
+  const empty = slots.filter(s => !d.posts[s.key]);
+  const vacant = empty.filter(s => s.city === empty[0]?.city).slice(0, DUTY_FILL_PER_TICK);
   if (vacant.length) {
     const holding = new Set(Object.values<any>(d.posts).map(p => p.id));
+    const cities = new Set(vacant.map(s => s.city));
     const byCity = new Map<string, Citizen[]>();
-    for (const a of S.citizens || []) if (canGuard(a)) (byCity.get(a.city) || byCity.set(a.city, []).get(a.city)).push(a);
+    for (const a of S.citizens || []) if (cities.has(a.city) && canGuard(a)) (byCity.get(a.city) || byCity.set(a.city, []).get(a.city)).push(a);
     const lvl = new Map<string, number>();
     const score = (a: Citizen, fields: string[]) => { let m = 0; for (const f of fields) { const k = `${a.id}|${f}`; let v = lvl.get(k); if (v == null) { v = fieldLevelOf(a, f); lvl.set(k, v); } if (v > m) m = v; } return m; };
-    for (const s of vacant) {
-      const all = byCity.get(s.city) || [];
-      // free hands first; a small town (or a test) lets a civil-post holder, then a second duty post, cover it
-      let pool = all.filter(a => !holding.has(a.id) && !civilPostOf(S, a));
-      if (!pool.length) pool = all.filter(a => !holding.has(a.id));
-      if (!pool.length) pool = all;
-      if (!pool.length) continue; // nobody fit in the city: the view stands someone in (see onDuty)
-      let best = pool[0], bs = -1, bh = 0;
-      for (const a of pool) { const v = score(a, s.post.fields), h = hashOf(`${s.key}|${a.id}`); if (v > bs || (v === bs && h < bh)) { best = a; bs = v; bh = h; } }
-      const by = authorityFor(S, s.post.corps);
-      d.posts[s.key] = { id: best.id, type: s.type, city: s.city, unit: s.unit || null, corps: s.post.corps, role: s.post.role, shift: s.shift, since: S.day, by: by?.id || 'state' };
-      holding.add(best.id);
-      note(s.post.corps).hired.push({ id: best.id, name: best.name, role: s.post.role, type: s.type, city: s.city, shift: s.shift, level: bs, by });
+    // the fit citizens of a city for a kind of post, best first: best level in the post's fields, then a fixed draw
+    // (hash of the fields, the city and the id); sorted once per city and kind, then taken from the top (#1439)
+    const orders = new Map<string, Citizen[]>();
+    const orderFor = (city: string, fields: string[]) => {
+      const k = `${city}|${fields.join(',')}`; let o = orders.get(k); if (o) return o;
+      o = (byCity.get(city) || []).map(a => ({ a, v: score(a, fields), h: hashOf(`${fields.join(',')}|${city}|${a.id}`) })).sort((x, y) => y.v - x.v || x.h - y.h).map(e => e.a);
+      orders.set(k, o); return o;
+    };
+    // who holds a people's civil post: read once at the start of a burst of filling (until a tick finds no empty
+    // post, or a new day) and kept for its later ticks. The people's roster (src/daily.ts) is keyed on the duty posts
+    // and rebuilds whenever they change (#1428: asked inside the loop, 57 s at 10,000; asked every tick of a burst,
+    // about 2 s a tick at 50,000): the roster of the start of the burst decides
+    let burst = civilBursts.get(S);
+    if (!burst || burst.day !== S.day) {
+      const ids = new Set<string>();
+      for (const a of S.citizens || []) if (canGuard(a) && civilPostOf(S, a)) ids.add(a.id);
+      burst = { day: S.day, ids }; civilBursts.set(S, burst);
     }
-  }
+    const civilIds = burst.ids;
+    const civil = (a: Citizen) => civilIds.has(a.id);
+    const hires: [string, any][] = [];
+    for (const s of vacant) {
+      const order = orderFor(s.city, s.post.fields);
+      if (!order.length) continue; // nobody fit in the city: the view stands someone in (see onDuty)
+      // free hands first; a small town (or a test) lets a civil-post holder, then a second duty post, cover it
+      const best = order.find(a => !holding.has(a.id) && !civil(a)) || order.find(a => !holding.has(a.id)) || order[0];
+      const by = authorityFor(S, s.post.corps);
+      hires.push([s.key, { id: best.id, type: s.type, city: s.city, unit: s.unit || null, corps: s.post.corps, role: s.post.role, shift: s.shift, since: S.day, by: by?.id || 'state' }]);
+      holding.add(best.id);
+      note(s.post.corps).hired.push({ id: best.id, name: best.name, role: s.post.role, type: s.type, city: s.city, shift: s.shift, level: score(best, s.post.fields), by });
+    }
+    for (const [k, p] of hires) d.posts[k] = p;
+  } else civilBursts.delete(S); // nothing to fill: the next burst reads the roster afresh
   // on the record: one decision per corps for what changed (who appointed whom, who was let go and why)
   for (const [corps, r] of Object.entries(out)) {
     if (!r.hired.length && !r.dismissed.length) continue;
