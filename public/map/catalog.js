@@ -143,7 +143,10 @@ export const MOODS = {
 };
 // Before the server sends moods: a guess from what the citizen is doing (only a look, never shown as a fact).
 export const ACT_MOOD = { work: 'calm', shop: 'happy', study: 'anxious', talk: 'excited', help: 'proud', volunteer: 'loved', apply: 'anxious', run: 'excited', job_hunt: 'anxious', voice: 'proud', rest: 'tired', poke: 'annoyed' };
-export const BOND_COLOR = { best_friend: '#22d3ee', friend: '#67e8f9', crush: '#f472b6', neighbour: '#a5b4fc', mentor: '#fbbf24', rival: '#f43f5e' };
+// (21 Dec, romance) partner: a warm pink, first in every list; crush: a softer pink of its own
+export const BOND_COLOR = { partner: '#ff5c93', best_friend: '#22d3ee', friend: '#67e8f9', crush: '#f9a8d4', neighbour: '#a5b4fc', mentor: '#fbbf24', rival: '#f43f5e' };
+// partner first, then crush, then the rest as the server ordered them
+export const bondOrder = list => list.map((b, i) => [b, b?.kind === 'partner' ? 0 : b?.kind === 'crush' ? 1 : 2, i]).sort((x, y) => x[1] - y[1] || x[2] - y[2]).map(x => x[0]);
 
 // Which buildings a citizen walks to for each daily action.
 export const ACT_DEST = {

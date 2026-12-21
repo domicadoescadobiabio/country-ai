@@ -3,9 +3,9 @@
 // citizen walking to the place that matches their action. Each robot wears its mood: the visor and the antenna
 // light glow in the mood's colour, and a poke makes it jump.
 import * as THREE from '../vendor/three/three.module.js';
-import { ACT_DEST, ACT_COLOR, MOODS, ACT_MOOD } from './catalog.js';
-import { PITCH, BLOCK, hash, rng } from './gen.js';
-import { Routes } from './routes.js';
+import { ACT_DEST, ACT_COLOR, MOODS, ACT_MOOD } from './catalog.js?v=2';
+import { PITCH, BLOCK, hash, rng } from './gen.js?v=2';
+import { Routes } from './routes.js?v=2';
 
 const SPEED = 46; // metres per second on screen (time-lapse)
 const tmp = new THREE.Object3D(); const col = new THREE.Color(); const m4 = new THREE.Matrix4(); const pv = new THREE.Vector3();

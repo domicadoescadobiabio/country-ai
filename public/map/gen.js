@@ -1,7 +1,7 @@
 // Seeded city generator. Pure data: no three.js here, so it can be tested in Node.
 // Output: buildings (clickable records), parts (primitive shapes to draw), grounds (flat patches),
 // and per-city grids that agents walk on. 1 unit = 1 metre.
-import { TYPES, CITY_PLAN, REP } from './catalog.js';
+import { TYPES, CITY_PLAN, REP } from './catalog.js?v=2';
 
 export const PITCH = 80;      // block + road
 export const BLOCK = 62;      // usable block width

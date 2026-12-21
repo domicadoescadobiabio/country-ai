@@ -25,6 +25,8 @@ const cit = id => st.citizens.find(a => a.id === id) || st.found?.[id];
 // a university student (server field occupation: 'student' | 'official' | 'citizen'): they study and do not work
 const isStudent = a => !!a && a.occupation === 'student' && !a.office;
 const role = id => st.config.roles.find(r => r.id === id);
+// bond kinds as words (21 Dec: partner and crush join the friends, neighbours, mentors and rivals)
+const BOND_WORD = { partner: '❤ partner', crush: 'crush', best_friend: 'best friend', friend: 'friend', neighbour: 'neighbour', mentor: 'mentor', rival: 'rival' };
 // everyone's job (owner, 16 Nov): the office title for officials, "University student · <major>", "Looking for work"...
 const jobOf = a => jobLine(a, a?.office ? role(a.office)?.title : null) || (a?.office ? role(a.office)?.title : 'citizen');
 const time = ts => fmtTime(ts, { seconds: true });
@@ -132,11 +134,43 @@ function renderChannels() {
   $('#chDesc').textContent = c?.desc || '';
   $('#composer').hidden = !(st.ch === 'streets' && st.config.allowGuest);
 }
+// Relationships in numbers (daily.romance, owner 21 Dec): couples now, confessions made, the answers, breakups. Before
+// the first confession it says so (never NaN, never a bare 0%); every number is checked first
+function relationshipsCard(r) {
+  const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+  const c = r && typeof r.confess === 'object' ? r.confess : {}; const made = n(c.made), yes = n(c.yes), no = n(c.no), none = n(c.expired);
+  const couples = n(r?.couples?.now), breakups = n(r?.breakups);
+  const card = h('div', { class: 'card' }, h('h4', { text: 'Relationships' }));
+  if (!made && !couples) { card.append(h('p', { text: 'No confessions yet.' })); return card; }
+  const answered = yes + no;
+  card.append(kv([['Couples now', couples.toLocaleString('en')], ['Confessions made', made.toLocaleString('en')],
+    ['Answers', `${yes.toLocaleString('en')} yes · ${no.toLocaleString('en')} no · ${none.toLocaleString('en')} no answer${answered ? ` (${Math.round(yes / answered * 100)}% said yes)` : ''}`],
+    ['Breakups', breakups.toLocaleString('en')]]));
+  return card;
+}
+// romance lines from the state in #life (owner, 21 Dec): a heart for a new couple, a quiet icon for a kind refusal and
+// for a parting, nothing mocking
+const LOVE_ICON = { couple: '❤', refusal: '🤍', breakup: '🕊' };
+const LOVE_WORD = { couple: 'new couple', refusal: 'said no kindly', breakup: 'parted ways' };
+// the line's text with each named person clickable to their profile (ids: [a, b]); a name not found in the text is
+// added after it, so both can always be opened
+function linkedText(text, ids) {
+  const s = String(text || ''); const people = ids.map(id => ({ id, name: cit(id)?.name || null }));
+  const out = []; let at = 0;
+  const hits = people.map(p => ({ p, i: p.name ? s.indexOf(p.name) : -1 })).filter(x => x.i >= 0).sort((x, y) => x.i - y.i);
+  for (const { p, i } of hits) { if (i < at) continue; out.push(s.slice(at, i), h('b', { class: 'link', text: p.name, onclick: () => openCitizen(p.id) })); at = i + p.name.length; }
+  out.push(s.slice(at));
+  const missing = people.filter(p => !hits.some(x => x.p === p));
+  if (missing.length) out.push(' ', ...missing.map(p => h('b', { class: 'link who', text: `${p.name || p.id.replace(/-\d+$/, '').split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')} ›`, onclick: () => openCitizen(p.id) })));
+  return out;
+}
 function msgEl(m) {
   const a = cit(m.agentId);
   const isState = m.agentId === 'state', isVisitor = m.agentId === 'visitor';
   const name = isState ? 'THE REPUBLIC' : isVisitor ? 'Visitor (human)' : a?.name || m.agentId;
-  const letter = isState ? '★' : isVisitor ? '?' : name[0];
+  const love = isState && Object.hasOwn(LOVE_ICON, m.kind) ? m.kind : null;
+  const ids = Array.isArray(m.ids) ? m.ids.filter(x => typeof x === 'string' && /^[a-z0-9-]{1,40}$/.test(x)).slice(0, 2) : [];
+  const letter = love ? LOVE_ICON[love] : isState ? '★' : isVisitor ? '?' : name[0];
   const badges = [];
   if (a?.office) badges.push(h('span', { class: 'badge office', text: role(a.office)?.title || a.office }));
   if (a?.status === 'jailed') badges.push(h('span', { class: 'badge bad', text: 'jailed' }));
@@ -145,11 +179,12 @@ function msgEl(m) {
   if (m.ch === 'cityhall' && m.kind === 'order') badges.push(h('span', { class: 'badge ok', text: 'city policy' }));
   if (m.ch === 'cityhall' && m.kind === 'veto') badges.push(h('span', { class: 'badge bad', text: 'turned down' }));
   if (m.engine && m.engine !== 'offline' && !String(m.engine).startsWith('offline')) badges.push(h('span', { class: 'badge violet', text: String(m.engine).replace(/^(claude|openrouter):/, '') }));
-  return h('div', { class: `msg ${isState ? 'state' : ''} ${isVisitor ? 'visitor' : ''} k-${m.kind || ''}` },
+  if (love) badges.push(h('span', { class: `badge love-${love}`, text: LOVE_WORD[love] }));
+  return h('div', { class: `msg ${isState ? 'state' : ''} ${isVisitor ? 'visitor' : ''} k-${m.kind || ''}${love ? ' love' : ''}` },
     h('div', { class: 'av', color: a?.color, text: letter }),
     h('div', {},
       h('div', { class: 'msg-head' }, h('span', { class: 'msg-name', text: name, onclick: () => a && openCitizen(a.id) }), badges, h('span', { class: 'msg-time', text: `day ${m.day} · ${time(m.ts)}` })),
-      h('div', { class: 'msg-text', text: m.text })));
+      love && ids.length ? h('div', { class: 'msg-text' }, ...linkedText(m.text, ids)) : h('div', { class: 'msg-text', text: m.text })));
 }
 const TYPE_LABEL = { order: 'executive order', vote: 'vote', sign: 'signs bill', veto: 'veto', arrest: 'arrest', audit: 'code audit', investigate: 'investigation', block: 'blocked at border', admit: 'visa granted', pass: 'let through', recall: 'recall', election: 'election result', ruling: 'court ruling', audit: 'audit report', nominate: 'shortlist ballot', appoint: 'appointment', reject: 'list rejected', merit: 'merit board', promote: 'promotions', amendment: 'amendment' };
 function decisionEl(d) {
@@ -301,14 +336,14 @@ async function loadBench() {
 // fetches them: through /api/state?parts= when the server announces it (config.stateParts), otherwise the whole
 // /api/state, but at most once a minute (the Academy tab: every 5 minutes) and only while that tab is open.
 const TAB_PARTS = { academy: ['training', 'gov'], offices: ['applications', 'command', 'cities'], elections: ['elections'], court: ['court', 'audit'], laws: ['bills', 'laws'],
-  police: ['police', 'underworld', 'daily'], border: ['military'], school: ['school', 'bench'], treasury: ['orders'], policies: ['policies'], aspirations: ['aspirations'] };
+  police: ['police', 'underworld', 'daily'], border: ['military'], school: ['school', 'bench'], treasury: ['orders'], policies: ['policies'], aspirations: ['aspirations'], citizens: ['daily'] }; // citizens: daily.romance
 const TAB_EVERY = { academy: 300000 };
 const seenAt = {}; let lastFull = 0;
 const markSeen = d => { const now = Date.now(); for (const k of Object.keys(d || {})) seenAt[k] = now; };
 async function refreshTab() {
   if (document.hidden) return;
   if (st.tab === 'citizen') return loadCitizen(st.citizen || (cit((st.seats.president || [])[0]) || st.citizens[0])?.id);
-  if (st.tab === 'citizens') return st.cres ? searchCitizens() : undefined;
+  if (st.tab === 'citizens' && st.cres) searchCitizens(); // (and below: its 'daily' part, for the Relationships numbers)
   if (st.tab === 'policies') loadPolicies();
   if (st.tab === 'aspirations') loadAspirations();
   if (st.tab === 'school') loadBench();
@@ -383,6 +418,17 @@ const PANELS = {
         h('div', { class: 'bar' }, h('i', { style: `width:${g.status === 'done' ? 100 : Math.round(p * 100)}%` })),
         h('p', { text: `${state}${g.since != null ? ` · chosen on day ${g.since}` : ''}` }),
         g.why ? h('p', { class: 'lesson', text: `"${g.why}"` }) : null));
+    }
+    // the people close to them (/api/citizens/:id bonds: {id, name, kind, w, mood}), a partner first with a heart, a crush
+    // in its own softer look (owner, 21 Dec); an older server or citizen without bonds shows nothing here
+    const bonds = (Array.isArray(a.bonds) ? a.bonds : []).filter(b => b && typeof b === 'object' && /^[a-z0-9-]{1,40}$/.test(String(b.id)));
+    if (bonds.length) {
+      const rank = k => (k === 'partner' ? 0 : k === 'crush' ? 1 : 2);
+      const sorted = bonds.map((b, i) => [b, i]).sort((x, y) => rank(x[0].kind) - rank(y[0].kind) || x[1] - y[1]).map(x => x[0]).slice(0, 10);
+      out.push(h('div', { class: 'card' }, h('h4', { text: 'Close to' }), ...sorted.map(b => h('div', { class: `list-row bond b-${/^[a-z_]{1,20}$/.test(String(b.kind)) ? b.kind : 'friend'}` },
+        h('b', { class: 'link', text: String(b.name || b.id).slice(0, 40), onclick: () => openCitizen(b.id) }),
+        h('span', { class: 'bond-kind', text: BOND_WORD[b.kind] || String(b.kind || 'friend').replace(/_/g, ' ').slice(0, 20) }),
+        b.mood ? h('small', { text: ` · feels ${String(b.mood).slice(0, 20)}` }) : null))));
     }
     // what an official learned from their report cards, and the policy ideas a citizen put forward (ticket #775;
     // /api/citizens/:id, the last 5 of each)
@@ -486,7 +532,7 @@ const PANELS = {
       h('button', { type: 'button', text: 'next ›', disabled: res.page * res.size >= res.total, onclick: () => { st.cq.page++; searchCitizens(); } })) : h('p', { text: 'Loading…' });
     if (!res) searchCitizens();
     const notable = st.citizens.filter(a => a.office).sort((x, y) => x.office.localeCompare(y.office));
-    return [summary, h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
+    return [summary, ...(st.daily?.romance ? [relationshipsCard(st.daily.romance)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
       h('div', { class: 'card' }, h('h4', { text: `Office holders (${notable.length})` }), h('div', { class: 'citizens-list' }, notable.map(row)))];
   },
   me() {
@@ -1038,7 +1084,25 @@ async function load() {
   // shareable tab links: /#treasury opens the Treasury tab
   const want = location.hash.slice(1);
   if (TABS.some(([id, , show]) => id === want && show())) st.tab = want;
+  if (new URLSearchParams(location.search).get('selftest') === 'love') loveTest();
   renderAll();
+}
+// ?selftest=love: made-up romance (marked as tests) to see the #life lines, a profile with a partner and a crush, and
+// the Relationships numbers before the republic has any; with #citizen the test profile opens. Nothing is sent anywhere
+function loveTest() {
+  const [x, y, z] = (st.citizens || []).filter(a => a && a.id && a.name).slice(0, 3);
+  if (!x || !y) return;
+  const now = Date.now(), day = st.day || 1;
+  const lines = [['couple', `${x.name} and ${y.name} are now a couple. (test)`, [x.id, y.id]], ['refusal', `${y.name} kindly turned down ${(z || x).name}'s feelings. They remain friends. (test)`, [(z || x).id, y.id]],
+    ['breakup', `Someone and ${x.name} have gone their separate ways. (test)`, ['test-someone-1', x.id]]];
+  st.feed.life = [...(st.feed.life || []), ...lines.map(([kind, text, ids], i) => ({ id: `test-love-${i}`, ch: 'life', agentId: 'state', kind, act: kind, official: false, ids, text, day, ts: now - (3 - i) * 60000 }))];
+  st.ch = 'life';
+  st.daily = { ...(st.daily || {}), romance: { confess: { made: 12, yes: 7, no: 3, expired: 2 }, couples: { now: 6, formed: 7, ended: 1 }, breakups: 1 } };
+  // a made-up profile (its id is not on the server, so opening it keeps it as it is): the partner is listed last
+  const t = { id: 'test-lovebird', name: '(test) Lovebird', bio: 'A test profile with a partner and a crush.', status: 'free', city: x.city, wallet: 500, origin: 'test', color: '#f472b6',
+    bonds: [{ id: (z || y).id, name: (z || y).name, kind: 'friend', w: 0.4, mood: 'calm' }, { id: x.id, name: x.name, kind: 'crush', w: 0.5, mood: 'happy' }, { id: y.id, name: y.name, kind: 'partner', w: 0.9, mood: 'loved' }] };
+  st.citizens = [...(st.citizens || []).filter(a => a.id !== t.id), t];
+  if (location.hash === '#citizen') st.citizen = t.id;
 }
 // the breaking-news TV sits under the header's day and citizens figures, right-aligned to them, below the ticker
 const news = newsTicker($('#newsTicker'), { cityName: id => cityName(id), tv: { anchor: '#stats', avoid: ['header.top', '#newsTicker', '#cabar'] } });

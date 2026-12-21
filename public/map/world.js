@@ -2,7 +2,7 @@
 // shapes): five floating districts, dark towers with neon windows, glowing streets, sky-bridges, holograms over
 // the landmarks and flying traffic. Anything brighter than 1.0 glows through the bloom pass in main.js.
 import * as THREE from '../vendor/three/three.module.js';
-import { PITCH, BLOCK, hash } from './gen.js';
+import { PITCH, BLOCK, hash } from './gen.js?v=2';
 
 function gableGeometry() {
   // unit prism: base 1 x 1 at y=0, ridge along x at y=1

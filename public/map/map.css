@@ -136,6 +136,10 @@ button, input { font: inherit; }
 .info ul.bonds li .em { font-size: 16px; }
 .info ul.bonds li b { flex: 1; font-weight: 600; }
 .info ul.bonds li .kind { color: var(--c); font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: 0.06em; text-shadow: 0 0 8px var(--c); }
+/* (21 Dec, romance) a partner: a warm pink row; a crush: a softer dashed one */
+.info ul.bonds li.b-partner { border-color: rgba(255, 92, 147, 0.55); background: rgba(255, 92, 147, 0.12); }
+.info ul.bonds li.b-crush { border: 1px dashed rgba(249, 168, 212, 0.45); background: rgba(249, 168, 212, 0.05); }
+.info ul.bonds li.b-crush .kind { text-transform: none; font-style: italic; letter-spacing: 0.02em; }
 
 /* speech bubble over a poked robot */
 .lbl.bubble { white-space: normal; max-width: 230px; font: 700 12.5px/1.3 var(--font); color: #1a0b33; background: #fff; border: 0; border-radius: 14px; padding: 7px 11px;

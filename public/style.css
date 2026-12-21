@@ -302,3 +302,17 @@ dialog::backdrop { background: rgba(5, 3, 15, .7); backdrop-filter: blur(4px); }
 .asp-filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .asp.asp-expired { opacity: .65; }
 .card.flash { box-shadow: 0 0 0 2px var(--gold), 0 0 18px rgba(34, 211, 238, .45); transition: box-shadow .3s; }
+
+/* romance (owner, 21 Dec): bonds on the profile, and the #life lines. Partner: a warm pink; crush: softer, its own */
+.list-row.bond { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.bond-kind { font: 600 10.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.list-row.b-partner { border-left: 3px solid #ff5c93; padding-left: 8px; background: rgba(255, 92, 147, .08); border-radius: 0 6px 6px 0; }
+.list-row.b-partner .bond-kind { color: #ff5c93; text-shadow: 0 0 8px rgba(255, 92, 147, .5); }
+.list-row.b-crush { border-left: 3px dashed rgba(249, 168, 212, .6); padding-left: 8px; }
+.list-row.b-crush .bond-kind { color: #f9a8d4; text-transform: none; font-style: italic; letter-spacing: .02em; }
+.msg.love .av { background: rgba(255, 92, 147, .14); color: #ff5c93; box-shadow: none; }
+.msg.love.k-refusal .av, .msg.love.k-breakup .av { background: rgba(167, 139, 250, .12); color: var(--muted); }
+.msg.love .msg-text { color: #e9e3ff; }
+.badge.love-couple { color: #ff5c93; border-color: rgba(255, 92, 147, .5); }
+.badge.love-refusal, .badge.love-breakup { color: var(--muted); border-color: var(--line2); }
+.link.who { margin-left: 4px; }

@@ -8,7 +8,7 @@ import { EffectComposer } from './vendor/three/EffectComposer.js';
 import { RenderPass } from './vendor/three/RenderPass.js';
 import { UnrealBloomPass } from './vendor/three/UnrealBloomPass.js';
 import { OutputPass } from './vendor/three/OutputPass.js';
-import { generateCountry } from './map/gen.js';
+import { generateCountry } from './map/gen.js?v=2';
 import { buildWorld, buildLife, night, clock } from './map/world.js';
 import { Agents } from './map/agents.js';
 

@@ -10,7 +10,7 @@ import { EffectComposer } from '../vendor/three/EffectComposer.js';
 import { RenderPass } from '../vendor/three/RenderPass.js';
 import { UnrealBloomPass } from '../vendor/three/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/three/OutputPass.js';
-import { MOODS } from './catalog.js';
+import { MOODS } from './catalog.js?v=2';
 import { fmtTime } from '../clock.js'; // the republic's clock (ET)
 
 const MAX_BOTS = 60;

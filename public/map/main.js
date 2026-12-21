@@ -5,12 +5,12 @@ import { EffectComposer } from '../vendor/three/EffectComposer.js';
 import { RenderPass } from '../vendor/three/RenderPass.js';
 import { UnrealBloomPass } from '../vendor/three/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/three/OutputPass.js';
-import { generateCountry, hash, PITCH } from './gen.js';
-import { buildWorld, buildLife, pick, night, clock, buildCoverage, COVERAGE } from './world.js';
-import { Agents, moodOf } from './agents.js';
-import { People, HOUSING, kindOf } from './people.js';
+import { generateCountry, hash, PITCH } from './gen.js?v=2';
+import { buildWorld, buildLife, pick, night, clock, buildCoverage, COVERAGE } from './world.js?v=2';
+import { Agents, moodOf } from './agents.js?v=2';
+import { People, HOUSING, kindOf } from './people.js?v=2';
 import { Scenes, SCENE_COLOR } from './scenes.js';
-import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR } from './catalog.js';
+import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR, bondOrder } from './catalog.js?v=2';
 import { setClock, fmtTime, hourOf, clockDetail } from '../clock.js'; // every time on the map is the republic's (ET)
 import { jobLine, workingLine, actLabel } from '../jobs.js?v=4'; // everyone's job (citizen.job), act labels
 import { newsTicker, TEST_NEWS, testBreaking } from '../news.js?v=4'; // Republic News, running in the people HUD; breaking news on TV
@@ -616,7 +616,7 @@ async function enterBuilding(b, push = true) {
   if (entering || inside || !INSIDE.has(b.type)) return; entering = true;
   const box = $('#enter'); $('#enterTitle').textContent = `Entering ${b.name}`; box.hidden = false; enterStep(8, 'Opening the doors…');
   try {
-    insideMod ||= await import('./interior.js?v=7'); enterStep(40, 'Reading who is inside…');
+    insideMod ||= await import('./interior.js?v=8'); enterStep(40, 'Reading who is inside…');
     const place = await placeFor(b.type, b); enterStep(75, 'Furnishing the room…');
     await new Promise(r => setTimeout(r, 30));
     renderer.setAnimationLoop(null); controls.enabled = false; // the map pauses where it is (and ignores drags)
@@ -668,7 +668,7 @@ async function pokeById(id) {
 const isReal = a => !!(a && a.name && !a.scene && !String(a.id).includes('#'));
 const moodLabel = a => moodOf(a);
 const emoji = label => (MOODS[label] || MOODS.calm)[0];
-const KIND = { best_friend: 'best friend', friend: 'friend', crush: 'crush', neighbour: 'neighbour', mentor: 'mentor', rival: 'rival' };
+const KIND = { partner: '❤ partner', best_friend: 'best friend', friend: 'friend', crush: 'crush', neighbour: 'neighbour', mentor: 'mentor', rival: 'rival' };
 // a robot face drawn with CSS: shell colour, glowing visor in the mood's colour, a blinking antenna
 function avatar(a, big) {
   const label = moodLabel(a); const [em, glow] = MOODS[label] || MOODS.calm;
@@ -762,7 +762,7 @@ async function loadBonds(a) {
   arcList = [];
   const rec = await fetchCitizen(a.id); if (st.agent !== a || !rec) return;
   if (rec.mood?.label && MOODS[rec.mood.label]) a.mood = rec.mood.label;
-  const bonds = Array.isArray(rec.bonds) ? rec.bonds.slice(0, 8) : [];
+  const bonds = Array.isArray(rec.bonds) ? bondOrder(rec.bonds.filter(b => b && typeof b === 'object')).slice(0, 8) : []; // a partner always gets an arc
   for (const b of bonds) {
     if (!b?.id) continue;
     const other = (await fetchCitizen(b.id)) || {};
@@ -843,8 +843,9 @@ function showAgent(a, keepBonds) {
     body.append(h('h4', { text: 'Feelings for others' }));
     if (!bonds) body.append(h('p', { class: 'note', text: rec === undefined || rec === null ? 'Reading their heart…' : 'No close bonds yet.' }));
     else if (!bonds.length) body.append(h('p', { class: 'note', text: 'No close bonds yet.' }));
-    else body.append(h('ul', { class: 'bonds' }, bonds.slice(0, 8).map(b => h('li', { onclick: () => { const o = agents.byId.get(b.id); if (o) { flyTo(o.x, o.z, 260, 900); showAgent(o); } } },
-      h('span', { class: 'em', text: emoji(b.mood) }), h('b', { text: b.name || pretty(b.id) }), h('span', { class: 'kind', color: BOND_COLOR[b.kind] || '#67e8f9', text: KIND[b.kind] || b.kind })))));
+    // (21 Dec) a partner first, with a heart and a warm pink row; a crush in its own softer look
+    else body.append(h('ul', { class: 'bonds' }, bondOrder(bonds.filter(b => b && typeof b === 'object')).slice(0, 8).map(b => h('li', { class: b.kind === 'partner' ? 'b-partner' : b.kind === 'crush' ? 'b-crush' : null, onclick: () => { const o = agents.byId.get(b.id); if (o) { flyTo(o.x, o.z, 260, 900); showAgent(o); } } },
+      h('span', { class: 'em', text: emoji(b.mood) }), h('b', { text: b.name || pretty(b.id) }), h('span', { class: 'kind', color: BOND_COLOR[b.kind] || '#67e8f9', text: KIND[b.kind] || String(b.kind || 'friend').replace(/_/g, ' ').slice(0, 20) })))));
   }
   if (a.thought) {
     body.append(h('h4', { text: `Thought · ${fmtTime(a.thought.ts)}` }), h('p', { class: 'quote', text: a.thought.note || a.thought.line || a.thought.act }));
@@ -966,6 +967,17 @@ function routesTest() {
     follow();
   }
   return out.textContent;
+}
+// ?selftest=love: one citizen's card with a partner (listed last, to see it come first), a friend and a crush, made up
+// and marked as a test; their arcs show the partner's warm pink and the crush's softer one
+async function loveTest(tries = 0) {
+  const a = agents.list.find(x => x.name && !x.scene && isReal(x));
+  const others = people ? [...people.byId.values()].filter(q => q.name && q.id !== a?.id).slice(0, 3) : [];
+  if (!a || others.length < 3) { if (tries < 30) setTimeout(() => loveTest(tries + 1), 500); return; } // the citizens are still coming
+  const [f, c, p] = others; const rec = (await fetchCitizen(a.id)) || { name: a.name };
+  recs.set(a.id, { ...rec, bonds: [{ id: f.id, name: f.name, kind: 'friend', w: 0.4, mood: 'calm' }, { id: c.id, name: `${c.name} (test)`, kind: 'crush', w: 0.5, mood: 'happy' }, { id: p.id, name: `${p.name} (test)`, kind: 'partner', w: 0.9, mood: 'loved' }] });
+  flyTo(a.x, a.z, 420, 600); select(a); showAgent(a); await loadBonds(a);
+  $('#info ul.bonds')?.scrollIntoView({ block: 'start' }); // the bonds in view, for the picture
 }
 function rngT(seed) { let s = seed >>> 0; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 // /map.html?at=police_hq&selftest=layout: once the citizens are in, is anything drawn over the open info panel?
@@ -1340,6 +1352,7 @@ async function boot() {
   if (qs.get('selftest') === 'layout') layoutTest();
   if (qs.get('selftest') === 'places') placesTest();
   if (qs.get('selftest') === 'routes') setTimeout(routesTest, 1500); // after the robots have started walking
+  if (qs.get('selftest') === 'love') setTimeout(loveTest, 1500);
   $('#lyShadows').checked = false; setShadows(false);
   $('#lyShadows').addEventListener('change', e => setShadows(e.target.checked));
   $('#lyAgents').addEventListener('change', e => { agents.visible = e.target.checked; });

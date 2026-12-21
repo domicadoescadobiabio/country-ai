@@ -3,7 +3,7 @@
 // bridge between districts. Inside a district: along the street grid (corners between blocks), never across the river
 // except on its bridges. Between districts: to the nearest bridge, across it (the shortest chain of bridges, through the
 // capital if need be), then along the streets of the next district. Pure data, no three.js: testable on its own.
-import { PITCH } from './gen.js';
+import { PITCH } from './gen.js?v=2';
 
 const HALF = PITCH / 2 + 0.25; // a block cell with its street asphalt (world.js draws PITCH + 0.5)
 

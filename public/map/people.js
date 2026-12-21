@@ -2,8 +2,8 @@
 // a Map of people with their real home (a housing building), where they are now (GET /api/whereabouts?city=) and the
 // building that means; those outside become robots (a limited number, nearest the camera first), everyone else is
 // counted on the card of the building they are in. Names come from the server and are only ever set as text.
-import { hash } from './gen.js';
-import { MOODS } from './catalog.js';
+import { hash } from './gen.js?v=2';
+import { MOODS } from './catalog.js?v=2';
 import { cleanJob } from '../jobs.js?v=4';
 
 export const HOUSING = new Set(['houses', 'rowhouses', 'apartments', 'public_housing', 'kampung', 'villas']);
