@@ -589,6 +589,31 @@ for (const phase of ['night', 'day']) {
   W.command = { duty: { posts: { 'guard-1': { id: doctor, type: 'police_station' } } } };
   const stillEmpty = STAFFED_PLACES.flatMap(t => CITIES.filter(c => !staffOnDuty(W, t, c.id).length).map(c => `${t}@${c.id}`));
   check('a citizen with a government duty post holds no civil post, and every building is still staffed', !workplaceOf(W, doctor) && !STAFFED_PLACES.some(t => staffOnDuty(W, t, city0).some(o => o.id === doctor)) && !stillEmpty.length, stillEmpty.join(','));
+  // ticket #1440: the roster asks "holds a duty post?" from one Set built per pass, not by going through every duty
+  // post for each citizen: 400 duty posts over 10,000 citizens, worked out again from scratch, stays quick
+  {
+    const big = [];
+    for (const c of CITIES) for (let i = 0; i < 2000; i++) big.push({ id: `d-${c.id}-${i}`, name: `D ${c.id} ${i}`, city: c.id, status: 'free', wallet: 300, traits, bio: `${JOBS[i % JOBS.length]} in ${c.name}.`, diary: [], practice: {}, quals: {}, record: [], lessons: {}, joinedDay: 0, training: [] });
+    const holders = big.filter((_, i) => i % 25 === 0); // 400 duty posts
+    const B = { ...W, citizens: big, command: { duty: { posts: Object.fromEntries(holders.map((a, i) => [`post-${i}`, { id: a.id, type: 'police_station', shift: i % 2 ? 'night' : 'day' }])) } } };
+    _resetStaff(); const t0 = Date.now(); workplaceOf(B, big[1].id); const took = Date.now() - t0;
+    console.log(`  (roster with ${holders.length} duty posts over ${big.length} citizens: ${took} ms)`);
+    check('ticket #1440: the roster with 400 duty posts over 10,000 citizens is quick (one Set of duty holders, under 1.5 s) and no duty holder gets a civil post', holders.length === 400 && took < 1500 && holders.every(a => !workplaceOf(B, a.id)) && big.some(a => workplaceOf(B, a.id)), `${took} ms`);
+    // ticket #1476: the duty posts change during the day (here: 30 civil post-holders are called to duty). The roster
+    // is not built again: those 30 leave their civil posts, each post goes to the next free citizen for it
+    const postHolders = big.filter(a => workplaceOf(B, a.id)).slice(0, 30);
+    const before = new Map(postHolders.map(a => { const p = workplaceOf(B, a.id); return [a.id, { type: p.type, role: p.role, shift: p.shift, city: p.city }]; }));
+    const allPosts = () => CITIES.flatMap(c => STAFFED_PLACES.flatMap(t => [...(staffOnDuty(B, t, c.id, Date.now() - 1) || [])]));
+    const countBefore = big.filter(a => workplaceOf(B, a.id)).length;
+    for (const [i, a] of postHolders.entries()) B.command.duty.posts[`late-${i}`] = { id: a.id, type: 'police_station', shift: 'day' };
+    const t1 = Date.now(); workplaceOf(B, big[1].id); const patchMs = Date.now() - t1;
+    console.log(`  (30 citizens called to duty: roster patched in ${patchMs} ms, full build ${took} ms)`);
+    const after = big.filter(a => workplaceOf(B, a.id));
+    const takers = after.filter(a => !before.has(a.id) && [...before.values()].some(b => { const p = workplaceOf(B, a.id); return p.type === b.type && p.role === b.role && p.shift === b.shift && p.city === b.city; }));
+    check('ticket #1476: when only the duty posts change, the roster is patched, not built again (under 100 ms): the 30 leave their civil posts and each post goes to a free citizen of the same city, same post', patchMs < 100 && postHolders.every(a => !workplaceOf(B, a.id)) && after.length === countBefore && takers.length >= 30 && takers.every(a => !B.command.duty.posts[a.id]), JSON.stringify({ patchMs, before: countBefore, after: after.length, takers: takers.length }));
+    check('ticket #1476: after the patch every staffed building still has someone on duty and nobody on a duty post is shown in a civil building', allPosts().length > 0 && CITIES.every(c => STAFFED_PLACES.every(t => staffOnDuty(B, t, c.id).length > 0)) && !CITIES.some(c => STAFFED_PLACES.some(t => staffOnDuty(B, t, c.id).some(o => postHolders.some(h => h.id === o.id)))));
+    _resetStaff();
+  }
   delete W.command;
   check('every post in the plan has a role and day or night places', Object.values(STAFF_PLAN).every(list => list.length && list.every(p => p.role && (p.day > 0 || p.night > 0)) && list.some(p => p.day > 0) && list.some(p => p.night > 0)));
   _resetStaff(); _resetNow();

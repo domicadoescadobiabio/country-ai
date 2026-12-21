@@ -263,6 +263,30 @@ export async function mischiefChecks(check) {
   check('the Audit Office uncovers a hidden wrong and it costs reputation', found.length === 1 && A.underworld.mischief.uncovered === 1 && uw.reputationOf(A.citizens[0]) < 0.7, JSON.stringify(A.underworld.mischief));
   check('no paid model call anywhere in mischief', paid === 0, String(paid));
   _resetFeelingsCaches(); uw._resetMischiefCache();
+
+  // ticket #1443: the underworld's tick never waits on a model. 10,000 citizens, two criminals due, a paid model
+  // that takes 1.2 s: the tick returns at once, the move finishes on its own, and a criminal still planning is not
+  // started a second time
+  {
+    const crowd = Array.from({ length: 10000 }, (_, i) => person(`p${i}`, { wallet: 300 + (i % 500) }));
+    const crooks = [person('gus', { faction: 'underworld' }), person('rex', { faction: 'underworld' })];
+    const W = republic([...crooks, ...crowd]);
+    let calls = 0;
+    const slow = { enabled: true, askDetailed: async () => { calls++; await new Promise(r => setTimeout(r, 1200)); return { text: '{"crime":"lie_low","reason":"too hot out there"}', via: 'openrouter:test', cost: 0 }; }, json: t => { try { return JSON.parse(t); } catch { return null; } } };
+    const said = [];
+    const wctx = { S: W, cfg: { dayMs: 86400000, dailyBudgetUsd: 0 }, hourMs: () => 3600000, rate: () => true, say: (c, id, t, x) => said.push({ c, id, t, ...x }), agent: id => W.citizens.find(x => x.id === id), record() {}, log() {}, decide() {}, llm: slow };
+    const t0 = Date.now(); await uw.institution.tick(wctx); const took = Date.now() - t0;
+    check('underworld tick: with 10,000 citizens and a paid model that takes 1.2 s, the tick returns at once (the move is not awaited)', took < 300 && calls === 2 && uw._planning().size === 2, JSON.stringify({ took, calls, planning: uw._planning().size }));
+    await uw.institution.tick(wctx);
+    check('underworld tick: a criminal whose move is still under way is not started again', calls === 2, String(calls));
+    await new Promise(r => setTimeout(r, 1500));
+    check('underworld tick: the moves finish on their own (both lie low today, planning empties)', crooks.every(a => a.crimeDay === W.day) && uw._planning().size === 0 && said.filter(m => m.c === 'underworld' && /Lying low/.test(m.t)).length === 2, JSON.stringify({ days: crooks.map(a => a.crimeDay), said: said.map(m => m.t) }));
+    // the CPU part alone (no model): 20 ticks over 10,000 citizens
+    const quiet = { ...wctx, rate: () => false }; const t1 = Date.now(); for (let k = 0; k < 20; k++) await uw.institution.tick(quiet);
+    const per = (Date.now() - t1) / 20;
+    console.log(`  (underworld tick without a move, 10,002 citizens: ${per.toFixed(1)} ms)`);
+    check('underworld tick: the work of the tick itself over 10,000 citizens is small (under 30 ms)', per < 30, `${per} ms`);
+  }
 }
 
 // --probe [n]: ask the REAL local model (llama-server, as scripts/local-brain.mjs does: temperature 0.9, JSON, thinking

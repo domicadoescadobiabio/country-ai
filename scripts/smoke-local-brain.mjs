@@ -12,6 +12,10 @@ import { smartAnswer } from './smoke-agents.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-local-'));
+// every runner this test starts writes its trace here, never to the real runner's trace file (16 Dec)
+const TRACE = path.join(DATA, 'trace.log');
+process.env.LOCAL_BRAIN_TRACE = TRACE; process.env.TRACE_HEARTBEAT_MS = '300';
+const traceOf = pid => { try { return fs.readFileSync(TRACE, 'utf8').split('\n').filter(l => l.includes(` pid=${pid} `)); } catch { return []; } };
 // a free port from the system, so two runs at the same time never collide (same as smoke.mjs / smoke-brains.mjs)
 const PORT = await new Promise((resolve, reject) => { const s = net.createServer(); s.once('error', reject); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 const TOKEN = 'local-test-token-' + Math.random().toString(36).slice(2);
@@ -41,7 +45,9 @@ const ollama = http.createServer((req, res) => {
 await new Promise(r => ollama.listen(0, '127.0.0.1', r));
 const OLLAMA = `http://127.0.0.1:${ollama.address().port}`;
 
-const env = { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TICK_SECONDS: '0.1', DAY_SECONDS: '3', POPULATION: '300', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', WORKER_TOKEN: TOKEN };
+// UNDERWORLD_MOVES_PER_DAY 1 (17 Dec): moments of temptation stop while the jails are filling (1% of the people, at
+// least 5): with 300 citizens and 3-second days the underworld's 30 moves a day could fill them before any moment
+const env = { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TICK_SECONDS: '0.1', DAY_SECONDS: '3', POPULATION: '300', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', WORKER_TOKEN: TOKEN, UNDERWORLD_MOVES_PER_DAY: '1' };
 const srv = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let stderr = ''; srv.stderr.on('data', d => { stderr += d; });
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -336,7 +342,7 @@ try {
     for (let i = 0; i < 40 && !((mst.daily?.moments?.temptation?.offered || 0) > 0 && Object.keys(mst.daily.moments.temptation.pulls100 || {}).length); i++) { await wait(500); mst = await get('/api/state'); }
     const mo = mst.daily?.moments;
     check('moments run through the real server and runner: temptations from their own situation are offered, each pull is read, strong ones are acted on (daily.moments, daily.mischief)',
-      mo && mo.temptation.offered > 0 && Object.values(mo.temptation.pulls100 || {}).reduce((s, n) => s + n, 0) > 0 && (mo.temptation.taken === 0 || mst.daily.mischief.tried > 0), JSON.stringify({ moments: mo, tried: mst.daily?.mischief?.tried }));
+      mo && mo.temptation.offered > 0 && Object.values(mo.temptation.pulls100 || {}).reduce((s, n) => s + n, 0) > 0 && (mo.temptation.taken === 0 || mst.daily.mischief.tried > 0), JSON.stringify({ moments: mo, tried: mst.daily?.mischief?.tried, held: (await get('/api/census').catch(() => ({})))?.jailed ?? null }));
     check('voice: the daily prompt stays well inside a 3072-token slot of the local brain (under 6,000 characters)', longest > 0 && longest < 6000, String(longest));
   }
   // feelings in their thinking: one short line with their own mood (and people they care about)
@@ -358,6 +364,13 @@ try {
   const code = await new Promise(res => { sup.on('exit', c => res(c)); setTimeout(() => { fs.writeFileSync(watch, 'v2'); fs.utimesSync(watch, new Date(), new Date(Date.now() + 5000)); }, 1500); setTimeout(() => { sup.kill(); res('timeout'); }, 15000); });
   check('the supervised runner restarts itself with new code (exit 3)', code === 3 && /restarting with the new code/.test(slog), `${code} ${slog.slice(-200)}`);
   check('the runner says which temperatures it uses', /daily-life temperature 0\.9 \(exams 0\.4\)/.test(slog), slog.slice(0, 200));
+  // runner v7 (owner, 16 Dec): a trace on this machine: start, a heartbeat, and how it stopped
+  {
+    const t = traceOf(sup.pid); const all = (() => { try { return fs.readFileSync(TRACE, 'utf8'); } catch { return ''; } })();
+    check('trace: the runner writes a start line, heartbeats and its own stop ("exit code=3 (new code: reloading)") to LOCAL_BRAIN_TRACE',
+      t.some(l => / v7 start supervised=1 backend=ollama/.test(l)) && t.some(l => / heartbeat answered=\d+ failed=\d+ tooLong=\d+ rssMB=\d+/.test(l)) && /exit code=3 \(new code: reloading\)/.test(t.at(-1) || ''), JSON.stringify(t.slice(-3)));
+    check('trace: no token in it, only times, process ids, counts and short lines', all.length > 0 && !all.includes(TOKEN) && all.split('\n').filter(Boolean).every(l => /^\d{4}-\d\d-\d\dT[\d:.]+Z pid=\d+ ppid=\d+ v7 (start|heartbeat|exit|signal|crash)\b/.test(l) && l.length < 320), all.split('\n').find(l => l && !/ v7 (start|heartbeat|exit|signal|crash)\b/.test(l)));
+  }
   // ---- llama.cpp backend (owner, 14 Nov): llama-server with the general LoRA, a mock here
   worker?.kill(); await wait(500);
   const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0]; let llamaTooLong = false; let llamaHang = false;
@@ -380,7 +393,7 @@ try {
   await new Promise(r => llama.listen(0, '127.0.0.1', r));
   const LLAMA = `http://127.0.0.1:${llama.address().port}`;
   const llamaEnv = extra => ({ ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'llamacpp', LLAMA_URL: LLAMA, PARALLEL: '2', LLAMA_LORAS: '', LLAMA_LORA_SCALE: '', ...extra });
-  const runOnce = extra => new Promise(res => { const p = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv(extra), stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; p.stdout.on('data', d => { o += d; }); p.stderr.on('data', d => { o += d; }); p.on('exit', c => res({ code: c, out: o })); setTimeout(() => { p.kill(); }, 8000); });
+  const runOnce = extra => new Promise(res => { const p = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv(extra), stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; p.stdout.on('data', d => { o += d; }); p.stderr.on('data', d => { o += d; }); p.on('exit', c => res({ code: c, out: o, pid: p.pid })); setTimeout(() => { p.kill(); }, 8000); });
   try {
     llamaHealth = 'loading';
     const notReady = await runOnce({});
@@ -392,6 +405,7 @@ try {
     check('an unknown LOCAL_BACKEND is refused', badBackend.code === 1 && /must be ollama or llamacpp/.test(badBackend.out));
     const noServer = await runOnce({ LLAMA_URL: 'http://127.0.0.1:1' });
     check('llamacpp: no llama-server at LLAMA_URL stops the runner with a clear message', noServer.code === 1 && /llama-server is not running/.test(noServer.out), noServer.out.slice(0, 200));
+    check('trace: a runner that stops itself says so with its code and last error ("exit code=1 last error: llama-server is not running ...")', /exit code=1 last error: llama-server is not running/.test(traceOf(noServer.pid).at(-1) || ''), JSON.stringify(traceOf(noServer.pid)));
 
     const lw = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({}), stdio: ['ignore', 'pipe', 'pipe'] });
     let llog = ''; lw.stdout.on('data', d => { llog += d; }); lw.stderr.on('data', d => { llog += d; });
@@ -419,7 +433,7 @@ try {
     base.kill();
     check('LLAMA_LORA_SCALE=0 rolls back to the base model: every adapter off, label llamacpp/qwen3:8b', llamaBodies.length > 0 && llamaBodies.every(x => JSON.stringify(x.lora) === '[{"id":0,"scale":0},{"id":1,"scale":0}]') && bs.localBrain?.model === 'llamacpp/qwen3:8b', JSON.stringify({ lora: llamaBodies[0]?.lora, model: bs?.localBrain?.model }));
     // the real server keeps what the runner says it is (cleanRunner, ticket #562)
-    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 6, JSON.stringify(ls.localBrain?.runner));
+    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 7, JSON.stringify(ls.localBrain?.runner));
     // ticket #562: each school job carries its field (job.domain); the runner maps it to an adapter it has checked is
     // loaded, else general. A small stand-in republic hands out jobs with known fields, so this never depends on the
     // test republic happening to teach a field lesson in time (ticket #568: 0 field jobs in one run).
@@ -449,7 +463,7 @@ try {
     check('llamacpp: each answer is labelled with the adapter that gave it (+law, else +general)', [0, 4, 5].every(i => labels[i] === 'llamacpp/qwen3:8b+law') && [1, 2, 3].every(i => labels[i] === 'llamacpp/qwen3:8b+general'), JSON.stringify(labels));
     check('llamacpp: the pull carries backend, adapter and scale in runner', fakeRunner?.backend === 'llamacpp' && fakeRunner.adapter === 'general' && fakeRunner.loraScale === 1, JSON.stringify(fakeRunner));
     // owner, 15 Nov: field LoRAs live; the status names every adapter in use and counts the answers of each
-    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 6, JSON.stringify(fakeRunner));
+    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 7, JSON.stringify(fakeRunner));
     // the same stand-in republic, a runner that only pulls: LLAMA_LORA_SCALE=0 (none in use) and more than 32 adapters
     const statusOf = async extra => {
       const before = pulls; pulls = DOMAINS.length; // no more jobs: only the status
@@ -473,6 +487,12 @@ try {
     let tlog = ''; tl.stdout.on('data', d => { tlog += d; }); tl.stderr.on('data', d => { tlog += d; });
     for (let i = 0; i < 40 && !(llamaBodies.length >= 8 && /prompts too long for context/.test(tlog)); i++) await wait(500);
     const alive = tl.exitCode === null; tl.kill(); llamaTooLong = false; await wait(300);
+    // killed from outside (TerminateProcess, like taskkill /F or a closed window's hard kill): no stop line, the
+    // trace ends on a heartbeat (that is how a vanished runner is told apart from one that stopped itself)
+    {
+      const tt = traceOf(tl.pid);
+      check('trace: a runner killed from outside leaves no stop line, its trace ends on a heartbeat', tt.some(l => / start /.test(l)) && / heartbeat /.test(tt.at(-1) || '') && !tt.some(l => / (exit|signal|crash) /.test(l)), JSON.stringify(tt.slice(-2)));
+    }
     const ans1 = (await get('/api/state')).localBrain?.answered || 0;
     const sent = llamaBodies.map(x => JSON.stringify(x.messages));
     check('a prompt too long for the context is never retried and never stops the runner (more such prompts than BACKEND_FAILS_MAX, still running)',
@@ -500,7 +520,7 @@ try {
     let dlog = ''; dl.stdout.on('data', d => { dlog += d; }); dl.stderr.on('data', d => { dlog += d; });
     for (let i = 0; i < 30 && !/server \/api\/worker\/pull: no answer in 2 s/.test(dlog); i++) await wait(500);
     const dAlive = dl.exitCode === null; dl.kill(); deaf.closeAllConnections?.(); deaf.close();
-    check('a server that never answers the pull: "server /api/worker/pull: no answer in 2 s" and the runner keeps going (runner v6)',
+    check('a server that never answers the pull: "server /api/worker/pull: no answer in 2 s" and the runner keeps going (runner v6+)',
       dAlive && /server \/api\/worker\/pull: no answer in 2 s/.test(dlog), JSON.stringify({ alive: dAlive, log: dlog.slice(-300) }));
   } finally { llama.close(); }
 

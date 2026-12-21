@@ -24,12 +24,44 @@
 //   PARALLEL         questions answered at the same time (default 2)
 //   LIFE_TEMPERATURE sampling temperature for daily-life thoughts (default 0.9; exams and votes stay at 0.4)
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadDotEnv } from '../src/util.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 loadDotEnv(path.join(ROOT, '.env.local-brain'));
+const RUNNER_VERSION = 7; // what each version changed: see RUNNER below
+
+// ---------------------------------------------------------------- trace (owner, 16 Dec)
+// The window of local-brain.cmd once vanished without a word. Every runner now leaves a trace on this machine: a
+// line when it starts, a heartbeat every minute, and how it stopped (its own exit with the code and the last error,
+// Ctrl+C, the console window closed, a crash). A trace that ends on a heartbeat with no stop line means the process
+// was killed from outside (Task Manager, taskkill /F) or the machine went down. The file stays on this machine
+// (LOCAL_BRAIN_TRACE, default %TEMP%\itera-local-brain-trace.log), is cut at 512 KB (one older copy kept, .1), and
+// holds no token, prompt or answer: times, process ids, counts and short error lines only.
+const TRACE = process.env.LOCAL_BRAIN_TRACE || path.join(os.tmpdir(), 'itera-local-brain-trace.log');
+const TRACE_MAX_BYTES = 512 * 1024;
+const tstats = { answered: 0, failed: 0, tooLong: 0 }; // filled in by the loops (the heartbeat reads it)
+let lastError = '';
+const clean = s => { let t = String(s ?? '').replace(/\s+/g, ' ').slice(0, 200); const tok = (process.env.WORKER_TOKEN || '').trim(); if (tok.length >= 4) t = t.split(tok).join('[token]'); return t; };
+function trace(event, detail = '') {
+  try {
+    try { if (fs.statSync(TRACE).size > TRACE_MAX_BYTES) fs.renameSync(TRACE, `${TRACE}.1`); } catch { /* no file yet */ }
+    fs.appendFileSync(TRACE, `${new Date().toISOString()} pid=${process.pid} ppid=${process.ppid} v${RUNNER_VERSION} ${event}${detail ? ` ${clean(detail)}` : ''}\n`);
+  } catch { /* a trace must never stop the runner */ }
+}
+{ const err = console.error.bind(console); console.error = (...a) => { lastError = a.map(String).join(' '); err(...a); }; } // the last error, for the stop line
+trace('start', `supervised=${process.env.LOCAL_BRAIN_SUPERVISED === '1' ? 1 : 0} backend=${(process.env.LOCAL_BACKEND || 'ollama').trim().toLowerCase().slice(0, 12)} node=${process.version}`);
+setInterval(() => trace('heartbeat', `answered=${tstats.answered} failed=${tstats.failed} tooLong=${tstats.tooLong} rssMB=${Math.round(process.memoryUsage().rss / 1048576)}`), Math.max(200, Number(process.env.TRACE_HEARTBEAT_MS) || 60000)).unref();
+let stopSeen = false;
+process.on('exit', code => { if (!stopSeen) trace('exit', `code=${code}${code === 3 ? ' (new code: reloading)' : ''}${code && code !== 3 && lastError ? ` last error: ${lastError}` : ''}`); });
+// Ctrl+C, Ctrl+Break, the console window closed (SIGHUP on Windows, a few seconds to write), a polite kill
+for (const [sig, code] of [['SIGINT', 130], ['SIGBREAK', 149], ['SIGHUP', 129], ['SIGTERM', 143]]) {
+  try { process.on(sig, () => { stopSeen = true; trace('signal', `${sig}${sig === 'SIGHUP' ? ' (the console window was closed)' : sig === 'SIGBREAK' ? ' (Ctrl+Break)' : sig === 'SIGINT' ? ' (Ctrl+C)' : ''}`); process.exit(code); }); } catch { /* not on this platform */ }
+}
+process.on('uncaughtException', e => { stopSeen = true; trace('crash', `uncaught: ${e?.message || e}`); console.error(e); process.exit(1); });
+process.on('unhandledRejection', e => { stopSeen = true; trace('crash', `unhandled rejection: ${e?.message || e}`); console.error(e); process.exit(1); });
 const num = (k, d, lo, hi) => { const s = String(process.env[k] ?? '').trim(); const v = Number(s); return s !== '' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
 const URL_ = (process.env.COUNTRY_URL || 'https://country-ai-production.up.railway.app').replace(/\/$/, '');
 const TOKEN = (process.env.WORKER_TOKEN || '').trim();
@@ -72,9 +104,9 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // 3 = llama.cpp backend with LoRA adapters (backend, adapter and loraScale say which);
 // 4 = adapters (every adapter in use: in LLAMA_LORAS and loaded by llama-server) and byAdapter (answers per adapter);
 // 5 = a prompt too long for the context is reported failed at once (no retry, no wait), logged once a minute;
-// 6 = every call out has a time limit (server 30 s, model 170 s); a model call that runs out is reported failed.
-// adapter stays 'general' (or 'none') for servers that only know that field.
-const RUNNER_VERSION = 6;
+// 6 = every call out has a time limit (server 30 s, model 170 s); a model call that runs out is reported failed;
+// 7 = a trace file on this machine (start, a heartbeat a minute, how it stopped), see "trace" at the top.
+// adapter stays 'general' (or 'none') for servers that only know that field. (RUNNER_VERSION is set at the top.)
 const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
 const ADAPTER_NAME = /^[a-z0-9_]{1,32}$/;
@@ -87,7 +119,7 @@ function setAdaptersInUse() {
 const countAdapter = name => { if (name && Object.hasOwn(RUNNER.byAdapter || {}, name)) RUNNER.byAdapter[name]++; };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const stats = { answered: 0, failed: 0, started: Date.now(), tokens: 0, tooLong: 0 };
+const stats = Object.assign(tstats, { started: Date.now(), tokens: 0 }); // answered, failed, tooLong: the trace's heartbeat reads them
 // prompts too long for the context in the last minute: one log line a minute instead of one per failure (owner, 29 Nov)
 const tooLongWindow = { n: 0, largest: 0 };
 

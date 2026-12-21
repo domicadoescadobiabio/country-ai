@@ -514,6 +514,8 @@ export function auditUncover(ctx: Ctx) {
   return found;
 }
 
+const planning = new Set<string>(); // criminals whose move is under way (not awaited by the tick, ticket #1443)
+export const _planning = () => planning; // tests
 export const institution = {
   id: 'underworld',
   channels: [{ id: 'underworld', name: 'underworld', desc: 'What the criminals say to each other. Their crimes show up elsewhere, if anyone notices.' }],
@@ -528,8 +530,15 @@ export const institution = {
     // UNDERWORLD_MOVES_PER_DAY moves a day (a city of 10,000 has a few hundred criminals, not a crime wave)
     const u = U(S); if (u.movesDay !== S.day) { u.movesDay = S.day; u.moves = 0; }
     if (u.moves >= MOVES_PER_DAY) return;
-    const due = S.citizens.filter(a => isCriminal(a) && free(a) && a.crimeDay !== S.day && a.brain?.type !== 'remote' && ctx.rate(0.15)).slice(0, 2);
-    for (const a of due) { if (u.moves++ >= MOVES_PER_DAY) break; await planCrime(ctx, a); }
+    // (ticket #1443) a move is NOT awaited: a criminal's plan or an official's answer to a bribe may wait on a paid
+    // model for 1-2 s, and the whole step used to wait with it. Each move now runs on its own, one at a time per
+    // criminal (planning), and the tick returns at once; a failure is logged, never lost silently.
+    const due = S.citizens.filter(a => isCriminal(a) && free(a) && a.crimeDay !== S.day && a.brain?.type !== 'remote' && !planning.has(a.id) && ctx.rate(0.15)).slice(0, 2);
+    for (const a of due) {
+      if (u.moves++ >= MOVES_PER_DAY) break;
+      planning.add(a.id);
+      planCrime(ctx, a).catch(e => ctx.log?.('state', `underworld: ${String(e?.message || e).slice(0, 80)}`)).finally(() => planning.delete(a.id));
+    }
   },
   day(ctx) { embezzle(ctx); for (const a of ctx.S.citizens) if (a.heat) a.heat = Math.max(0, a.heat - 0.5); },
   publicState: S => { const u = U(S); return { underworld: { stats: u.stats, members: S.citizens.filter(isCriminal).map(a => a.id), bribes: u.bribes.filter(b => b.status !== 'accepted' || b.exposed).slice(-20) } }; },

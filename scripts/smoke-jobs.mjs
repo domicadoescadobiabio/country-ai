@@ -477,6 +477,26 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
   const pb = daily.institution.publicState(S).daily.births; const pub1 = JSON.stringify(daily.institution.publicState(S)).length;
   check('births: /api/state shows daily.births (per day, last day, total) and does not grow with the people (400 born, under 1 KB more)', pb.perDay === 100 && pb.total === 400 && pb.last.born === 100 && pub1 - pub0 < 1024, JSON.stringify({ pb, grew: pub1 - pub0 }));
 }
+// ---- daily.tick at 50,000 citizens (ticket #1476, Nation's note: 1.2 s): what each part of the tick costs
+{
+  const { feelingsTick } = await import('../src/feelings.ts');
+  const { newsTick } = await import('../src/news.ts');
+  const T = { day: 4, foundedAt: Date.now() - (3 * 24 + 11) * 3600000, citizens: [], seats: {}, cities: Object.fromEntries(CITIES.map(c => [c.id, { health: 70, budget: 100 }])),
+    policy: { wage: 100, taxRate: 0.1, ubi: 20 }, treasury: 0, elections: { list: [] }, applications: {}, police: { incidents: [] }, academy: { rooms: [] }, feed: {} };
+  pop.growPopulation(T, 50000, { cities: CITIES, seed: 'smoke-jobs-50k', underworldShare: 0.02, day: 1 });
+  const tctx = { ...ctx, S: T, agent: id => T.citizens.find(a => a.id === id) };
+  const time = async (f) => { const t0 = performance.now(); await f(); return Math.round(performance.now() - t0); };
+  const first = { jobs: await time(() => jobs.jobsTick(tctx)), school: await time(() => school.schoolTick(tctx)), feelings: await time(() => feelingsTick(tctx)), news: await time(() => newsTick(tctx)), daily: await time(() => daily.institution.tick(tctx)) };
+  const next = { jobs: await time(() => jobs.jobsTick(tctx)), school: await time(() => school.schoolTick(tctx)), feelings: await time(() => feelingsTick(tctx)), news: await time(() => newsTick(tctx)), daily: await time(() => daily.institution.tick(tctx)) };
+  skew += 61000; const bios = await time(() => daily.institution.tick(tctx)); skew -= 61000;
+  // a new republic day: the job market's day and the roster built in full (once a day)
+  T.day += 1; const newDay = { jobs: await time(() => jobs.jobsTick(tctx)), roster: await time(() => daily.workplaceOf(T, T.citizens[7].id)) };
+  T.command = { duty: { posts: { x: { id: T.citizens[9].id, type: 'police_station', shift: 'day' } } } };
+  const dutyChange = await time(() => daily.workplaceOf(T, T.citizens[7].id));
+  console.log(`  (50,000 citizens, ms: first ${JSON.stringify(first)}; next ${JSON.stringify(next)}; a tick when the minute's bio pass runs ${bios}; a new day ${JSON.stringify(newDay)}; a duty post changed ${dutyChange})`);
+  check('roster at 50,000 citizens: a change of the duty posts patches it (under 50 ms) instead of the full build of the day (ticket #1476)', dutyChange < 50, `${dutyChange} ms (full build ${newDay.roster} ms)`);
+  check('daily.tick at 50,000 citizens: an ordinary tick (after the first) stays under 300 ms', next.daily < 300, JSON.stringify(next));
+}
 // expected quotas of a 2,000-citizen city (for the report)
 const q = jobs.cityQuotas('neura', 1700);
 console.log(`  (quotas of a city with 1,700 working adults: ${jobs.NEW_JOB_IDS.map(id => `${id} ${q.get(id)}`).join(', ')})`);

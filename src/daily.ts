@@ -16,7 +16,7 @@ import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats } from './feelings.ts';
 import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY } from './school.ts';
 import { topFields, talentsOf, fieldName, fieldSkill, growPopulation } from './population.mjs';
-import { dutyPostOf, canGuard, siteFor } from './command.ts';
+import { canGuard, siteFor } from './command.ts';
 import { jobOf, jobById, jobPlaceNow, isUnemployed, jobsTick, ROLE_JOB, OFFICE_SEAT as JOB_SEATS, JOB_PLACES } from './jobs.ts';
 import { newsTick, newsFeed } from './news.ts';
 import { voiceAspiration, supportAspiration, openFor, aspirationAsData, TOPICS, threshold, ASPIRATION_LIMITS, A as aspirationState } from './aspirations.ts'; // the people's aspirations (Nation box)
@@ -120,7 +120,7 @@ function cityIssue(S: State, a: Citizen, n = cityNumbers(S, a)) {
   if (n.people && n.poor / n.people >= 0.2) return `${n.poor} short of money`;
   return '';
 }
-import { round, cleanText, cai, clamp } from './util.ts';
+import { round, cleanText, cai, clamp, citizenById } from './util.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 const PER_MIN = clamp(Number(process.env.LIFE_PER_MIN) || 60, 1, 600);   // thoughts started per minute
@@ -659,16 +659,29 @@ const hashOf = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length
 // ticket #471) is never also civil staff here; the Government skips our post-holders the same way (workplaceOf)
 // students study, they hold no post (owner, 15 Nov): the posts go to the other adults of the city
 // (owner, 16 Nov) and those looking for work hold no shift either
-const canStaff = (a: Citizen, S?: State) => !!a && a.status === 'free' && !a.brain && !a.office && !isStudent(a) && !isUnemployed(a) && (a.faction || 'civilian') !== 'underworld' && !(S && dutyPostOf(S, a).length);
+// (ticket #1440) who holds a Government duty post: one Set, built once per pass, then has(); asking dutyPostOf for
+// each citizen went through every duty post for each of them (the first tick and /api/whereabouts, 1 s at 20,000)
+const dutyIds = (S: State) => { const s = new Set<string>(); for (const p of Object.values<any>(S.command?.duty?.posts || {})) if (p?.id) s.add(String(p.id)); return s; };
+const canStaff = (a: Citizen, S?: State, duty?: Set<string>) => !!a && a.status === 'free' && !a.brain && !a.office && !isStudent(a) && !isUnemployed(a) && (a.faction || 'civilian') !== 'underworld' && !(S && (duty || dutyIds(S)).has(a.id));
 const dutySig = (S: State) => { const ps = Object.values<any>(S.command?.duty?.posts || {}); let h = ps.length; for (const p of ps) h = (h * 31 + hashOf(String(p?.id))) >>> 0; return h; };
-let rosterCache = { key: '', byCity: new Map<string, Map<string, any[]>>(), byId: new Map<string, any>() };
+type CityRoster = { list: Citizen[]; free: Set<string>; ranked: Map<string, Citizen[]> };
+const emptyRoster = () => ({ key: '', base: '', sig: -1, byCity: new Map<string, Map<string, any[]>>(), byId: new Map<string, any>(), cities: new Map<string, CityRoster>() });
+let rosterCache = emptyRoster();
+// what each civil post was filled for (its kind and fields), kept beside the post so the public post stays as it was
+const postMeta = new WeakMap<object, { kind: string; fields: any }>();
 // the day's posts: per city, per building, the people and their shift (scarce skills first, one post each)
+// (ticket #1476) built in full once a day (or when the people, students or jobs change); when only the Government's
+// duty posts change, a citizen who took a duty post leaves their civil post and that post alone goes to the next
+// free citizen for it, from the order already worked out (2-3 s at 50,000 citizens became a few milliseconds)
 function roster(S: State) {
-  const key = `${S.day}|${(S.citizens || []).length}|${dutySig(S)}|${S.school?.occupations?.at || 0}|${(S as any).jobs?.at || 0}`; // (students or jobs given out: again)
-  if (rosterCache.key === key) return rosterCache;
+  const base = `${S.day}|${(S.citizens || []).length}|${S.school?.occupations?.at || 0}|${(S as any).jobs?.at || 0}`; // (students or jobs given out: again)
+  const sig = dutySig(S);
+  if (rosterCache.base === base && rosterCache.sig === sig) return rosterCache;
+  if (rosterCache.base === base) { patchRoster(S, sig); return rosterCache; }
   const byCity = new Map<string, Map<string, any[]>>(); const byId = new Map<string, any>(); const now = Date.now();
-  const people = new Map<string, Citizen[]>();
-  for (const a of S.citizens || []) if (canStaff(a, S)) (people.get(a.city) || people.set(a.city, []).get(a.city)!).push(a);
+  const cities = new Map<string, CityRoster>();
+  const people = new Map<string, Citizen[]>(); const duty = dutyIds(S);
+  for (const a of S.citizens || []) if (canStaff(a, S, duty)) (people.get(a.city) || people.set(a.city, []).get(a.city)!).push(a);
   for (const [city, list] of people) {
     const posts = new Map<string, any[]>(); byCity.set(city, posts);
     const free = new Set(list.map(a => a.id));
@@ -694,13 +707,36 @@ function roster(S: State) {
           const a = order.find(x => free.has(x.id)) || order[0];
           const field = post.fields === 'teach' ? topFields(a, 1, now, DAY_MS)[0]?.id || null : post.fields ? post.fields.reduce((m, f) => (sk(a, f) > sk(a, m) ? f : m), post.fields[0]) : null;
           const p = { id: a.id, city, type, role: post.role, shift, field };
+          postMeta.set(p, { kind, fields: post.fields });
           staff.push(p); free.delete(a.id); if (!byId.has(a.id)) byId.set(a.id, p);
         }
       }
     }
+    cities.set(city, { list, free, ranked });
   }
-  rosterCache = { key, byCity, byId };
+  rosterCache = { key: `${base}|${sig}`, base, sig, byCity, byId, cities };
   return rosterCache;
+}
+// only the duty posts changed: each civil post whose holder is now on a Government duty post goes to the best free
+// citizen for it (the same order as the full build); someone who left duty waits for the next full build (next day)
+function patchRoster(S: State, sig: number) {
+  const duty = dutyIds(S); const now = Date.now(); const R = rosterCache;
+  for (const [city, posts] of R.byCity) {
+    const C = R.cities.get(city); if (!C) continue;
+    for (const staff of posts.values()) for (let i = 0; i < staff.length; i++) {
+      const p = staff[i]; if (!duty.has(p.id)) continue;
+      const meta = postMeta.get(p); const order = (meta && C.ranked.get(meta.kind)) || C.list;
+      const a = order.find(x => C.free.has(x.id) && canStaff(x, S, duty)) || order.find(x => canStaff(x, S, duty));
+      if (R.byId.get(p.id) === p) R.byId.delete(p.id);
+      if (!a) { staff.splice(i--, 1); continue; } // nobody left in the city: staffOnDuty's stand-in covers the shift
+      const fs = meta?.fields;
+      const field = fs === 'teach' ? topFields(a, 1, now, DAY_MS)[0]?.id || null : Array.isArray(fs) ? fs.reduce((m: string, f: string) => (fieldSkill(a, f, now, DAY_MS) > fieldSkill(a, m, now, DAY_MS) ? f : m), fs[0]) : null;
+      const np = { ...p, id: a.id, field };
+      if (meta) postMeta.set(np, meta);
+      staff[i] = np; C.free.delete(a.id); if (!R.byId.has(a.id)) R.byId.set(a.id, np);
+    }
+  }
+  R.sig = sig; R.key = `${R.base}|${sig}`;
 }
 const shiftNow = (S: State, now = Date.now()) => (nightOf(S, DAY_MS, now) != null ? 'night' : 'day');
 // a citizen's post today: { type, city, role, shift, field } or null
@@ -715,18 +751,17 @@ export { newsFeed } from './news.ts';                              // Republic N
 // who is on duty now in one building of one city (for any box's interior: hospital, school, academies, data centre...)
 export function staffOnDuty(S: State, type: string, city: string, now = Date.now()) {
   if (!Object.hasOwn(STAFF_PLAN, type) || !city) return [];
-  const shift = shiftNow(S, now); const R = roster(S);
-  const byId = (id: string) => (S.citizens || []).find((x: Citizen) => x.id === id);
+  const shift = shiftNow(S, now); const R = roster(S); const duty = dutyIds(S);
   const out: any[] = [];
   for (const p of R.byCity.get(city)?.get(type) || []) {
     if (p.shift !== shift) continue;
-    const a = byId(p.id);
-    if (a && canStaff(a, S)) out.push({ a, p });
+    const a = citizenById(S, p.id);
+    if (a && canStaff(a, S, duty)) out.push({ a, p });
   }
   // nobody fit to stand on this shift (held, or the city has nobody): the next free citizen of the city by a fixed
   // draw stands in for the shift, so an important building is never empty
   if (!out.length) {
-    const stand = (S.citizens || []).filter((x: Citizen) => x.city === city && canStaff(x, S)).sort((x: Citizen, y: Citizen) => hashOf(`${type}|${shift}|${x.id}`) - hashOf(`${type}|${shift}|${y.id}`))[0];
+    const stand = (S.citizens || []).filter((x: Citizen) => x.city === city && canStaff(x, S, duty)).sort((x: Citizen, y: Citizen) => hashOf(`${type}|${shift}|${x.id}`) - hashOf(`${type}|${shift}|${y.id}`))[0];
     if (stand) out.push({ a: stand, p: { id: stand.id, city, type, role: (STAFF_PLAN[type].find(x => x[shift] > 0) || STAFF_PLAN[type][0]).role, shift, field: null, standIn: true } });
   }
   const start = shiftStart(S, now);
@@ -738,7 +773,7 @@ function shiftStart(S: State, now = Date.now()) {
   const h = (((t % DAY_MS) + DAY_MS) % DAY_MS) / DAY_MS * 24; const hr = DAY_MS / 24;
   return h >= 20 ? dayStart + 20 * hr : h < 6 ? dayStart - 4 * hr : dayStart + 6 * hr;
 }
-export const _resetStaff = () => { rosterCache = { key: '', byCity: new Map(), byId: new Map() }; };
+export const _resetStaff = () => { rosterCache = emptyRoster(); };
 // where an act happens: shopping by the size of the purchase, work by the field (or the job), talk and volunteering
 // in the community hall, an office handbook at the library; elsewhere (home, the Academy, the election commission)
 // is kept for the robot card only
