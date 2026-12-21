@@ -101,6 +101,9 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `SCHOOL_GRAD_ACCURACY` | `0.6` | share of right answers a student needs to graduate (0.3–1) |
 | `LIFE_PENDING_MAX_MIN` | `10` | minutes a daily-life thought may wait for the local brain before it is dropped (1–120) |
 | `SCHOOL_PENDING_MAX_MIN` | `10` | minutes a lesson may wait for the local brain before it is dropped (1–120) |
+| `ROMANCE_CRUSHES_PER_DAY` | `60` | new crushes between citizens a republic day for the whole republic (0–1000; 0 turns them off) |
+| `ROMANCE_CONFESS_PER_DAY` | `30` | confessions of a crush a republic day for the whole republic (0–1000) |
+| `ROMANCE_CONFESS_PER_MIN` | `2` | confessions a minute at most (0–60) |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
