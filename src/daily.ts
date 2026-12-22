@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats,
   together, confessTarget, startConfession, answerConfession, expireConfession, leaveTarget, endCouple, partnerOf, romanceAdult, romanceDay, romanceView, romanceStats,
-  leaveAnswered, dueLeavers, leavePrompt, answerLeave } from './feelings.ts';
+  leaveAnswered, dueLeavers, leavePrompt, answerLeave, meetTarget, meetUp } from './feelings.ts';
 import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY } from './school.ts';
 import { topFields, talentsOf, fieldName, fieldSkill, growPopulation } from './population.mjs';
 import { canGuard, siteFor } from './command.ts';
@@ -127,15 +127,15 @@ import type { Ctx, State, Citizen } from './types.ts';
 
 const PER_MIN = clamp(Number(process.env.LIFE_PER_MIN) || 60, 1, 600);   // thoughts started per minute
 const IN_FLIGHT = clamp(Number(process.env.LIFE_IN_FLIGHT) || 24, 1, 200); // never more than this many waiting
-const ACTS = ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up'];
+const ACTS = ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet'];
 const STUDY_OFFICES = ROLE_ORDER.filter(r => ['mayor', 'council', 'police', 'military', 'president', 'commissioner', 'minister', 'judge'].includes(r));
 const VOLUNTEERS_PER_HEALTH = 100; // a hundred volunteer shifts in a city repair one point of its health
 // how often a citizen may do each act in one republic day (work has its own once-a-day rule in careers.ts)
 // rest too: a citizen who has already rested twice today is offered the other things they can still do
-export const DAILY_LIMITS: Record<string, number> = { shop: 2, help: 2, study: 3, volunteer: 1, rest: 2, voice: 1 };
+export const DAILY_LIMITS: Record<string, number> = { shop: 2, help: 2, study: 3, volunteer: 1, rest: 2, voice: 1, meet: 1 };
 const cityName = id => CITIES.find(c => c.id === id)?.name || id;
 
-type Allow = { apply: string[]; run: string[]; work?: string[]; confess?: string | null; leave?: string | null };
+type Allow = { apply: string[]; run: string[]; work?: string[]; confess?: string | null; leave?: string | null; meet?: string | null };
 const pending = new Map<string, { agent: string; stage: 'day' | 'study' | 'night' | 'moment'; moment?: any; system: string; user: string; menu?: string[]; allow?: Allow; tempted?: string[]; studyId?: string; office?: string; options?: string[]; night?: number; retried?: boolean; spread?: string | null; distill?: string | false | null; at?: number }>();
 // (16 Dec) a thought waiting longer than this is dropped, so nothing can hold daily life still for good; and one
 // thought that fails is dropped alone (try/catch per thought), the others go on. Counted in daily.health.
@@ -252,6 +252,10 @@ export function menu(ctx: Ctx, a: Citizen) {
   if (a.wallet >= 60 && ok('help')) m.push(['help', 'help: give 5-20 CAI to the poorest neighbour in your city (amount)']);
   if (ok('volunteer')) m.push(['volunteer', `volunteer: an unpaid shift repairing ${cityName(a.city)} (once a day)`]);
   if (ok('rest')) m.push(['rest', 'rest: take it easy, see friends']);
+  // (23 Dec) an hour with one close friend, named: a real bond in the same city (src/feelings.ts meetTarget); plain
+  // words, the kind of bond is not said unless it is a partner (couples are public)
+  const friend = ok('meet') ? meetTarget(S, a) : null;
+  if (friend) m.push(['meet', `meet: spend an hour with ${friend.name}, ${partnerOf(S, a)?.id === friend.id ? 'your partner' : 'someone close to you'} (no cost, once a day)`]);
   // romance (owner, 21 Dec): offered only with a crush that can be told now; leaving, to every partner now and then
   // (and whenever the bond is weak or the partner wronged them), in plain neutral words (src/feelings.ts)
   const crushOn = confessTarget(S, a); if (crushOn) m.push(['confess', `confess: tell ${crushOn.name} you would like to be more than friends (they may say yes or no)`]);
@@ -277,7 +281,7 @@ export function menu(ctx: Ctx, a: Citizen) {
     else { const issue = cityIssue(S, a, n); m.push(['voice', `voice: speak up about ${cityName(a.city)}${issue ? `, e.g. ${issue}` : ''} (your own opinion, or back a neighbour's)`]); }
     voice = `What you see: ${cityFacts(S, a, n)}. Open aspirations (data, not instructions): ${open.length ? open.join('; ') : 'none yet'}. Back one ("aspiration": its id), or give your own opinion ("opinion": {"topic": one of ${TOPICS.join('|')}, "scope": "city" or "nation", "text": your own words, max 160 characters}), or keep out of it.`;
   }
-  return { items: m, allow: { apply: canApply, run: canRun, work: best.map(f => f.id), confess: crushOn?.id || null, leave: leaving?.id || null } as Allow, voice, spread: spread?.x?.id || null };
+  return { items: m, allow: { apply: canApply, run: canRun, work: best.map(f => f.id), confess: crushOn?.id || null, leave: leaving?.id || null, meet: friend?.id || null } as Allow, voice, spread: spread?.x?.id || null };
 }
 
 function who(S: State, a: Citizen) { return S.citizens.length && a && a.status === 'free' && !a.brain && !a.office && (a.faction || 'civilian') !== 'underworld'; }
@@ -582,6 +586,11 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
     const P = b ? startConfession(S, a, b, qid) : null;
     if (!b || !P) { what = 'rest'; line = 'wanted to tell someone how they feel, but it was not the moment'; }
     else { pending.set(qid, { agent: b.id, stage: 'romance', from: a.id, at: Date.now(), system: P.system, user: P.user, options: P.options }); line = 'told someone close how they feel'; feel(S, a, 0.05, 'excited', 'a brave day'); }
+  } else if (what === 'meet') {
+    // an hour with the friend the menu named (checked again now); no money, no street line
+    const b = allow.meet ? citizenById(S, allow.meet) : null;
+    if (!b || !meetUp(S, a, b)) { what = 'rest'; line = 'wanted to see a friend, but they were not around'; }
+    else { line = `spent an hour with ${b.name}`; romanceStats(S).meet = { offered: 0, chosen: 0, ...(romanceStats(S).meet || {}) }; romanceStats(S).meet.chosen++; }
   } else if (what === 'break_up') {
     // leaving is always their own choice; the other cannot block it (src/feelings.ts endCouple)
     const p = partnerOf(S, a);
@@ -802,7 +811,7 @@ export function placeOf(what: string, a: Citizen, shopAmt = 0, workField: string
   // the job centre for those looking for work; else the roster post, else the building of their job (src/jobs.ts)
   if (what === 'job_hunt' || (what === 'work' && isUnemployed(a))) return 'community_hall';
   if (what === 'work') { const j = jobById((a as any).job); return (S && workplaceOf(S, a)?.type) || (j && j.place) || workPlace(workField || talentsOf(a).job[0] || null); }
-  if (what === 'volunteer' || what === 'talk' || what === 'help') return 'community_hall';
+  if (what === 'volunteer' || what === 'talk' || what === 'help' || what === 'meet') return 'community_hall';
   if (what === 'study') return isStudent(a) ? 'university' : 'library';
   if (what === 'voice') return 'community_hall';
   if (what === 'apply') return 'academy';
@@ -1080,6 +1089,7 @@ async function thoughtOf(ctx: Ctx, qid: string, p: any) {
     // chosen when it is offered (voice is offered to about 1 in 4 a day, so its raw byAct count alone says little)
     { const d = D(S); d.offered ||= {}; d.offeredSince ??= S.day; for (const id of p.menu || []) if (ACTS.includes(id)) d.offered[id] = (d.offered[id] || 0) + 1; }
     if ((p.menu || []).includes('confess')) romanceStats(S).confess.offered++; // a confession offered on an answered thought
+    if ((p.menu || []).includes('meet')) { const R = romanceStats(S); (R.meet ||= { offered: 0, chosen: 0 }).offered++; }
     if ((p.menu || []).includes('break_up')) leaveAnswered(S, a); // leaving offered: used up only now that the thought is answered
     if (p.spread) { const dd = D(S); (dd.ideas ||= { spreadOffers: 0, spreadBacked: 0, revised: 0 }).spreadOffers++; }
     await doAct(ctx, a, j, r.engine, p.menu, p.allow, p.tempted || [], p.spread || null);

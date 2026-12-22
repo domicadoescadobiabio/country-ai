@@ -150,7 +150,65 @@ try {
 
   // ---- romance (owner, 21 Dec): crush -> confession -> yes or no -> couple -> breakup
   await romanceChecks();
+  await meetSimulation();
 } catch (e) { fail++; console.log('  FAIL crashed', e.stack); }
+
+// (23 Dec, note #22) "meet" and a 7-day simulation: 1,000 citizens in 5 cities with the bonds production has (158 of 160
+// have one of 0.6+), the rates production shows (about 2 thoughts a citizen a day, help/volunteer/talk chosen 9-13%
+// of the times offered), so meet and confess are taken 10% of the times they are offered; the other answers yes half
+// the time. The real code decides everything else (the friend, crushes, caps, consent).
+async function meetSimulation() {
+  const F = await import('../src/feelings.ts');
+  const daily = await import('../src/daily.ts');
+  F._resetFeelingsCaches();
+  // the act itself
+  {
+    const [m1, m2, m3, far] = [person('mt1'), person('mt2'), person('mt3'), person('mtfar', 'portoken')];
+    const T = { ...republic([m1, m2, m3, far]), day: 20, academy: { rooms: [] }, police: { incidents: [], deploys: [], nextId: 1, crimes: 0 } }; const tctx = context(T);
+    F.bond(T, m1, m2, 0.5, 'friend'); F.bond(T, m1, far, 0.9, 'friend'); F.bond(T, m1, m3, 0.2, 'neighbour');
+    check('meet: the friend is a real close bond in the same city (not a weak bond, not another city)', F.meetTarget(T, m1) === m2, F.meetTarget(T, m1)?.id);
+    const it = daily.menu(tctx, m1).items.find(([id]) => id === 'meet');
+    check('meet: on the menu as a plain choice that names the person and no kind of bond ("someone close to you")', it && it[1] === `meet: spend an hour with ${m2.name}, someone close to you (no cost, once a day)` && !/crush|love|date|romantic/i.test(it[1]), JSON.stringify(it));
+    const w0 = m1.bonds.find(b => b.id === m2.id).w; const wallet0 = m1.wallet;
+    await daily.doAct(tctx, m1, { act: 'meet', note: 'coffee' }, 'test', ['meet'], { apply: [], run: [], meet: m2.id });
+    check('meet: an hour together: a small bond for both, time together counted, no money, nothing in #streets, a plain #life line', m1.bonds.find(b => b.id === m2.id).w > w0 && m1.bonds.find(b => b.id === m2.id).n === 1 && m1.wallet === wallet0 && !tctx.said.some(m => m.c === 'streets') && tctx.said.some(m => m.c === 'life' && m.t.startsWith(`spent an hour with ${m2.name}`)) && F.romanceStats(T).meet.chosen === 1, JSON.stringify(tctx.said));
+    check('meet: at most once a day', !daily.menu(tctx, m1).items.some(([id]) => id === 'meet'));
+  }
+  F._resetFeelingsCaches();
+  let seed = 20261223; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const cities = ['neura', 'portoken', 'datahaven', 'kernelfalls', 'lumenbay'];
+  // (10,000, the size of the republic: with 1,000 the first crush of a 3-meetings rule is a matter of luck)
+  const N = 10000; const ppl = Array.from({ length: N }, (_, i) => person(`m${i}`, cities[i % 5], { bondsSeeded: true, bonds: [] }));
+  const S = { ...republic(ppl), day: 50 }; const ctx = context(S);
+  const byCity = cities.map(c => ppl.filter(a => a.city === c));
+  for (const list of byCity) for (const a of list) {
+    // a closest friend (0.55-0.9), one or two more friends (0.35-0.6) and a neighbour (0.15), all in the same city
+    const pick = () => list[Math.floor(rnd() * list.length)];
+    F.bond(S, a, pick(), 0.55 + rnd() * 0.35, 'friend');
+    for (let k = rnd() < 0.5 ? 1 : 2; k > 0; k--) F.bond(S, a, pick(), 0.35 + rnd() * 0.25, 'friend');
+    F.bond(S, a, pick(), 0.15, 'neighbour');
+  }
+  const close06 = ppl.filter(a => a.bonds.some(b => b.w >= 0.6)).length;
+  const days = []; const R = () => F.romanceStats(S);
+  for (let d = 1; d <= 7; d++) {
+    S.day++; const met = new Set();
+    for (const a of ppl) for (let t = 0; t < 2; t++) {
+      const r = rnd();
+      const to = F.confessTarget(S, a);
+      if (to && r < 0.10) { F._resetFeelingsCaches(); const q = `sim:${a.id}:${S.day}:${t}`; if (F.startConfession(S, a, to, q)) F.answerConfession(ctx, to, a.id, q, JSON.stringify({ answer: rnd() < 0.5 ? 'yes' : 'no' })); continue; }
+      if (!met.has(a.id) && r >= 0.10 && r < 0.20) { const f = F.meetTarget(S, a); if (f && F.meetUp(S, a, f)) met.add(a.id); }
+    }
+    F.romanceDay(ctx);
+    days.push({ day: d, meets: met.size, crushes: R().crushes.formed, confess: R().confess.made, yes: R().confess.yes, no: R().confess.no, couples: R().couples.now });
+  }
+  console.log(`  (simulation, ${N} citizens, ${close06} with a bond of 0.6+; per day, cumulative: ${days.map(x => `d${x.day} meets ${x.meets} crushes ${x.crushes} confess ${x.confess} yes ${x.yes} no ${x.no} couples ${x.couples}`).join(' | ')})`);
+  const P = R().pairs || {};
+  console.log(`  (pairs that reached 1 / 2 / 3+ shared acts: ${P.n1} / ${P.n2} / ${P.n3})`);
+  const last = days.at(-1);
+  check('meet simulation: the first crushes form within 2 days of release', days[1].crushes > 0, JSON.stringify(days.slice(0, 2)));
+  check('meet simulation: after 7 days about 35-70 couples per 10,000: not zero, not everyone', last.couples >= 30 && last.couples <= 80, JSON.stringify(last));
+  check('meet simulation: refusals happen too, and every couple is mutual', last.no > 0 && ppl.filter(a => F.partnerOf(S, a)).every(a => F.partnerOf(S, F.partnerOf(S, a)) === a));
+}
 
 async function romanceChecks() {
   const F = await import('../src/feelings.ts');
