@@ -392,6 +392,37 @@ class CourtLoadTest(unittest.TestCase):
         self.assertIsNone(watch.court_load(self.st(3), None))
 
 
+class SaveHealthTest(unittest.TestCase):
+    DAY = 86400 * 1000
+
+    def h(self, ms=100, full=0, next_at=DAY, started="s1"):
+        return {"save": {"ms": ms, "fullSaves": full, "citizens": 10700, "checked": 1338},
+                "clock": {"nextDayAt": next_at}, "build": {"startedAt": started}}
+
+    def keys(self, out):
+        return [a["key"] for a in out]
+
+    def test_slow_save(self):
+        self.assertEqual(self.keys(watch.save_health(self.h(ms=2500), {}, 0)), ["negara:save-slow"])
+        self.assertEqual(watch.save_health(self.h(ms=1900), {}, 0), [])
+
+    def test_full_save_after_the_rollover(self):
+        memo = {}
+        watch.save_health(self.h(), memo, 0)                                   # before the day ends
+        self.assertEqual(watch.save_health(self.h(), memo, 86400 + 1800), [])  # within the grace hour
+        miss = watch.save_health(self.h(next_at=2 * self.DAY), memo, 86400 + 3700)
+        self.assertEqual(self.keys(miss), ["negara:no-full-save"])
+        ok = watch.save_health(self.h(full=1, next_at=2 * self.DAY), memo, 86400 + 4000)
+        self.assertEqual(ok, [])
+        self.assertEqual(memo["rollover"]["dueAt"], 2 * self.DAY)              # now watching the next day
+
+    def test_a_restart_starts_the_watch_again(self):
+        memo = {}
+        watch.save_health(self.h(), memo, 0)
+        out = watch.save_health(self.h(next_at=2 * self.DAY, started="s2"), memo, 86400 + 3700)
+        self.assertEqual(out, [])  # new process, counter reset: wait for its own rollover
+
+
 class BuildTest(unittest.TestCase):
     def test_restart_without_deploy(self):
         memo = {}

@@ -19,7 +19,9 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-TAX_CLIFF_DAYS = 3          # warn this many days before a nation tax rise ends with nothing to follow it
+SAVE_SLOW_MS = 2000         # a routine state save slower than this is an alarm
+FULL_SAVE_GRACE_S = 3600    # the full save after a day rollover must show within an hour
+TAX_CLIFF_DAYS = 3         # warn this many days before a nation tax rise ends with nothing to follow it
 COURT_SURGE = 2.0          # criminal trials today at least this many times the day before is a sharp rise
 COURT_MIN_TRIALS = 20       # ... and at least this many trials (a quiet day doubling from 2 to 4 is no surge)
 RUNWAY_DAYS = 5.0           # treasury left at the net UBI burn
@@ -491,6 +493,40 @@ def openrouter_paused(state: dict) -> dict | None:
     return None
 
 
+def save_health(health: dict | None, memo: dict, now: float) -> list[dict]:
+    """`/api/health.save`: a routine save must stay fast, and every day rollover must bring one full save.
+
+    `save.ms` over SAVE_SLOW_MS alarms at once. After `clock.nextDayAt` has passed, `save.fullSaves` must rise
+    (from what it was before the rollover) within FULL_SAVE_GRACE_S; a restart resets the counter, so the check
+    starts again from the new process."""
+    h = health or {}
+    save, clock, build = h.get("save") or {}, h.get("clock") or {}, h.get("build") or {}
+    out = []
+    ms = _num(save.get("ms"))
+    if ms is not None and ms > SAVE_SLOW_MS:
+        out.append(_alarm("negara:save-slow", "negara",
+                          f"routine save took {ms:.0f} ms (limit {SAVE_SLOW_MS}) for {save.get('citizens')} citizens, "
+                          f"{save.get('checked')} checked"))
+    full, next_at = _num(save.get("fullSaves")), _num(clock.get("nextDayAt"))
+    if full is None:
+        return out
+    w = memo.get("rollover")
+    if not w or w.get("startedAt") != build.get("startedAt"):
+        w = memo["rollover"] = {"startedAt": build.get("startedAt"), "dueAt": next_at, "fullBefore": full}
+    elif next_at and w.get("dueAt") and next_at > w["dueAt"] and now * 1000 < w["dueAt"]:
+        w.update(dueAt=next_at, fullBefore=full)  # the clock moved on before the old rollover was due
+    due = w.get("dueAt")
+    if due and now * 1000 > due + FULL_SAVE_GRACE_S * 1000:
+        if full > w["fullBefore"]:
+            w.update(dueAt=next_at, fullBefore=full)  # done: watch the next rollover
+        else:
+            out.append(_alarm("negara:no-full-save", "negara",
+                              f"no full save after the day rollover: save.fullSaves still {full:.0f} "
+                              f"{int((now * 1000 - due) / 60000)} min after the day began"))
+    memo["saveView"] = {"ms": ms, "fullSaves": full, "citizens": save.get("citizens"), "rolloverDueAt": w.get("dueAt")}
+    return out
+
+
 def build_restart(health: dict | None, memo: dict) -> dict | None:
     """`startedAt` moving while the deployment and code stay the same means the server restarted by itself."""
     b = (health or {}).get("build") or {}
@@ -547,6 +583,7 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     alarms += academy_training(state, memo)
     alarms += school_training(state, memo, now)
     alarms += leader_budget(state, memo)
+    alarms += save_health(health, memo, now)
     memo["mischiefView"], a = mischief(state, trials_by_day)
     if a:
         alarms.append(a)
@@ -566,6 +603,6 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     memo["open"] = keys
     return {"alarms": alarms, "opened": [k for k in keys if k not in before], "closed": sorted(before - set(keys)),
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
-            "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"),
+            "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"), "save": memo.get("saveView"),
             "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}
