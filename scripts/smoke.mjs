@@ -66,8 +66,11 @@ if (process.argv.includes('--load')) {
 if (process.argv.includes('--weigh')) {
   const [pop = 2000, secs = 120, daySec = 600] = process.argv.slice(process.argv.indexOf('--weigh') + 1).map(Number).filter(n => n > 0);
   const { DatabaseSync } = await import('node:sqlite');
-  const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'],
+  const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TICK_SECONDS: '0.05', DAY_SECONDS: String(daySec), POPULATION: String(pop), OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
+  // the server's own notes on slow parts of a step and on saves (a day rollover shows here): the end of the line
+  // (the save's numbers), the key list shortened
+  ch.stdout.on('data', d => { for (const l of String(d).split('\n')) if (/^\[(step|state)\]/.test(l)) console.log(`  server: ${l.length > 220 ? `${l.slice(0, 80)} ... ${l.slice(-120)}` : l}`); });
   const weigh = () => {
     const db = new DatabaseSync(path.join(DATA, 'country.db'), { readOnly: true });
     try {
@@ -216,7 +219,7 @@ try {
     const sizes = st.stateSizes({ v: 1, bigList: big, small: { a: 1 }, citizens: [] });
     const ss = st.saveStats();
     check('saveStats: the last save says how long it took, how many citizens it holds and how many rows it wrote (numbers only)',
-      ss && Number.isInteger(ss.ms) && ss.ms >= 0 && ss.citizens === 2 && ss.checked === 2 && ss.written === 1 && ss.full === false && ss.fullSaves === 0 && Object.keys(ss).sort().join() === 'at,checked,citizens,full,fullSaves,ms,written', JSON.stringify(ss));
+      ss && Number.isInteger(ss.ms) && ss.ms >= 0 && ss.citizens === 2 && ss.checked === 2 && ss.written === 1 && ss.full === false && ss.fullSaves === 0 && ss.hot === 0 && Object.keys(ss).sort().join() === 'at,checked,citizens,full,fullSaves,hot,ms,written', JSON.stringify(ss));
     st.close(); st = openStore(SD);
     const L = st.loadState();
     check('saveState never throws: a key that cannot be stringified is logged by name and left out, every other key and the citizens are still saved',
@@ -266,6 +269,38 @@ try {
       const RC = rs.loadState(); const byC = Object.fromEntries(RC.citizens.map(a => [a.id, a]));
       check('rolling save keeps a new couple whole: the partner outside this save\'s share is written in the same save (a crash cannot leave one half)',
         sc.written === 2 && byC.r10?.romance?.partner === 'r2500' && byC.r2500?.romance?.partner === 'r10', JSON.stringify({ sc, a: byC.r10?.romance, b: byC.r2500?.romance }));
+      // owner, 23 Dec: a payday moves every wallet; only the small rows (citizen_hot) are rewritten, never the large ones
+      for (const a of RC.citizens) { a.wallet = (a.wallet || 0) + 10; a.mood = { v: 0.1, e: 0.5, label: 'calm', why: 'payday', ts: 1 }; }
+      rs.saveState(RC, { full: true }); const sp = rs.saveStats();
+      rs.close(); rs = openStore(RD);
+      const RP = rs.loadState(); const byP = Object.fromEntries(RP.citizens.map(a => [a.id, a]));
+      check('payday-like change (every wallet and mood): a full save writes only the small rows (hot), no large row, and every wallet and mood loads back',
+        sp.full === true && sp.written === 0 && sp.hot === 3001 && byP.r0?.wallet === 10 && byP.baby?.wallet === 10 && byP.r2999?.mood?.why === 'payday' && byP.r10?.romance?.partner === 'r2500' && RP.citizens.length === 3001,
+        JSON.stringify({ sp, r0: byP.r0?.wallet, baby: byP.baby?.wallet }));
+      rs.close();
+      // a database saved before the split: the wallet still inside the large row, no small row. It loads as it was, and
+      // the first save moves the small fields out (the large row rewritten once, without them)
+      {
+        const { DatabaseSync } = await import('node:sqlite');
+        const LD2 = fs.mkdtempSync(path.join(os.tmpdir(), 'country-legacy-'));
+        let ls = openStore(LD2); ls.close();
+        const raw = new DatabaseSync(path.join(LD2, 'country.db'));
+        raw.prepare('INSERT INTO state (id, json, saved_at) VALUES (1, ?, ?)').run(JSON.stringify({ v: 1, day: 3 }), Date.now());
+        raw.prepare('INSERT INTO citizens (id, pos, json) VALUES (?, ?, ?)').run('old1', 0, JSON.stringify({ id: 'old1', name: 'Old One', wallet: 777, status: 'free', bio: 'x'.repeat(50) }));
+        raw.close();
+        ls = openStore(LD2);
+        const L1 = ls.loadState(); const before = L1.citizens[0]?.wallet;
+        ls.saveState(L1, { full: true }); const sm = ls.saveStats(); ls.close();
+        const raw2 = new DatabaseSync(path.join(LD2, 'country.db'));
+        const coldRow = JSON.parse(raw2.prepare('SELECT json FROM citizens WHERE id = ?').get('old1').json), hotRow = JSON.parse(raw2.prepare('SELECT json FROM citizen_hot WHERE id = ?').get('old1')?.json || '{}');
+        raw2.close();
+        ls = openStore(LD2); const L2 = ls.loadState(); ls.close();
+        check('migration: a citizen saved before the split loads with its wallet; the first save moves wallet and status to the small row and out of the large one; it loads the same again',
+          before === 777 && sm.written === 1 && sm.hot === 1 && !('wallet' in coldRow) && !('status' in coldRow) && coldRow.bio?.length === 50 && hotRow.wallet === 777 && hotRow.status === 'free' && L2.citizens[0]?.wallet === 777 && L2.citizens[0]?.name === 'Old One',
+          JSON.stringify({ before, sm, coldRow: Object.keys(coldRow), hotRow }));
+        try { fs.rmSync(LD2, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+      }
+      rs = openStore(RD);
       rs.close(); try { fs.rmSync(RD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
     // the JSON-era ledger (#1289): archived once to DATA_DIR/ledger-json-era.json, complete, before it leaves the snapshot
@@ -386,9 +421,9 @@ try {
   const hm = (await get('/api/health')).mem;
   check('/api/health shows memory in use as numbers only (heapUsedMB, rssMB)', hm && Object.keys(hm).sort().join() === 'heapUsedMB,rssMB' && Number.isInteger(hm.heapUsedMB) && hm.heapUsedMB > 0 && Number.isInteger(hm.rssMB) && hm.rssMB >= hm.heapUsedMB, JSON.stringify(hm));
   for (let i = 0; i < 60 && !/\[state\] largest keys/.test(stdoutLog); i++) await wait(200); // the first save comes within 4 s
-  check('the boot log names the largest state keys and how long the save took (first save; then once a day)', /\[state\] largest keys \(JSON\) day \d+: \S+=.*; save \d+ ms, \d+ citizens \(\d+ checked, \d+ written\)/.test(stdoutLog), stdoutLog.slice(0, 400));
+  check('the boot log names the largest state keys and how long the save took (first save; then once a day)', /\[state\] largest keys \(JSON\) day \d+: \S+=.*; save \d+ ms, \d+ citizens \(\d+ checked, \d+ written, \d+ hot\)/.test(stdoutLog), stdoutLog.slice(0, 400));
   const hsv = (await get('/api/health')).save;
-  check('/api/health shows the last save as numbers only (ms, citizens, checked, written, fullSaves)', hsv && Object.keys(hsv).sort().join() === 'checked,citizens,fullSaves,ms,written' && Number.isInteger(hsv.checked) && Number.isInteger(hsv.fullSaves) && Number.isInteger(hsv.ms) && hsv.citizens > 0 && Number.isInteger(hsv.written), JSON.stringify(hsv));
+  check('/api/health shows the last save as numbers only (ms, citizens, checked, written, hot, fullSaves)', hsv && Object.keys(hsv).sort().join() === 'checked,citizens,fullSaves,hot,ms,written' && Number.isInteger(hsv.hot) && Number.isInteger(hsv.checked) && Number.isInteger(hsv.fullSaves) && Number.isInteger(hsv.ms) && hsv.citizens > 0 && Number.isInteger(hsv.written), JSON.stringify(hsv));
   // Security #1479: every day rollover (payday, grants, fines) is followed by one full save, so the treasury and every
   // wallet reach the disk together (the routine save checks only a share of the citizens)
   {

@@ -47,6 +47,9 @@ const SAVE_WARN_MS = 2000;  // a save that takes longer is logged (at most once 
 // a routine save checks n / CIT_ROUNDS citizens (at least CIT_SLICE_MIN): with a save every 4 s, everyone is checked
 // about every 32 s; a full save (saveState(S, { full: true })) checks all
 const CIT_ROUNDS = 8, CIT_SLICE_MIN = 1000;
+// a citizen's small fields that change often (payday and UBI move every wallet once a day; moods drift; the daily
+// counters reset): kept in their own row, so the citizen's large row is rewritten only when the rest changes
+export const HOT_FIELDS = new Set(['wallet', 'debt', 'status', 'mood', 'lifeDay', 'lifeCount', 'jailUntil', 'detainedDay', 'heat', 'pokes']);
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 // what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
 function sizeHint(v): string {
@@ -149,6 +152,9 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     partPut: db.prepare('INSERT INTO state_parts (key, json, saved_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, saved_at = excluded.saved_at'),
     partDel: db.prepare('DELETE FROM state_parts WHERE key = ?'),
     citPut: db.prepare('INSERT INTO citizens (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
+    hotAll: db.prepare('SELECT id, json FROM citizen_hot'),
+    hotPut: db.prepare('INSERT INTO citizen_hot (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
+    hotDel: db.prepare('DELETE FROM citizen_hot WHERE id = ?'),
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
     citCount: db.prepare('SELECT COUNT(*) AS n FROM citizens'),
     ballotsPut: db.prepare('INSERT OR REPLACE INTO election_ballots (election, digest, json) VALUES (?, ?, ?)'),
@@ -187,7 +193,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   const partHash = new Map<string, string>(); // the same for the big parts of the state
   let head = q.last.get() || { seq: 0, hash: GENESIS };
   let sizesLogged: unknown = Symbol('boot'); // the day whose sizes were last logged
-  let lastSave: { ms: number; citizens: number; checked: number; written: number; full: boolean; at: number } | null = null;
+  let lastSave: { ms: number; citizens: number; checked: number; written: number; hot: number; full: boolean; at: number } | null = null;
+  const writtenHot = new Map<string, string>(); // the same fingerprint for each citizen's small, often-changing row
   let citCursor = 0; // where the next routine save's share of citizens starts
   let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
@@ -213,7 +220,16 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       // One row at a time (no array of 10,000 strings), and only a fingerprint of each is kept
       if (!Array.isArray(s.citizens) || q.citCount.get().n > 0) {
         s.citizens = [];
-        for (const r of q.citAll.iterate()) { const a = JSON.parse(r.json); written.set(a.id, citHash(r.json)); s.citizens.push(a); }
+        // the small, often-changing fields live in citizen_hot (23 Dec) and win over the large row; a row saved before
+        // the split still holds them itself and is rewritten without them the first time its citizen is checked
+        const hotRows = new Map<string, string>();
+        for (const r of q.hotAll.iterate()) hotRows.set(r.id, r.json);
+        for (const r of q.citAll.iterate()) {
+          const a = JSON.parse(r.json); written.set(a.id, citHash(r.json));
+          const hj = hotRows.get(a.id);
+          if (hj) { try { Object.assign(a, JSON.parse(hj)); writtenHot.set(a.id, citHash(hj)); } catch { console.error(`[state] the small row of citizen ${a.id} could not be read; its large row is used`); } }
+          s.citizens.push(a);
+        }
       }
       return s;
     }
@@ -262,45 +278,50 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           const list = Array.isArray(citizens) ? citizens : [], n = list.length;
           const share = full ? n : Math.min(n, Math.max(CIT_SLICE_MIN, Math.ceil(n / CIT_ROUNDS)));
           const start = full || !n ? 0 : citCursor % n;
+          // each citizen in two rows (owner, 23 Dec): the small, often-changing fields (HOT_FIELDS: wallet, debt, status,
+          // mood...) in citizen_hot, the rest in citizens; each is written only when it changed, so a payday that moves
+          // every wallet rewrites 10,800 small rows, not 10,800 large ones
+          const hotChanged: [string, string][] = [], inSave = new Set<string>();
+          const saveCitizen = (a: any, pos: number) => {
+            const cold: any = {}, hot: any = {};
+            for (const k of Object.keys(a)) (HOT_FIELDS.has(k) ? hot : cold)[k] = a[k];
+            let cj: string, hj: string;
+            try { cj = JSON.stringify(cold); hj = JSON.stringify(hot); } catch (e) { logOnce(`cit:${a.id}`, `[state] citizen ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); return; }
+            checked++;
+            const ch = citHash(cj), hh = citHash(hj);
+            if (written.get(a.id) !== ch) { q.citPut.run(a.id, pos, cj); changed.push([a.id, ch]); inSave.add(a.id); }
+            if (writtenHot.get(a.id) !== hh) { q.hotPut.run(a.id, hj); hotChanged.push([a.id, hh]); inSave.add(a.id); }
+          };
           for (let pos = 0; pos < n; pos++) {
             const a = list[pos];
             if (!a?.id) continue;
             seen.add(a.id);
             if (written.has(a.id) && ((pos - start + n) % n) >= share) continue; // not in this save's share
-            checked++;
-            let j: string;
-            try { j = JSON.stringify(a); } catch (e) { logOnce(`cit:${a.id}`, `[state] citizen ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); continue; }
-            const h = citHash(j);
-            if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
+            saveCitizen(a, pos);
           }
           // a couple is saved together (romance, 21 Dec): a citizen written now pulls their partner into this same
           // transaction even when the partner's share comes later, so a crash never keeps one half of a new couple
           if (!full) {
-            const inSave = new Set(changed.map(c => c[0]));
             const pull = new Set<string>();
             for (let pos = 0; pos < n; pos++) { const a = list[pos]; const p = inSave.has(a?.id) ? a?.romance?.partner : null; if (typeof p === 'string' && !inSave.has(p)) pull.add(p); }
-            if (pull.size) for (let pos = 0; pos < n; pos++) {
-              const a = list[pos]; if (!a?.id || !pull.has(a.id)) continue;
-              let j: string; try { j = JSON.stringify(a); } catch { continue; }
-              checked++; const h = citHash(j);
-              if (written.get(a.id) !== h) { q.citPut.run(a.id, pos, j); changed.push([a.id, h]); }
-            }
+            if (pull.size) for (let pos = 0; pos < n; pos++) { const a = list[pos]; if (a?.id && pull.has(a.id)) saveCitizen(a, pos); }
           }
           const gone = [...written.keys()].filter(id => !seen.has(id));
-          for (const id of gone) q.citDel.run(id);
+          for (const id of gone) { q.citDel.run(id); q.hotDel.run(id); }
           db.exec('COMMIT');
           for (const [k, h] of partNow) partHash.set(k, h);
           for (const k of partGone) partHash.delete(k);
           for (const [id, h] of changed) written.set(id, h);
-          for (const id of gone) written.delete(id);
+          for (const [id, h] of hotChanged) writtenHot.set(id, h);
+          for (const id of gone) { written.delete(id); writtenHot.delete(id); }
           if (!full && n) citCursor = (start + share) % n;
           if (full) fullSaves++;
           // how long a save takes, as the population grows (daily births, 16 Dec): at boot and once a republic day
           // with the largest keys, and a warning (at most hourly) when one save takes over SAVE_WARN_MS
           const ms = Math.round(performance.now() - t0);
-          lastSave = { ms, citizens: seen.size, checked, written: changed.length, full, at: now };
-          if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}; save ${ms} ms, ${seen.size} citizens (${checked} checked, ${changed.length} written)`); }
-          if (ms > SAVE_WARN_MS) logOnce('slow', `[state] a save took ${ms} ms (${seen.size} citizens, ${checked} checked, ${changed.length} written)`);
+          lastSave = { ms, citizens: seen.size, checked, written: changed.length, hot: hotChanged.length, full, at: now };
+          if (sizesLogged !== rest.day) { sizesLogged = rest.day; console.log(`[state] largest keys (JSON) day ${rest.day}: ${topSizes(sizes)}; save ${ms} ms, ${seen.size} citizens (${checked} checked, ${changed.length} written, ${hotChanged.length} hot)`); }
+          if (ms > SAVE_WARN_MS) logOnce('slow', `[state] a save took ${ms} ms (${seen.size} citizens, ${checked} checked, ${changed.length} written, ${hotChanged.length} hot)`);
           return true;
         } catch (e) { try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ } throw e; }
       } catch (e) {

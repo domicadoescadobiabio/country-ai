@@ -136,7 +136,7 @@ setInterval(() => flush(false), 4000).unref();
 // memory in use, numbers only (/api/health)
 function memView() { const m = process.memoryUsage(); return { heapUsedMB: Math.round(m.heapUsed / 1048576), rssMB: Math.round(m.rss / 1048576) }; }
 // the last save (numbers only): how long it took as the population grows with the daily births (/api/health)
-function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, checked: s.checked ?? s.citizens, written: s.written, fullSaves: s.fullSaves ?? 0 } : null; }
+function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, checked: s.checked ?? s.citizens, written: s.written, hot: s.hot ?? 0, fullSaves: s.fullSaves ?? 0 } : null; }
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(true); store.close(); } finally { process.exit(0); } });
 
 // ---------------------------------------------------------------- SSE

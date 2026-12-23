@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS citizens (
 );
 CREATE INDEX IF NOT EXISTS citizens_pos ON citizens (pos);
 
+-- A citizen's small fields that change often (wallet, debt, status, mood, the day's counters...: src/db.ts HOT_FIELDS),
+-- one row each, so a payday that moves every wallet does not rewrite every large citizens row. On load they are laid
+-- over the citizens row; a citizens row written before this table still holds them and is rewritten without them.
+CREATE TABLE IF NOT EXISTS citizen_hot (
+  id    TEXT    PRIMARY KEY,
+  json  TEXT    NOT NULL
+);
+
 -- Anonymised ballots of every finished election (thousands per election), for public recounts.
 CREATE TABLE IF NOT EXISTS election_ballots (
   election INTEGER PRIMARY KEY,
