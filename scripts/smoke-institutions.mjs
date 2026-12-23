@@ -809,6 +809,14 @@ async function electionsTrimChecks(check) {
   const ev = { id: 60, stage: 'voting', kind: 'regular', seats: 6, electorate: ['x'], ballots: {}, candidates: Array.from({ length: 24 }, (_, k) => ({ id: `c${k}` })) };
   el.castBallot(ctx.S, ev, 'x', { ranking: ev.candidates.map(c => c.id) });
   check(`elections: a ballot ranks at most ${el.BALLOT_MAX_PREFS} names`, ev.ballots.x.ranking.length === el.BALLOT_MAX_PREFS);
+  // #1548: a running election keeps only what the count reads in each ballot (no time, no 'offline' label)
+  {
+    const voters = Array.from({ length: 10800 }, (_, i) => `citizen-name-${i}`);
+    const rf = { id: 61, stage: 'voting', kind: 'referendum', seats: 1, electorate: voters, ballots: {}, candidates: [] };
+    for (const v of voters) el.castBallot(ctx.S, rf, v, v.endsWith('7') ? { abstain: true } : { ranking: ['yes'] });
+    const bytes = JSON.stringify(rf.ballots).length;
+    check('elections: a ballot holds only its ranking (or abstain): 10,800 ballots of a running referendum stay under 450 KB', JSON.stringify(Object.keys(rf.ballots[voters[0]])) === '["ranking"]' && JSON.stringify(rf.ballots[voters[7]]) === '{"abstain":true}' && bytes < 450_000, String(bytes));
+  }
   // the short ballot: the local brain has a 3,072-token window and a ballot of 1,690 cards was 177,549 tokens
   {
     const n = 90, seats = 30;

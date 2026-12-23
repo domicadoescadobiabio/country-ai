@@ -364,11 +364,13 @@ export function castBallot(S: State, e: Election, voterId: string, b: any, shown
   if (e.stage !== 'voting' || !inElectorate(e, voterId)) return { ok: false, error: 'not open for you' };
   const all = YESNO.includes(e.kind) ? ['yes', 'no'] : e.candidates.map(c => c.id);
   const valid = shown ? all.filter(id => shown.includes(id)) : all;
-  if (b?.abstain) { e.ballots[voterId] = { abstain: true, ts: Date.now() }; return { ok: true }; }
+  // a ballot keeps only what the count reads (#1548: 10,800 ballots of a running election were ~1 MB of the state;
+  // the time and an 'offline' engine label were never read)
+  if (b?.abstain) { e.ballots[voterId] = { abstain: true }; return { ok: true }; }
   const ranking = [...new Set((Array.isArray(b?.ranking) ? b.ranking : []).map(String).filter(id => valid.includes(id)))].slice(0, BALLOT_MAX_PREFS);
   if (YESNO.includes(e.kind) && ranking.length !== 1) return { ok: false, error: 'answer exactly yes or no' };
   if (!ranking.length) return { ok: false, error: 'ranking must contain valid candidate ids' };
-  e.ballots[voterId] = { ranking, ts: Date.now() };
+  e.ballots[voterId] = { ranking };
   return { ok: true };
 }
 
@@ -393,11 +395,11 @@ async function votingStep(ctx: Ctx, e: Election) {
       const res = await think(ctx, v, `vote:${e.id}:${id}`, { kind: 'vote', format: 'json', options: order, system: `You are ${v.name}, a voter in ${NATION}. Voting is compulsory and secret.\nConstitution:\n${constitutionText('voter')}`, user: ballotPrompt(S, e, order) });
       if (res.pending) continue;
       const j = ctx.llm.json(res.text);
-      if (j && castBallot(S, e, id, j, order).ok) { e.ballots[id].engine = res.engine; e.ballots[id].firstPos = e.ballots[id].ranking ? order.indexOf(e.ballots[id].ranking[0]) : null; continue; }
+      if (j && castBallot(S, e, id, j, order).ok) { e.ballots[id].engine = res.engine; if (e.ballots[id].ranking) e.ballots[id].firstPos = order.indexOf(e.ballots[id].ranking[0]); continue; }
       if (v.brain) { (e.noShow ||= []).push(id); (e.noShowReason ||= {})[id] = res.engine.startsWith('offline (') ? 'inbox timeout' : 'no valid ballot'; continue; }
     }
     castBallot(S, e, id, offlineBallot(S, e, v, order), order);
-    if (e.ballots[id]) { e.ballots[id].engine = 'offline'; e.ballots[id].firstPos = e.ballots[id].ranking ? order.indexOf(e.ballots[id].ranking[0]) : null; }
+    if (e.ballots[id]?.ranking) e.ballots[id].firstPos = order.indexOf(e.ballots[id].ranking[0]); // offline: no engine label
   }
 }
 
