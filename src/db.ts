@@ -49,7 +49,10 @@ const SAVE_WARN_MS = 2000;  // a save that takes longer is logged (at most once 
 const CIT_ROUNDS = 8, CIT_SLICE_MIN = 1000;
 // a citizen's small fields that change often (payday and UBI move every wallet once a day; moods drift; the daily
 // counters reset): kept in their own row, so the citizen's large row is rewritten only when the rest changes
-export const HOT_FIELDS = new Set(['wallet', 'debt', 'status', 'mood', 'lifeDay', 'lifeCount', 'jailUntil', 'detainedDay', 'heat', 'pokes']);
+// (Rakyat #1574) and the daily-life markers that change for thousands of citizens a day: moodAt drifts with mood, the
+// school session, the work/study/act/moment days and counters; lastSpeak, mischiefDay and crimeDay are rarer but small
+export const HOT_FIELDS = new Set(['wallet', 'debt', 'status', 'mood', 'lifeDay', 'lifeCount', 'jailUntil', 'detainedDay', 'heat', 'pokes',
+  'moodAt', 'schoolSession', 'workedDay', 'studyDay', 'studyCount', 'lastActDay', 'momentDay', 'momentOpen', 'lastSpeak', 'mischiefDay', 'crimeDay']);
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 // what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
 function sizeHint(v): string {

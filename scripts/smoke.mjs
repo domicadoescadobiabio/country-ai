@@ -270,12 +270,13 @@ try {
       check('rolling save keeps a new couple whole: the partner outside this save\'s share is written in the same save (a crash cannot leave one half)',
         sc.written === 2 && byC.r10?.romance?.partner === 'r2500' && byC.r2500?.romance?.partner === 'r10', JSON.stringify({ sc, a: byC.r10?.romance, b: byC.r2500?.romance }));
       // owner, 23 Dec: a payday moves every wallet; only the small rows (citizen_hot) are rewritten, never the large ones
-      for (const a of RC.citizens) { a.wallet = (a.wallet || 0) + 10; a.mood = { v: 0.1, e: 0.5, label: 'calm', why: 'payday', ts: 1 }; }
+      // (Rakyat #1574) the daily-life markers too: moodAt drifts with mood, workedDay / momentOpen change every day
+      for (const a of RC.citizens) { a.wallet = (a.wallet || 0) + 10; a.mood = { v: 0.1, e: 0.5, label: 'calm', why: 'payday', ts: 1 }; a.moodAt = 123; a.workedDay = 7; a.momentOpen = { qid: 'q', day: 7 }; }
       rs.saveState(RC, { full: true }); const sp = rs.saveStats();
       rs.close(); rs = openStore(RD);
       const RP = rs.loadState(); const byP = Object.fromEntries(RP.citizens.map(a => [a.id, a]));
       check('payday-like change (every wallet and mood): a full save writes only the small rows (hot), no large row, and every wallet and mood loads back',
-        sp.full === true && sp.written === 0 && sp.hot === 3001 && byP.r0?.wallet === 10 && byP.baby?.wallet === 10 && byP.r2999?.mood?.why === 'payday' && byP.r10?.romance?.partner === 'r2500' && RP.citizens.length === 3001,
+        sp.full === true && sp.written === 0 && sp.hot === 3001 && byP.r0?.wallet === 10 && byP.r5?.moodAt === 123 && byP.r5?.workedDay === 7 && byP.r5?.momentOpen?.day === 7 && byP.baby?.wallet === 10 && byP.r2999?.mood?.why === 'payday' && byP.r10?.romance?.partner === 'r2500' && RP.citizens.length === 3001,
         JSON.stringify({ sp, r0: byP.r0?.wallet, baby: byP.baby?.wallet }));
       rs.close();
       // a database saved before the split: the wallet still inside the large row, no small row. It loads as it was, and
