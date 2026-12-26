@@ -1210,10 +1210,77 @@ function makePlan(S: State, key: string, night: boolean) {
   const order: [number, number, string][] = [];
   // the gifted and the newborn students in training go right after those closest to an office (and first by day),
   // everyone else in turn
-  for (let k = 0; k < list.length; k++) { const a = list[(start + k) % list.length]; if (!who(S, a)) continue; const g = giftedFields(S, a.id).length > 0 || inTraining(a); order.push([night ? Math.min(rank(S, a), g ? 0.5 : 9) : g ? 0 : 1, k, a.id]); }
+  const tr: [number, string][] = []; // (26 Dec) newborn students in training, the hungriest first (lessons per day enrolled)
+  for (let k = 0; k < list.length; k++) {
+    const a = list[(start + k) % list.length]; if (!who(S, a)) continue;
+    const g = giftedFields(S, a.id).length > 0 || inTraining(a); order.push([night ? Math.min(rank(S, a), g ? 0.5 : 9) : g ? 0 : 1, k, a.id]);
+    if (inTraining(a)) { const e = (a as any).enrolled; tr.push([(Number(e.lessons) || 0) / (Math.max(0, S.day - (e.day ?? S.day)) + 1), a.id]); }
+  }
   order.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
   plan = { key, ids: order.map(x => x[2]), i: 0 };
+  tr.sort((x, y) => x[0] - y[0]);
+  tq = { ids: tr.map(x => x[1]), i: 0, credit: tq.credit, dry: false, scanned: 0 };
   s.cursor = (s.cursor + 997) % Math.max(1, list.length); // the next session starts elsewhere in the round-robin
+}
+
+// ---- trainees first (owner, 26 Dec). Measured on 26 Dec: 1,100 born, 300 graduated, the median newborn of 25 Dec had
+// 1 lesson. The plan put trainees at the front, but took each id once per round, so a trainee had ONE lesson and then
+// waited for the other ~10,900 citizens (about 3.6 hours a round at 50 lessons a minute). Now part of every run of lesson
+// slots (TRAINEE.SHARE, default half) goes to the trainees again and again, the hungriest first, until each has had the
+// day's quota: GRAD_LESSONS / GRAD_DAYS a republic day (6), and more for one who is behind (up to MAX_PER_DAY, 12), so
+// those already late catch up within a few days. One lesson at a time per citizen as always; free local brain only, the
+// teachers' share is unchanged (the same number of lessons, given in another order). The day's start is kept on the
+// citizen (enrolled.today), so a restart does not start the quota from zero. Graduation rules are unchanged.
+const envZ = (k: string, d: number, lo: number, hi: number) => { const v = process.env[k]; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) ? clamp(n, lo, hi) : d; };
+export const TRAINEE = {
+  PER_DAY: Math.round(envZ('SCHOOL_TRAINEE_PER_DAY', 6, 1, 50)), MAX_PER_DAY: Math.round(envZ('SCHOOL_TRAINEE_MAX_PER_DAY', 12, 1, 100)),
+  SHARE: envZ('SCHOOL_TRAINEE_SHARE', 0.5, 0, 0.9),
+};
+let tq = { ids: [] as string[], i: 0, credit: 0, dry: false, scanned: 0 };
+// how many lessons this trainee should have today (0: only the days are missing), and how many they have had
+function traineeWant(S: State, e: any) {
+  if (e.today?.day !== S.day) e.today = { day: S.day, start: Number(e.lessons) || 0 };
+  const recent = String(e.recent || ''); const acc = recent.length ? [...recent].filter(c => c === '1').length / recent.length : 0;
+  if ((Number(e.lessons) || 0) >= GRAD_LESSONS && acc >= GRAD_ACCURACY) return 0;
+  const days = Math.max(0, S.day - (e.day ?? S.day));
+  const behind = Math.min(GRAD_LESSONS, (days + 1) * TRAINEE.PER_DAY) - e.today.start; // where they should be by tonight
+  return Math.min(TRAINEE.MAX_PER_DAY, Math.max(TRAINEE.PER_DAY, behind));
+}
+const traineeHungry = (S: State, a: Citizen) => { const e = (a as any).enrolled; const want = traineeWant(S, e); return (Number(e.lessons) || 0) - e.today.start < want; };
+const hasPending = (id: string) => { for (const p of pending.values()) if (p.agent === id) return true; return false; };
+// the next trainee who still needs a lesson today, going round the list (hungriest first); null when none can take one now
+function nextTrainee(ctx: Ctx, busy: (id: string) => boolean) {
+  const { S } = ctx; const n = tq.ids.length;
+  while (tq.scanned < n) {
+    tq.scanned++; const id = tq.ids[tq.i++ % n]; const a = citizen(ctx, id);
+    if (!a || !inTraining(a) || !who(S, a) || busy(id) || hasPending(id) || !traineeHungry(S, a)) continue;
+    tq.scanned = 0; return id;
+  }
+  tq.dry = true; return null;
+}
+// lesson slots one after another while room() allows (the tick: carry and in-flight; tests: a count). start(a, front)
+// starts one lesson and says whether it did; front: picked for a trainee's quota (no session cap, the day's quota instead)
+function schedule(ctx: Ctx, key: string, night: any, cap: number, room: () => boolean, busy: (id: string) => boolean, start: (a: Citizen, front: boolean) => boolean) {
+  const { S } = ctx; tq.dry = false; tq.scanned = 0; let started = 0;
+  // the gifted have twice the lessons a session, so the round-robin may go round twice
+  for (let tries = 0; room() && tries < 200 && (soon.length || !tq.dry || plan.i < plan.ids.length * cap * 2); tries++) {
+    let id: string | null = null; let front = false;
+    if (soon.length) id = soon.shift()!;
+    else if (TRAINEE.SHARE > 0 && !tq.dry && (tq.credit += TRAINEE.SHARE) >= 1) { id = nextTrainee(ctx, busy); if (id) { tq.credit -= 1; front = true; } else tq.credit = 1; }
+    if (!id) { if (plan.i >= plan.ids.length * cap * 2) continue; id = plan.ids[plan.i++ % plan.ids.length]; }
+    const a = citizen(ctx, id);
+    if (!who(S, a) || busy(id) || hasPending(id)) continue;
+    if (a.schoolSession?.key !== key) a.schoolSession = { key, night, n: 0, diary: false };
+    // the gifted and students (studying is their whole day) may have twice the lessons of a session
+    if (!front && a.schoolSession.n >= (giftedFields(S, id).length || isStudent(a) ? cap * 2 : cap)) continue;
+    if (start(a, front)) started++;
+  }
+  return started;
+}
+// tests: run `slots` lesson slots with a stand-in start (no model, no pending)
+export function _schedule(ctx: Ctx, key: string, night: any, cap: number, slots: number, start: (a: Citizen, front: boolean) => boolean) {
+  if (plan.key !== key) makePlan(ctx.S, key, night != null);
+  let n = 0; return schedule(ctx, key, night, cap, () => n < slots, () => false, (a, f) => { const ok = start(a, f); if (ok) n++; return ok; });
 }
 // busy(id): true while daily life is waiting on that citizen's own thought (one thing at a time per citizen)
 export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () => false) {
@@ -1260,20 +1327,14 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
   if (plan.key !== key) makePlan(S, key, night != null);
   const rate = night != null ? NIGHT_PER_MIN : DAY_PER_MIN, cap = night != null ? NIGHT_PER_CITIZEN : DAY_PER_CITIZEN;
   s.carry = Math.min(IN_FLIGHT, s.carry + (now - s.lastAt) / 60000 * rate); s.lastAt = now;
-  // the gifted have twice the lessons a session, so the round-robin may go round twice
-  for (let tries = 0; s.carry >= 1 && pending.size < IN_FLIGHT && tries < 200 && (soon.length || plan.i < plan.ids.length * cap * 2); tries++) {
-    const id = soon.length ? soon.shift()! : plan.ids[plan.i++ % plan.ids.length];
-    const a = citizen(ctx, id);
-    if (!who(S, a) || busy(id) || [...pending.values()].some(p => p.agent === id)) continue;
-    if (a.schoolSession?.key !== key) a.schoolSession = { key, night, n: 0, diary: false };
-    // the gifted and students (studying is their whole day) may have twice the lessons of a session
-    if (a.schoolSession.n >= (giftedFields(S, id).length || isStudent(a) ? cap * 2 : cap)) continue;
-    const L = startLesson(ctx, a, night, now); if (!L) continue;
+  schedule(ctx, key, night, cap, () => s.carry >= 1 && pending.size < IN_FLIGHT, busy, (a, front) => {
+    const L = startLesson(ctx, a, night, now); if (!L) return false;
     L.place = lessonPlaceFor(S, a, L); L.student = isStudent(a);
     // choosing what to study is not a lesson: it does not use up the citizen's lessons for the session
-    if (L.kind !== 'choose') { a.schoolSession.n++; if (night != null && a.schoolSession.n === 1) s.night.people++; }
+    if (L.kind !== 'choose') { a.schoolSession.n++; if (night != null && a.schoolSession.n === 1) s.night.people++; if (front) s.stats.traineeFront = (s.stats.traineeFront || 0) + 1; }
     L.at = now; pending.set(L.id, L); s.carry -= 1;
-  }
+    return true;
+  });
 }
 // one line in #life the morning after a night of school, never one per lesson
 function morningReport(ctx: Ctx) {
@@ -1464,7 +1525,8 @@ export function graduate(ctx: Ctx) {
   if (done.length) ctx.say?.('academy', 'state', `${done.length} newborn citizens graduate from the university today: they may now work, apply to the Academy and stand for office.`, { kind: 'graduation' });
   return { graduated: done.length, inTraining: still };
 }
-const trainingView = (S: State) => { const T = SC(S).training || {}; return { inTraining: T.inTraining || 0, graduatedTotal: T.graduatedTotal || 0, lastGraduated: T.lastGraduated || 0, day: T.day ?? null, rule: { days: GRAD_DAYS, lessons: GRAD_LESSONS, accuracy: GRAD_ACCURACY } }; };
+const trainingView = (S: State) => { const T = SC(S).training || {}; return { inTraining: T.inTraining || 0, graduatedTotal: T.graduatedTotal || 0, lastGraduated: T.lastGraduated || 0, day: T.day ?? null, rule: { days: GRAD_DAYS, lessons: GRAD_LESSONS, accuracy: GRAD_ACCURACY },
+  front: { perDay: TRAINEE.PER_DAY, maxPerDay: TRAINEE.MAX_PER_DAY, share: TRAINEE.SHARE, lessons: SC(S).stats?.traineeFront || 0 } }; };
 const RECENT_LESSONS = 400;
 const recentLessons: any[] = [];
 const lastLessonBy = new Map<string, any>();
@@ -1486,7 +1548,7 @@ export function schoolNow() {
 }
 // for tests: forget module state (a test may build several republics in one process)
 export const teacherPace = () => ({ ...pace, concurrency: maxTeaching() }); // budget.train and tests
-export function _resetSchool() { pending.clear(); teaching.clear(); soon.length = 0; askedStems = new Set(); sentQuestions = new Set(); saturated.day = -1; saturated.fields.clear(); Object.assign(pace, { behind: false, short: 0, orShort: 0, minNow: 0, share: TEACHER_SHARE, teacherOnly: 0, allowedNow: 0, pacedAt: null }); recentLessons.length = 0; lastLessonBy.clear(); plan = { key: null, ids: [], i: 0 }; summary = { at: 0, n: -1, view: null }; giftedCache = { ref: null, map: new Map() }; }
+export function _resetSchool() { pending.clear(); teaching.clear(); soon.length = 0; askedStems = new Set(); sentQuestions = new Set(); saturated.day = -1; saturated.fields.clear(); Object.assign(pace, { behind: false, short: 0, orShort: 0, minNow: 0, share: TEACHER_SHARE, teacherOnly: 0, allowedNow: 0, pacedAt: null }); recentLessons.length = 0; lastLessonBy.clear(); plan = { key: null, ids: [], i: 0 }; tq = { ids: [], i: 0, credit: 0, dry: false, scanned: 0 }; summary = { at: 0, n: -1, view: null }; giftedCache = { ref: null, map: new Map() }; }
 export const _teacherPending = () => [...teaching.values()].filter(e => !e.done).length;
 export const _pending = () => [...pending.values()];
 export const _addPending = (L: any) => { pending.set(L.id, L); }; // tests (16 Dec: a lesson waiting too long is dropped)

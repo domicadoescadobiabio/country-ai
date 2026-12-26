@@ -937,5 +937,62 @@ for (const phase of ['night', 'day']) {
   school._resetSchool(); _resetLocal();
 }
 
+// ---- trainees first (owner, 26 Dec): 11,000 citizens, 50 lessons a minute at night (10 hours) and 10 by day (14 hours),
+// as measured in production, the backlog production had on 26 Dec (100 born on each of the last 8 days, with the median lessons measured:
+// 1, 1, 6, 7, 12, 16, 23, 30), and 100 born each simulated day. Each lesson slot goes through the real scheduler
+// (school._schedule: the plan, the trainees' quota, the session caps); a stand-in start counts the lesson at once.
+{
+  const cities = ['neura', 'portoken', 'datahaven', 'kernelfalls', 'lumenbay'];
+  const sim = async (share, offDay = null) => {
+    school._resetSchool(); const keep = school.TRAINEE.SHARE; school.TRAINEE.SHARE = share;
+    let seed = 7; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const mk = (id, extra = {}) => ({ id, name: id, city: cities[Number(id.replace(/\D/g, '')) % 5], status: 'free', wallet: 300, traits, bio: 'Nurse in Neura City.', diary: [], practice: {}, quals: {}, record: [], lessons: {}, joinedDay: 0, training: [], occupation: 'adult', ...extra });
+    const people = Array.from({ length: 10200 }, (_, i) => mk(`ad${i}`));
+    const Z = { day: 100, foundedAt: 0, policy: { wage: 100, taxRate: 0.1, ubi: 20 }, cities: Object.fromEntries(cities.map(c => [c, { health: 70, budget: 0 }])), treasury: 0, citizens: people, seats: {}, elections: { list: [] }, applications: {}, police: { incidents: [] }, academy: { rooms: [] }, feed: {} };
+    const zctx = { S: Z, cfg: { dayMs: 86400000 }, hourMs: () => 3600000, say() {}, agent: id => Z.citizens.find(x => x.id === id), record() {}, log() {}, llm: { json: () => null } };
+    const right = () => (rnd() < 0.8 ? '1' : '0');
+    const born = (day, n, lessons) => { for (let k = 0; k < n; k++) { const a = mk(`tr${day}x${k}`); school.enrol(a, day); a.enrolled.lessons = lessons; a.enrolled.recent = Array.from({ length: Math.min(lessons, 30) }, right).join(''); Z.citizens.push(a); } };
+    [1, 1, 6, 7, 12, 16, 23, 30].forEach((l, k) => born(Z.day - k, 100, l)); // the backlog of 26 Dec (k = days ago)
+    const firstDay = Z.day + 1; let others = 0; const perDay = [];
+    const start = (a, front) => { a.schoolSession.n++; if (school.inTraining(a)) { a.enrolled.lessons++; a.enrolled.recent = `${a.enrolled.recent}${right()}`.slice(-30); } else others++; return true; };
+    for (let d = 1; d <= 5; d++) {
+      Z.day++; school.graduate(zctx); born(Z.day, 100, 0); const o0 = others;
+      // production on 26 Dec: about 50 lessons a minute at night (13,018 by 04:06), far fewer by day, about 30,000-40,000 a day
+      if (Z.day !== offDay) for (let m = 0; m < 1440; m++) { const night = m < 600; school._schedule(zctx, night ? `n${Z.day}` : `d${Z.day}`, night ? Z.day : null, 2, night ? 50 : 10, start); }
+      perDay.push(others - o0);
+    }
+    Z.day++; school.graduate(zctx);
+    const tr = Z.citizens.filter(a => a.enrolled); const by = day => tr.filter(a => a.enrolled.day === day).map(a => a.enrolled.lessons).sort((x, y) => x - y);
+    const med = arr => arr.length ? arr[Math.floor(arr.length / 2)] : null;
+    const out = { share, offDay, newbornDay1Median: med(by(firstDay)), newbornDay1Min: by(firstDay)[0], backlogBelow30: tr.filter(a => a.enrolled.day <= firstDay - 1 && a.enrolled.lessons < 30).length,
+      graduated: tr.filter(a => a.enrolled.graduated != null).length, stillTraining: tr.filter(a => a.enrolled.graduated == null).length, othersPerDay: perDay };
+    school.TRAINEE.SHARE = keep; school._resetSchool();
+    return out;
+  };
+  const before = await sim(0); const after = await sim(school.TRAINEE.SHARE); const outage = await sim(school.TRAINEE.SHARE, 103);
+  console.log(`  (before: ${JSON.stringify(before)})`);
+  console.log(`  (after:  ${JSON.stringify(after)})`);
+  console.log(`  (after, local brain off for day 3: ${JSON.stringify(outage)})`);
+  check('trainees first: a student born on the first day has 30 lessons within 5 days (before the fix the same student had far fewer)', after.newbornDay1Min >= 30 && before.newbornDay1Median < 30, JSON.stringify({ before: before.newbornDay1Median, after: after.newbornDay1Min }));
+  // everyone who can graduate within the 5 days does: the 800 of the backlog and the 100 born on the first day (900)
+  check('trainees first: the 800 already late catch up (none under 30 lessons after 5 days) and all who can, graduate (about 900, before the fix about 600)', after.backlogBelow30 === 0 && after.graduated >= 880 && after.graduated > before.graduated + 200, JSON.stringify({ before, after }));
+  check('trainees first: everyone else still gets lessons every day (at least 80% of what they had before)', after.othersPerDay.every((n, i) => n >= before.othersPerDay[i] * 0.8 && n > 10000), JSON.stringify({ before: before.othersPerDay, after: after.othersPerDay }));
+  check('trainees first: after a day with the local brain off, the trainees catch up (30 lessons within the 5 days all the same)', outage.newbornDay1Min >= 30 && outage.backlogBelow30 === 0, JSON.stringify(outage));
+  check('trainees first: the graduation rule itself is unchanged (5 days, 30 lessons, 60%)', school.GRAD_DAYS === 5 && school.GRAD_LESSONS === 30 && school.GRAD_ACCURACY === 0.6);
+  // a restart does not start the day's quota from zero: the day's start is kept on the citizen (enrolled.today)
+  {
+    school._resetSchool();
+    const adults = Array.from({ length: 30 }, (_, i) => ({ id: `rs${i}`, name: `R ${i}`, city: 'neura', status: 'free', wallet: 300, traits, bio: 'Nurse in Neura City.', diary: [], practice: {}, quals: {}, record: [], lessons: {}, joinedDay: 0, training: [], occupation: 'adult' }));
+    const t = { ...adults[0], id: 'rstrainee', name: 'R T' }; school.enrol(t, 200);
+    const R = { day: 201, foundedAt: 0, policy: { wage: 100, taxRate: 0.1, ubi: 20 }, cities: { neura: { health: 70, budget: 0 } }, treasury: 0, citizens: [...adults.slice(1), t], seats: {}, elections: { list: [] }, applications: {}, police: { incidents: [] }, academy: { rooms: [] }, feed: {} };
+    const rctx = { S: R, cfg: { dayMs: 86400000 }, hourMs: () => 3600000, say() {}, agent: id => R.citizens.find(x => x.id === id), record() {}, log() {}, llm: { json: () => null } };
+    t.enrolled.lessons = 12; t.enrolled.recent = '1'.repeat(12); t.enrolled.today = { day: 201, start: 6 }; // already had today's 6 (on track: 2 days x 6)
+    school._resetSchool(); // the restart: the scheduler's memory is gone, the citizen's record is not
+    let front = 0; school._schedule(rctx, 'd201', null, 2, 40, (a, f) => { a.schoolSession.n++; if (f) front++; return true; });
+    check('trainees first: after a restart the day\'s quota is not given again (kept on the citizen, enrolled.today)', front === 0 && t.enrolled.today.start === 6, JSON.stringify({ front, today: t.enrolled.today }));
+    school._resetSchool();
+  }
+}
+
 console.log(`smoke:school: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
