@@ -125,7 +125,9 @@ node scripts/local-brain.mjs      # reads COUNTRY_URL, WORKER_TOKEN, OLLAMA_MODE
 The runner gives up on a call that hangs: `SERVER_TIMEOUT_MS` (default `30000`) for a call to the server,
 `BACKEND_TIMEOUT_MS` (default `170000`) for Ollama or llama-server; both at least 1000. It writes a short trace of
 what it does to `LOCAL_BRAIN_TRACE` (default `%TEMP%\itera-local-brain-trace.log`), cut at 512 KB with one older copy
-kept as `.1`.
+kept as `.1`. Jobs that ask the model to reason first get up to `REASON_MAX_TOKENS` tokens (default `1500`, 200–8000)
+and `REASON_TIMEOUT_MS` (default `190000`); on llama-server the runner takes turns between reasoning jobs
+(`REASON_TURN_MS`, default `75000`) and adapter jobs (`LORA_TURN_MS`, default `45000`).
 
 ## How it is built
 
