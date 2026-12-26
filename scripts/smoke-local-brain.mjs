@@ -11,6 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { smartAnswer } from './smoke-agents.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// RUNNER_FILE: test a new runner from a copy first (the owner's runner reloads scripts/local-brain.mjs the moment it
+// is saved, so a new version is saved there only once it passes)
+const RUNNER_FILE = process.env.RUNNER_FILE || 'scripts/local-brain.mjs';
+const RV = Number(process.env.RUNNER_VERSION_EXPECTED) || 9; // the runner version these checks expect
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-local-'));
 // every runner this test starts writes its trace here, never to the real runner's trace file (16 Dec)
 const TRACE = path.join(DATA, 'trace.log');
@@ -21,12 +25,15 @@ const PORT = await new Promise((resolve, reject) => { const s = net.createServer
 const TOKEN = 'local-test-token-' + Math.random().toString(36).slice(2);
 let asked = 0;
 const lifePrompts = [];
+const ollamaReason = []; let ollamaReasonCut = false;
 
 const ollama = http.createServer((req, res) => {
   let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [{ name: 'qwen3:8b', model: 'qwen3:8b' }] }));
     const body = JSON.parse(b || '{}'); asked++;
+    // (27 Dec) a reasoning job (think: true): the thinking comes apart from the answer, as Ollama gives it
+    if (body.think === true) { ollamaReason.push(body); return res.end(JSON.stringify({ message: { role: 'assistant', content: ollamaReasonCut ? '' : '{"vote":"no"}', thinking: 'weighing both sides of it' }, done_reason: ollamaReasonCut ? 'length' : 'stop', prompt_eval_count: 300, eval_count: 900 })); }
     const userText = String(body.messages?.find(m => m.role === 'user')?.content || '');
     if (/What do you do now\?/.test(userText)) lifePrompts.push(userText);
     // a citizen offered 'voice' takes it (their own opinion, or backing an open one) so the whole path is tested:
@@ -297,7 +304,7 @@ try {
   const none = await fetch(`http://127.0.0.1:${PORT}/api/worker/pull`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   check('worker endpoints refuse a missing token', none.status === 401);
 
-  worker = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: { ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '3' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  worker = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: { ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '3' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let wlog = ''; worker.stdout.on('data', d => { wlog += d; }); worker.stderr.on('data', d => { wlog += d; });
 
   let s = null;
@@ -359,7 +366,7 @@ try {
   check('nobody is counted as working a refused second shift', diaries.every(x => /^worked/.test(x.line)), JSON.stringify(diaries.slice(-3)));
   // the runner under local-brain.cmd reloads itself when its code changes (exit 3 = start the new code)
   const watch = path.join(DATA, 'watch.txt'); fs.writeFileSync(watch, 'v1');
-  const sup = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: { ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '1', LOCAL_BRAIN_SUPERVISED: '1', LOCAL_BRAIN_WATCH: watch, RELOAD_CHECK_MS: '300' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const sup = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: { ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '1', LOCAL_BRAIN_SUPERVISED: '1', LOCAL_BRAIN_WATCH: watch, RELOAD_CHECK_MS: '300' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let slog = ''; sup.stdout.on('data', d => { slog += d; });
   const code = await new Promise(res => { sup.on('exit', c => res(c)); setTimeout(() => { fs.writeFileSync(watch, 'v2'); fs.utimesSync(watch, new Date(), new Date(Date.now() + 5000)); }, 1500); setTimeout(() => { sup.kill(); res('timeout'); }, 15000); });
   check('the supervised runner restarts itself with new code (exit 3)', code === 3 && /restarting with the new code/.test(slog), `${code} ${slog.slice(-200)}`);
@@ -368,12 +375,13 @@ try {
   {
     const t = traceOf(sup.pid); const all = (() => { try { return fs.readFileSync(TRACE, 'utf8'); } catch { return ''; } })();
     check('trace: the runner writes a start line, heartbeats and its own stop ("exit code=3 (new code: reloading)") to LOCAL_BRAIN_TRACE',
-      t.some(l => / v7 start supervised=1 backend=ollama/.test(l)) && t.some(l => / heartbeat answered=\d+ failed=\d+ tooLong=\d+ rssMB=\d+/.test(l)) && /exit code=3 \(new code: reloading\)/.test(t.at(-1) || ''), JSON.stringify(t.slice(-3)));
-    check('trace: no token in it, only times, process ids, counts and short lines', all.length > 0 && !all.includes(TOKEN) && all.split('\n').filter(Boolean).every(l => /^\d{4}-\d\d-\d\dT[\d:.]+Z pid=\d+ ppid=\d+ v7 (start|heartbeat|exit|signal|crash)\b/.test(l) && l.length < 320), all.split('\n').find(l => l && !/ v7 (start|heartbeat|exit|signal|crash)\b/.test(l)));
+      t.some(l => new RegExp(` v${RV} start supervised=1 backend=ollama`).test(l)) && t.some(l => / heartbeat answered=\d+ failed=\d+ tooLong=\d+ rssMB=\d+/.test(l)) && /exit code=3 \(new code: reloading\)/.test(t.at(-1) || ''), JSON.stringify(t.slice(-3)));
+    check('trace: no token in it, only times, process ids, counts and short lines', all.length > 0 && !all.includes(TOKEN) && all.split('\n').filter(Boolean).every(l => new RegExp(`^\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z pid=\\d+ ppid=\\d+ v${RV} (start|heartbeat|exit|signal|crash)\\b`).test(l) && l.length < 320), all.split('\n').find(l => l && !new RegExp(` v${RV} (start|heartbeat|exit|signal|crash)\\b`).test(l)));
   }
   // ---- llama.cpp backend (owner, 14 Nov): llama-server with the general LoRA, a mock here
   worker?.kill(); await wait(500);
   const llamaBodies = []; let llamaHealth = 'ok'; let llamaIds = [0]; let llamaTooLong = false; let llamaHang = false;
+  const llamaActive = { reason: 0, lora: 0 }; let llamaMixed = false; let llamaReasonCut = false; let llamaReasonDelay = 0; let llamaLoraDelay = 0;
   const llama = http.createServer((req, res) => {
     let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
       if (req.url === '/health') { res.writeHead(llamaHealth === 'ok' ? 200 : 503, { 'content-type': 'application/json' }); return res.end(JSON.stringify(llamaHealth === 'ok' ? { status: 'ok' } : { error: { code: 503, message: 'Loading model' } })); }
@@ -387,13 +395,21 @@ try {
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end('{}'); }
       const body = JSON.parse(b || '{}'); llamaBodies.push(body);
       const userText = String(body.messages?.find(m => m.role === 'user')?.content || '');
-      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: `<think>\n\n</think>${smartAnswer(userText)}` } }], usage: { prompt_tokens: 300, completion_tokens: 20 } }));
+      // (27 Dec) reasoning jobs (thinking on) and adapter jobs: which kinds are in flight together (llama-server would
+      // make them take turns), the thinking in the content and apart (reasoning_content), cut off when told so
+      const kind = body.chat_template_kwargs?.enable_thinking === true ? 'reason' : 'lora';
+      llamaActive[kind]++; if (llamaActive.reason && llamaActive.lora) llamaMixed = true;
+      const done = payload => { llamaActive[kind]--; res.end(JSON.stringify(payload)); };
+      if (kind === 'reason') return setTimeout(() => done(llamaReasonCut
+        ? { choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '<think>Still weighing the first point, and then the second' } }], usage: { prompt_tokens: 300, completion_tokens: 1500 } }
+        : { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '<think>The charge is serious. On the other hand the evidence is thin.</think>\n{"vote":"yes","reason":"the evidence holds"}', reasoning_content: 'hidden reasoning text' } }], usage: { prompt_tokens: 300, completion_tokens: 600 } }), llamaReasonDelay);
+      setTimeout(() => done({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: `<think>\n\n</think>${smartAnswer(userText)}` } }], usage: { prompt_tokens: 300, completion_tokens: 20 } }), llamaLoraDelay);
     });
   });
   await new Promise(r => llama.listen(0, '127.0.0.1', r));
   const LLAMA = `http://127.0.0.1:${llama.address().port}`;
   const llamaEnv = extra => ({ ...process.env, COUNTRY_URL: `http://127.0.0.1:${PORT}`, WORKER_TOKEN: TOKEN, LOCAL_BACKEND: 'llamacpp', LLAMA_URL: LLAMA, PARALLEL: '2', LLAMA_LORAS: '', LLAMA_LORA_SCALE: '', ...extra });
-  const runOnce = extra => new Promise(res => { const p = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv(extra), stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; p.stdout.on('data', d => { o += d; }); p.stderr.on('data', d => { o += d; }); p.on('exit', c => res({ code: c, out: o, pid: p.pid })); setTimeout(() => { p.kill(); }, 8000); });
+  const runOnce = extra => new Promise(res => { const p = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv(extra), stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; p.stdout.on('data', d => { o += d; }); p.stderr.on('data', d => { o += d; }); p.on('exit', c => res({ code: c, out: o, pid: p.pid })); setTimeout(() => { p.kill(); }, 8000); });
   try {
     llamaHealth = 'loading';
     const notReady = await runOnce({});
@@ -407,7 +423,7 @@ try {
     check('llamacpp: no llama-server at LLAMA_URL stops the runner with a clear message', noServer.code === 1 && /llama-server is not running/.test(noServer.out), noServer.out.slice(0, 200));
     check('trace: a runner that stops itself says so with its code and last error ("exit code=1 last error: llama-server is not running ...")', /exit code=1 last error: llama-server is not running/.test(traceOf(noServer.pid).at(-1) || ''), JSON.stringify(traceOf(noServer.pid)));
 
-    const lw = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({}), stdio: ['ignore', 'pipe', 'pipe'] });
+    const lw = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({}), stdio: ['ignore', 'pipe', 'pipe'] });
     let llog = ''; lw.stdout.on('data', d => { llog += d; }); lw.stderr.on('data', d => { llog += d; });
     let ls = null; const lengines = new Set();
     // until a decision carries the llama engine too (ticket #666: read too early, 1 run in 81 missed it)
@@ -427,13 +443,13 @@ try {
     check('llamacpp: the runner says its backend, adapter and scale', /qwen3:8b\+general via llama-server .*adapter scale 1/.test(llog) && /daily-life temperature 0\.9 \(exams 0\.4\)/.test(llog), llog.slice(0, 200));
     // LLAMA_LORA_SCALE=0: the plain base model, every loaded adapter named at 0, and the label without +general
     llamaBodies.length = 0; llamaIds = [0, 1];
-    const base = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ LLAMA_LORA_SCALE: '0' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const base = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ LLAMA_LORA_SCALE: '0' }), stdio: ['ignore', 'pipe', 'pipe'] });
     let bs = null;
     for (let i = 0; i < 20; i++) { await wait(1000); bs = await get('/api/state'); if (llamaBodies.length >= 3 && bs.localBrain?.model === 'llamacpp/qwen3:8b') break; }
     base.kill();
     check('LLAMA_LORA_SCALE=0 rolls back to the base model: every adapter off, label llamacpp/qwen3:8b', llamaBodies.length > 0 && llamaBodies.every(x => JSON.stringify(x.lora) === '[{"id":0,"scale":0},{"id":1,"scale":0}]') && bs.localBrain?.model === 'llamacpp/qwen3:8b', JSON.stringify({ lora: llamaBodies[0]?.lora, model: bs?.localBrain?.model }));
     // the real server keeps what the runner says it is (cleanRunner, ticket #562)
-    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === 7, JSON.stringify(ls.localBrain?.runner));
+    check('the runner tells the server its backend, adapter and scale (localBrain.runner)', ls.localBrain?.runner?.backend === 'llamacpp' && ls.localBrain.runner.adapter === 'general' && ls.localBrain.runner.loraScale === 1 && ls.localBrain.runner.version === RV, JSON.stringify(ls.localBrain?.runner));
     // ticket #562: each school job carries its field (job.domain); the runner maps it to an adapter it has checked is
     // loaded, else general. A small stand-in republic hands out jobs with known fields, so this never depends on the
     // test republic happening to teach a field lesson in time (ticket #568: 0 field jobs in one run).
@@ -451,7 +467,7 @@ try {
     });
     await new Promise(r => fake.listen(0, '127.0.0.1', r));
     llamaBodies.length = 0; llamaIds = [0, 1];
-    const per = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${fake.address().port}`, PARALLEL: '1', LLAMA_LORAS: 'general:0,law:1' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const per = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${fake.address().port}`, PARALLEL: '1', LLAMA_LORAS: 'general:0,law:1' }), stdio: ['ignore', 'pipe', 'pipe'] });
     for (let i = 0; i < 40 && fakeAnswers.length < DOMAINS.length; i++) await wait(250);
     await wait(1500); // one more pull after the last answer: it carries the final byAdapter counts
     per.kill();
@@ -463,11 +479,11 @@ try {
     check('llamacpp: each answer is labelled with the adapter that gave it (+law, else +general)', [0, 4, 5].every(i => labels[i] === 'llamacpp/qwen3:8b+law') && [1, 2, 3].every(i => labels[i] === 'llamacpp/qwen3:8b+general'), JSON.stringify(labels));
     check('llamacpp: the pull carries backend, adapter and scale in runner', fakeRunner?.backend === 'llamacpp' && fakeRunner.adapter === 'general' && fakeRunner.loraScale === 1, JSON.stringify(fakeRunner));
     // owner, 15 Nov: field LoRAs live; the status names every adapter in use and counts the answers of each
-    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === 7, JSON.stringify(fakeRunner));
+    check('llamacpp: runner.adapters lists every adapter in use, runner.byAdapter counts the answers of each (law 3, general 3)', JSON.stringify(fakeRunner?.adapters) === '["general","law"]' && JSON.stringify(fakeRunner?.byAdapter) === '{"general":3,"law":3}' && fakeRunner.version === RV, JSON.stringify(fakeRunner));
     // the same stand-in republic, a runner that only pulls: LLAMA_LORA_SCALE=0 (none in use) and more than 32 adapters
     const statusOf = async extra => {
       const before = pulls; pulls = DOMAINS.length; // no more jobs: only the status
-      const p = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${fake.address().port}`, PARALLEL: '1', ...extra }), stdio: ['ignore', 'pipe', 'pipe'] });
+      const p = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${fake.address().port}`, PARALLEL: '1', ...extra }), stdio: ['ignore', 'pipe', 'pipe'] });
       fakeRunner = null; for (let i = 0; i < 40 && !fakeRunner; i++) await wait(250);
       p.kill(); void before; return fakeRunner;
     };
@@ -483,7 +499,7 @@ try {
     // pause, never counted toward stopping the runner; the log says it once a minute, not once per failure
     llamaIds = [0]; llamaBodies.length = 0; llamaTooLong = true;
     const ans0 = (await get('/api/state')).localBrain?.answered || 0;
-    const tl = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ BACKEND_FAILS_MAX: '3', TOO_LONG_LOG_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const tl = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ BACKEND_FAILS_MAX: '3', TOO_LONG_LOG_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
     let tlog = ''; tl.stdout.on('data', d => { tlog += d; }); tl.stderr.on('data', d => { tlog += d; });
     for (let i = 0; i < 40 && !(llamaBodies.length >= 8 && /prompts too long for context/.test(tlog)); i++) await wait(500);
     const alive = tl.exitCode === null; tl.kill(); llamaTooLong = false; await wait(300);
@@ -507,7 +523,7 @@ try {
     // answers: one line per call that ran out, the question reported failed at once, the runner goes on
     llamaBodies.length = 0; llamaHang = true;
     const ah0 = (await get('/api/state')).localBrain?.answered || 0;
-    const hg = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ BACKEND_TIMEOUT_MS: '1500', BACKEND_FAILS_MAX: '50' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const hg = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ BACKEND_TIMEOUT_MS: '1500', BACKEND_FAILS_MAX: '50' }), stdio: ['ignore', 'pipe', 'pipe'] });
     let hlog = ''; hg.stdout.on('data', d => { hlog += d; }); hg.stderr.on('data', d => { hlog += d; });
     for (let i = 0; i < 40 && (hlog.match(/llama-server: no answer in 2 s/g) || []).length < 3; i++) await wait(500);
     const hAlive = hg.exitCode === null; hg.kill(); llamaHang = false; await wait(300);
@@ -516,12 +532,104 @@ try {
       hAlive && (hlog.match(/llama-server: no answer in 2 s/g) || []).length >= 3 && ah1 > ah0, JSON.stringify({ alive: hAlive, reported: ah1 - ah0, log: hlog.slice(-300) }));
     // a server that never answers the pull: the same, one line and on with the loop
     const deaf = http.createServer(() => { /* never answers */ }); await new Promise(r => deaf.listen(0, '127.0.0.1', r));
-    const dl = spawn(process.execPath, ['scripts/local-brain.mjs'], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${deaf.address().port}`, SERVER_TIMEOUT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const dl = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${deaf.address().port}`, SERVER_TIMEOUT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'] });
     let dlog = ''; dl.stdout.on('data', d => { dlog += d; }); dl.stderr.on('data', d => { dlog += d; });
     for (let i = 0; i < 30 && !/server \/api\/worker\/pull: no answer in 2 s/.test(dlog); i++) await wait(500);
     const dAlive = dl.exitCode === null; dl.kill(); deaf.closeAllConnections?.(); deaf.close();
     check('a server that never answers the pull: "server /api/worker/pull: no answer in 2 s" and the runner keeps going (runner v6+)',
       dAlive && /server \/api\/worker\/pull: no answer in 2 s/.test(dlog), JSON.stringify({ alive: dAlive, log: dlog.slice(-300) }));
+
+    // ---- (27 Dec, owner) jobs that ask the model to reason first (job.reason === true, a ballot on a hard question):
+    // thinking on, every adapter at 0, 1500 tokens, a longer time limit of their own; the thinking never reaches the
+    // republic, an answer cut off by the token limit is reported failed, and reasoning jobs never share a batch with
+    // adapter jobs (llama-server would make the two kinds take turns)
+    const runJobs = async (jobs, extra, until = 6, ms = 20000) => {
+      let k = 0; const answers = []; let lastRunner = null;
+      const srv2 = http.createServer((req, res) => {
+        let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
+          const body = JSON.parse(b || '{}'); res.writeHead(200, { 'content-type': 'application/json' });
+          if (req.url === '/api/worker/answer') { answers.push(...(body.answers || []).map(a => ({ ...a, at: Date.now() }))); return res.end('{"ok":true}'); }
+          lastRunner = body.runner; res.end(JSON.stringify({ jobs: k < jobs.length ? [jobs[k++]] : [] }));
+        });
+      });
+      await new Promise(r => srv2.listen(0, '127.0.0.1', r));
+      const p = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: { ...llamaEnv({}), ...extra, COUNTRY_URL: `http://127.0.0.1:${srv2.address().port}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = ''; p.stdout.on('data', d => { log += d; }); p.stderr.on('data', d => { log += d; });
+      const t0 = Date.now(); for (let i = 0; i < ms / 100 && answers.length < until; i++) await wait(100);
+      const alive = p.exitCode === null; p.kill(); srv2.closeAllConnections?.(); srv2.close();
+      return { answers, log, alive, ms: Date.now() - t0, runner: lastRunner };
+    };
+    const vote = id => ({ id, system: 'You are a member of the Council.', user: 'Should the minister be impeached? Weigh the evidence. Reply with JSON {"vote":"yes|no","reason":"..."}', format: 'json', options: ['yes', 'no'], reason: true });
+    const plain = (id, i) => (i % 2 ? { id, system: 'You study.', user: `Question: q${i}\nA) yes\nB) no`, format: 'letter' } : { id, system: 'You live.', user: 'What do you do now? Reply with JSON only: {"act":"rest"}', format: 'json' });
+    llamaIds = [0, 1]; llamaBodies.length = 0; llamaMixed = false; llamaReasonDelay = 600; llamaLoraDelay = 150;
+    const mix = [vote('vote:r1:1'), plain('life:p1:1', 0), plain('school:p2:1', 1), vote('vote:r2:1'), plain('school:p3:1', 3), plain('life:p4:1', 4)];
+    const r1 = await runJobs(mix, { PARALLEL: '3', LLAMA_LORAS: 'general:0,law:1' });
+    const rb = llamaBodies.filter(x => x.chat_template_kwargs?.enable_thinking === true); const nb = llamaBodies.filter(x => x.chat_template_kwargs?.enable_thinking !== true);
+    check('reason jobs: thinking on, every adapter at 0 (the base model reasons), 1,500 tokens at most, no JSON grammar', rb.length === 2 && rb.every(x => x.max_tokens === 1500 && JSON.stringify(x.lora) === '[{"id":0,"scale":0},{"id":1,"scale":0}]' && !x.response_format), JSON.stringify(rb.map(x => ({ t: x.max_tokens, lora: x.lora, rf: x.response_format }))));
+    check('reason jobs: other jobs are unchanged (thinking off, 400 tokens, the general adapter on)', nb.length === 4 && nb.every(x => x.chat_template_kwargs?.enable_thinking === false && x.max_tokens === 400 && JSON.stringify(x.lora) === '[{"id":0,"scale":1},{"id":1,"scale":0}]'), JSON.stringify(nb.map(x => x.lora)));
+    const rv = r1.answers.filter(a => /^vote:/.test(a.id));
+    check('reason jobs: the answer sent is the answer alone (no <think>, no reasoning_content), labelled llamacpp/qwen3:8b+think', rv.length === 2 && rv.every(a => a.text === '{"vote":"yes","reason":"the evidence holds"}' && a.model === 'llamacpp/qwen3:8b+think') && !r1.answers.some(a => /<think>|hidden reasoning|weighing/.test(a.text)), JSON.stringify(r1.answers.map(a => [a.id, a.text, a.model])));
+    check('reason jobs: a reasoning job and an adapter job are never in flight together (they run in groups, so llama-server never makes them take turns)', !llamaMixed && r1.answers.length === 6, JSON.stringify({ mixed: llamaMixed, answered: r1.answers.length, log: r1.log.slice(-200) }));
+    console.log(`  (2 reasoning jobs among 4 others, 3 at a time, mock 600 ms a reasoning answer and 150 ms another: all answered in ${r1.ms} ms, order ${r1.answers.map(a => a.id.split(':')[1]).join(' ')})`);
+    // cut off by the token limit: reported failed (an empty answer, the republic takes its fallback), never half an answer
+    llamaReasonCut = true; llamaBodies.length = 0;
+    const r2 = await runJobs([vote('vote:cut:1')], { PARALLEL: '1' }, 1, 8000);
+    llamaReasonCut = false;
+    check('reason jobs: an answer cut off by the token limit is reported failed (empty), not sent half-done; the runner goes on', r2.answers.length === 1 && r2.answers[0].text === '' && r2.alive && /reasoning cut off/.test(r2.log), JSON.stringify({ answers: r2.answers, log: r2.log.slice(-200) }));
+    // their own time limit, longer than the others'
+    llamaReasonDelay = 1500; llamaBodies.length = 0;
+    const r3 = await runJobs([vote('vote:slow:1')], { PARALLEL: '1', BACKEND_TIMEOUT_MS: '800', REASON_TIMEOUT_MS: '4000' }, 1, 8000);
+    llamaReasonDelay = 0; llamaLoraDelay = 0;
+    check('reason jobs: their own longer time limit (REASON_TIMEOUT_MS, default 190 s) instead of the 170 s of the others', r3.answers.length === 1 && r3.answers[0].text === '{"vote":"yes","reason":"the evidence holds"}' && !/no answer in/.test(r3.log), JSON.stringify({ answers: r3.answers, log: r3.log.slice(-200) }));
+    check('reason jobs: the runner says it is version 8 or later (it knows job.reason)', r1.runner?.version >= 8, JSON.stringify(r1.runner));
+    // Ollama: think: true and 1500 tokens; the thinking comes apart and is never sent; cut off = failed
+    ollamaReason.length = 0;
+    const o1 = await runJobs([vote('vote:ol:1')], { LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '1' }, 1, 8000);
+    ollamaReasonCut = true;
+    const o2 = await runJobs([vote('vote:ol:2')], { LOCAL_BACKEND: 'ollama', OLLAMA_URL: OLLAMA, OLLAMA_MODEL: 'qwen3:8b', PARALLEL: '1' }, 1, 8000);
+    ollamaReasonCut = false;
+    check('reason jobs on Ollama: think on, 1,500 tokens, the answer alone (ollama/qwen3:8b+think); cut off = reported failed', ollamaReason.length === 2 && ollamaReason.every(x => x.think === true && x.options?.num_predict === 1500) && o1.answers[0]?.text === '{"vote":"no"}' && o1.answers[0]?.model === 'ollama/qwen3:8b+think' && o2.answers[0]?.text === '', JSON.stringify({ o1: o1.answers, o2: o2.answers, bodies: ollamaReason.map(x => ({ think: x.think, n: x.options?.num_predict })) }));
+
+    // ---- (27 Dec, owner) fair turns during a national vote: the republic keeps 2 reasoning jobs ready all the time
+    // (at most 2 out at once, reasoning first, as src/brains.ts does) and the adapter jobs never run out. Both kinds
+    // must move forward turn after turn, never share a batch, and no job may sit in the runner past its limit
+    // (a reasoning job's lease counted from the pull, an adapter job's limit). Times are compressed: lease 8 s,
+    // adapter limit 6 s, turns 1.5 s / 0.9 s, mock 600 ms a reasoning answer and 150 ms another.
+    const LEASE = 8000, LORA_LIMIT = 6000;
+    const runStreams = async (voting, ms) => {
+      let n = 0; const jobs = new Map();
+      const srv3 = http.createServer((req, res) => {
+        let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
+          const body = JSON.parse(b || '{}'); res.writeHead(200, { 'content-type': 'application/json' }); const now = Date.now();
+          if (req.url === '/api/worker/answer') { for (const a of body.answers || []) { const j = jobs.get(a.id); if (j && j.answeredAt == null) { j.answeredAt = now; j.text = a.text; } } return res.end('{"ok":true}'); }
+          const reasonOut = [...jobs.values()].filter(j => j.kind === 'reason' && j.answeredAt == null && now - j.pulledAt <= LEASE).length;
+          const job = voting && reasonOut < 2 ? vote(`vote:s${++n}:1`) : plain(`life:s${++n}:1`, n);
+          jobs.set(job.id, { kind: job.reason ? 'reason' : 'lora', pulledAt: now, answeredAt: null, text: null });
+          res.end(JSON.stringify({ jobs: [job] }));
+        });
+      });
+      await new Promise(r => srv3.listen(0, '127.0.0.1', r));
+      const p = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: { ...llamaEnv({}), PARALLEL: '4', LLAMA_LORAS: 'general:0,law:1', REASON_TURN_MS: '1500', LORA_TURN_MS: '900', REASON_LEASE_MS: String(LEASE), LORA_LIMIT_MS: String(LORA_LIMIT), COUNTRY_URL: `http://127.0.0.1:${srv3.address().port}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let log = ''; p.stdout.on('data', d => { log += d; }); p.stderr.on('data', d => { log += d; });
+      await wait(700); const t0 = Date.now(); // past the ready check
+      await wait(ms); const end = Date.now();
+      p.kill(); srv3.closeAllConnections?.(); srv3.close();
+      const all = [...jobs.values()];
+      const done = all.filter(j => j.answeredAt != null && j.answeredAt >= t0 && j.text);
+      const perMin = kind => Math.round(done.filter(j => j.kind === kind).length / ((end - t0) / 60000));
+      const longest = kind => Math.max(0, ...all.filter(j => j.kind === kind).map(j => (j.answeredAt ?? end) - j.pulledAt));
+      const thirds = [0, 1, 2].map(i => { const a = t0 + (i * (end - t0)) / 3, z = t0 + ((i + 1) * (end - t0)) / 3; const d = done.filter(j => j.answeredAt >= a && j.answeredAt < z); return { reason: d.filter(j => j.kind === 'reason').length, lora: d.filter(j => j.kind === 'lora').length }; });
+      return { log, perMin, longest, thirds, failed: all.filter(j => j.answeredAt != null && !j.text).length };
+    };
+    llamaMixed = false; llamaReasonDelay = 600; llamaLoraDelay = 150;
+    const sv = await runStreams(true, 12000);
+    const vMixed = llamaMixed; llamaMixed = false;
+    const sb = await runStreams(false, 6000);
+    llamaReasonDelay = 0; llamaLoraDelay = 0;
+    check('fair turns: with reasoning jobs always ready and adapter jobs never running out, both kinds are answered in every third of the run (neither kind is stuck)', sv.thirds.every(t => t.reason >= 1 && t.lora >= 1) && !sv.failed, JSON.stringify({ thirds: sv.thirds, failed: sv.failed, log: sv.log.slice(-300) }));
+    check('fair turns: the two kinds are never in flight together, and no job had to be started out of turn', !vMixed && !/started anyway/.test(sv.log), JSON.stringify({ mixed: vMixed, log: sv.log.slice(-300) }));
+    check(`fair turns: no job sits in the runner past its limit (reasoning ${sv.longest('reason')} ms from the pull, lease ${LEASE}; adapter ${sv.longest('lora')} ms, limit ${LORA_LIMIT})`, sv.longest('reason') < LEASE && sv.longest('lora') < LORA_LIMIT, '');
+    console.log(`  (mock, 4 at a time: adapter jobs answered ${sv.perMin('lora')}/min during the vote (and ${sv.perMin('reason')} reasoning/min) against ${sb.perMin('lora')}/min with no vote; by third ${JSON.stringify(sv.thirds)})`);
   } finally { llama.close(); }
 
   // ---- local-brain.cmd (owner, 14 Nov): llama.cpp by default, llama-server started when it does not answer

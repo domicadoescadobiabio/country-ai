@@ -23,6 +23,8 @@
 //   LLAMA_LORA_SCALE strength of the adapter (default 1; 0 = the plain base model, a quick rollback)
 //   PARALLEL         questions answered at the same time (default 2)
 //   LIFE_TEMPERATURE sampling temperature for daily-life thoughts (default 0.9; exams and votes stay at 0.4)
+//   REASON_MAX_TOKENS / REASON_TIMEOUT_MS  for jobs that ask the model to reason first (default 1500 / 190000)
+//   REASON_TURN_MS / LORA_TURN_MS  turns of reasoning jobs and adapter jobs on llama-server (default 75000 / 45000)
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +33,7 @@ import { loadDotEnv } from '../src/util.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 loadDotEnv(path.join(ROOT, '.env.local-brain'));
-const RUNNER_VERSION = 7; // what each version changed: see RUNNER below
+const RUNNER_VERSION = 9; // what each version changed: see RUNNER below
 
 // ---------------------------------------------------------------- trace (owner, 16 Dec)
 // The window of local-brain.cmd once vanished without a word. Every runner now leaves a trace on this machine: a
@@ -105,7 +107,9 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // 4 = adapters (every adapter in use: in LLAMA_LORAS and loaded by llama-server) and byAdapter (answers per adapter);
 // 5 = a prompt too long for the context is reported failed at once (no retry, no wait), logged once a minute;
 // 6 = every call out has a time limit (server 30 s, model 170 s); a model call that runs out is reported failed;
-// 7 = a trace file on this machine (start, a heartbeat a minute, how it stopped), see "trace" at the top.
+// 7 = a trace file on this machine (start, a heartbeat a minute, how it stopped), see "trace" at the top;
+// 8 = job.reason: the model reasons before it answers (thinking on, every adapter at 0, 1500 tokens, 190 s), see below;
+// 9 = fair turns on llama-server: reasoning jobs and adapter jobs take turns, neither waits past its limit (see "turns").
 // adapter stays 'general' (or 'none') for servers that only know that field. (RUNNER_VERSION is set at the top.)
 const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
@@ -119,7 +123,7 @@ function setAdaptersInUse() {
 const countAdapter = name => { if (name && Object.hasOwn(RUNNER.byAdapter || {}, name)) RUNNER.byAdapter[name]++; };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const stats = Object.assign(tstats, { started: Date.now(), tokens: 0 }); // answered, failed, tooLong: the trace's heartbeat reads them
+const stats = Object.assign(tstats, { started: Date.now(), tokens: 0, reasoned: 0, cut: 0 }); // answered, failed, tooLong: the trace's heartbeat reads them
 // prompts too long for the context in the last minute: one log line a minute instead of one per failure (owner, 29 Nov)
 const tooLongWindow = { n: 0, largest: 0 };
 
@@ -128,6 +132,17 @@ const tooLongWindow = { n: 0, largest: 0 };
 // signal aborts the read too). SERVER_TIMEOUT_MS / BACKEND_TIMEOUT_MS: tests.
 const SERVER_TIMEOUT_MS = Math.max(1000, Number(process.env.SERVER_TIMEOUT_MS) || 30000);
 const BACKEND_TIMEOUT_MS = Math.max(1000, Number(process.env.BACKEND_TIMEOUT_MS) || 170000);
+// ---------------------------------------------------------------- reasoning (owner, 27 Dec)
+// A yes/no ballot answered with no thinking follows the order of the options (measured on llama-server: 8-0 / 0-8
+// whichever came first). Given time to think, the base model weighs the question (5-0 / 5-0 on a hard one); the
+// LoRA cut its thinking short (about 120 tokens). So a job with job.reason === true is answered with thinking on,
+// every adapter at 0, up to REASON_MAX_TOKENS (about 600 used, at most about 1,070 measured) and its own time limit
+// (about 40 s an answer with 4 at once). The thinking is dropped before the answer is sent; an answer cut off by
+// the token limit is reported failed (the republic takes its fallback), never sent half-done.
+const REASON_MAX_TOKENS = Math.round(num('REASON_MAX_TOKENS', 1500, 200, 8000));
+const REASON_TIMEOUT_MS = Math.max(1000, Number(process.env.REASON_TIMEOUT_MS) || 190000);
+const isReason = job => job?.reason === true;
+const cutOff = () => Object.assign(new Error(`reasoning cut off at ${REASON_MAX_TOKENS} tokens: reported failed`), { cut: true });
 const timedOut = e => e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.cause?.name === 'TimeoutError';
 async function timed(what, ms, run) {
   try { return await run(AbortSignal.timeout(ms)); }
@@ -153,31 +168,39 @@ function instructions(job) {
 const temperature = job => (String(job.id).startsWith('life:') ? LIFE_TEMP : 0.4);
 const messages = job => [{ role: 'system', content: `${job.system}\n\n${instructions(job)}` }, { role: 'user', content: job.user }];
 const noThink = t => String(t || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+// the answer after the thinking; null when a thinking block never ended (the answer was cut off inside it)
+const afterThinking = t => { const s = String(t || ''); const i = s.lastIndexOf('<think>'); if (i >= 0 && s.indexOf('</think>', i) < 0) return null; return noThink(s); };
 
-async function answerOllama(job) {
-  return timed('ollama', BACKEND_TIMEOUT_MS, async signal => {
+// limit: how long this answer may take (its own time limit, shorter when it waited for its turn)
+async function answerOllama(job, limit) {
+  const reason = isReason(job);
+  return timed('ollama', limit, async signal => {
     const r = await fetch(`${OLLAMA}/api/chat`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-      body: JSON.stringify({ model: MODEL, stream: false, think: false, keep_alive: -1, options: { temperature: temperature(job), num_predict: 400, num_ctx: CTX }, messages: messages(job) }),
+      body: JSON.stringify({ model: MODEL, stream: false, think: reason, keep_alive: -1, options: { temperature: temperature(job), num_predict: reason ? REASON_MAX_TOKENS : 400, num_ctx: CTX }, messages: messages(job) }),
     });
     if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 120)}`);
     const j = await r.json();
     stats.tokens += (j.prompt_eval_count || 0) + (j.eval_count || 0);
-    return { text: noThink(j.message?.content), model: `ollama/${MODEL}` };
+    // the thinking comes apart (message.thinking) and is never sent; cut off by the token limit = no answer
+    const text = afterThinking(j.message?.content);
+    if (reason && (j.done_reason === 'length' || text == null || !text)) throw cutOff();
+    return { text: text || '', model: `ollama/${MODEL}${reason ? '+think' : ''}` };
   });
 }
 
 // llama-server: every loaded adapter is named in each request, the chosen one at LLAMA_LORA_SCALE and the rest
-// at 0, so exactly one adapter (or none) is active whatever the server's own default is.
-const loraFor = name => LOADED_IDS.map(id => ({ id, scale: LORA_SCALE > 0 && id === LORAS.get(name) ? LORA_SCALE : 0 }));
-async function answerLlama(job) {
-  const name = adapterFor(job);
-  return timed('llama-server', BACKEND_TIMEOUT_MS, async signal => {
+// at 0, so exactly one adapter (or none) is active whatever the server's own default is. A reasoning job: all at 0.
+const loraFor = name => LOADED_IDS.map(id => ({ id, scale: LORA_SCALE > 0 && name && id === LORAS.get(name) ? LORA_SCALE : 0 }));
+async function answerLlama(job, limit) {
+  const reason = isReason(job); const name = reason ? null : adapterFor(job);
+  return timed('llama-server', limit, async signal => {
     const r = await fetch(`${LLAMA}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-      body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: 400, messages: messages(job),
-        chat_template_kwargs: { enable_thinking: false }, lora: loraFor(name), cache_prompt: true,
-        ...(job.format === 'json' ? { response_format: { type: 'json_object' } } : {}) }),
+      // (a JSON grammar would leave no room for the thinking, so a reasoning job has none: the server reads the JSON)
+      body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: reason ? REASON_MAX_TOKENS : 400, messages: messages(job),
+        chat_template_kwargs: { enable_thinking: reason }, lora: loraFor(name), cache_prompt: true,
+        ...(job.format === 'json' && !reason ? { response_format: { type: 'json_object' } } : {}) }),
     });
     if (!r.ok) {
       const body = await r.text();
@@ -191,10 +214,94 @@ async function answerLlama(job) {
     }
     const j = await r.json();
     stats.tokens += (j.usage?.prompt_tokens || 0) + (j.usage?.completion_tokens || 0);
-    return { text: noThink(j.choices?.[0]?.message?.content), model: llamaLabel(name), adapter: LORA_SCALE > 0 ? name : null };
+    const c = j.choices?.[0];
+    // the answer is the content after any thinking; reasoning_content (the thinking, when the server splits it) is never sent
+    const text = afterThinking(c?.message?.content);
+    if (reason) {
+      if (c?.finish_reason === 'length' || text == null || !text) throw cutOff();
+      return { text, model: `llamacpp/${LLAMA_MODEL}+think`, adapter: null };
+    }
+    return { text: text || '', model: llamaLabel(name), adapter: LORA_SCALE > 0 ? name : null };
   });
 }
 const answer = BACKEND === 'llamacpp' ? answerLlama : answerOllama;
+
+// ---------------------------------------------------------------- turns (owner, 27 Dec)
+// llama-server never puts requests with different adapter settings in one batch, so a reasoning job (every adapter
+// at 0) next to adapter jobs makes the two kinds take turns step by step, each slowing the other. Version 8 kept them
+// apart, but during a national vote the republic keeps 2 reasoning jobs out all the time, and the adapter jobs (daily
+// life, the school, Academy exams) waited for the whole vote and lapsed. Now the two kinds take fair turns:
+//   - a reasoning turn takes new reasoning jobs for REASON_TURN_MS (75 s; at most REASON_AT_ONCE = 2 at a time, as
+//     the republic hands them out), then lets the ones running finish;
+//   - an adapter turn follows for LORA_TURN_MS (45 s) or until the republic has no adapter job left, then lets the
+//     ones running finish; then reasoning again, if any is waiting. With no reasoning job, adapter jobs simply go on.
+// The republic hands out reasoning jobs first, so the first pulls of an adapter turn bring the next 2 reasoning jobs:
+// they wait apart (they hold no slot) and start at the next reasoning turn. No job waits in the runner past its
+// limit, counted from the pull: a reasoning job's lease is REASON_LEASE_MS (200 s at the republic), so a waiting one
+// ends the adapter turn early at 30% of it (60 s), starts by 47.5% (95 s) whatever the turn, and must be done by 97.5%
+// (195 s: its time limit is cut to fit); an adapter job (the republic waits LORA_LIMIT_MS, 180 s) starts by a third of
+// it (60 s, inside the republic's 90 s lease) and must be done by 97%. A job started out of turn says so in the log.
+// With LLAMA_LORA_SCALE=0 (no adapter) or on Ollama there is nothing to separate: every job starts at once.
+const GROUPS = BACKEND === 'llamacpp' && LORA_SCALE > 0;
+const REASON_AT_ONCE = Math.round(num('REASON_AT_ONCE', 2, 1, 8));
+const REASON_TURN_MS = num('REASON_TURN_MS', 75000, 200, 600000);
+const LORA_TURN_MS = num('LORA_TURN_MS', 45000, 200, 600000);
+const REASON_LEASE_MS = num('REASON_LEASE_MS', 200000, 1000, 3600000);
+const LORA_LIMIT_MS = num('LORA_LIMIT_MS', 180000, 1000, 3600000);
+const LIMITS = { reason: { closeBy: 0.3 * REASON_LEASE_MS, startBy: 0.475 * REASON_LEASE_MS, doneBy: 0.975 * REASON_LEASE_MS, base: REASON_TIMEOUT_MS },
+  lora: { startBy: LORA_LIMIT_MS / 3, doneBy: 0.97 * LORA_LIMIT_MS, base: BACKEND_TIMEOUT_MS } };
+const TICK_MS = 50;
+// held: pulled, waiting for their turn; run: being answered; dry: the last pull brought nothing of this turn's kind
+const G = { phase: 'lora', since: Date.now(), closing: false, dry: false, held: { reason: 0, lora: 0 }, run: { reason: 0, lora: 0 }, waitingSince: [], turns: { reason: 0, lora: 0 }, outOfTurn: 0 };
+const kindOf = job => (isReason(job) ? 'reason' : 'lora');
+function turnTo(phase, now) { G.phase = phase; G.since = now; G.closing = false; G.dry = false; G.turns[phase]++; }
+function tick(now = Date.now()) {
+  if (G.phase === 'lora') {
+    if (!G.closing && G.held.reason > 0 && (now - G.since >= LORA_TURN_MS || G.dry || now - Math.min(...G.waitingSince) >= LIMITS.reason.closeBy)) G.closing = true;
+    if (G.closing && G.run.lora === 0 && G.held.lora === 0) turnTo('reason', now);
+  } else {
+    if (!G.closing && (now - G.since >= REASON_TURN_MS || G.dry)) G.closing = true;
+    if (G.closing && G.run.reason === 0 && G.held.reason === 0) turnTo('lora', now);
+  }
+}
+// a slot may ask for a job: in an adapter turn while it is open; in a reasoning turn while it is open and has room
+async function mayPull() {
+  while (!reload) {
+    if (!GROUPS) return true;
+    tick();
+    if (!G.closing && (G.phase === 'lora' || G.held.reason + G.run.reason < REASON_AT_ONCE)) return true;
+    await sleep(TICK_MS);
+  }
+  return false;
+}
+// what a pull brought: nothing of this turn's kind = that queue is empty at the republic, the turn can end
+function pulled(jobs) {
+  if (!GROUPS) return;
+  if (G.phase === 'lora') G.dry = !jobs.length ? true : jobs.some(j => !isReason(j)) ? false : G.dry;
+  else if (!jobs.some(isReason)) G.dry = true;
+}
+// wait for this job's turn (or its latest start); returns its time limit
+async function startTurn(kind, pulledAt) {
+  const L = LIMITS[kind];
+  if (!GROUPS) return L.base;
+  G.held[kind]++; if (kind === 'reason') G.waitingSince.push(pulledAt);
+  try {
+    for (;;) {
+      tick(); const now = Date.now();
+      if (kind === 'reason' ? G.phase === 'reason' && G.run.lora === 0 : G.phase === 'lora' && G.run.reason === 0) break;
+      if (now - pulledAt >= L.startBy) {
+        G.outOfTurn++; console.error(`a ${kind === 'reason' ? 'reasoning' : 'adapter'} job waited ${Math.round((now - pulledAt) / 1000)} s for its turn: started anyway so it is answered in time`);
+        break;
+      }
+      await sleep(TICK_MS);
+    }
+  } finally {
+    G.held[kind]--; if (kind === 'reason') G.waitingSince.splice(G.waitingSince.indexOf(pulledAt), 1);
+  }
+  G.run[kind]++;
+  return Math.max(500, Math.min(L.base, pulledAt + L.doneBy - Date.now()));
+}
+const endTurn = kind => { if (GROUPS) G.run[kind]--; };
 
 // Reload on change: this runner runs from the repository, so a fix to this file (or new settings in
 // .env.local-brain) used to wait for someone to restart it by hand. Under scripts/local-brain.cmd
@@ -218,34 +325,53 @@ setInterval(() => {
 // local-brain.cmd starts llama-server again before the next run. Ollama restarts on its own, so it is left alone.
 const BACKEND_FAILS_MAX = Math.max(3, Number(process.env.BACKEND_FAILS_MAX) || 20);
 let failsInRow = 0;
+const reportFailed = async (slot, job) => { try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); } };
+// one job: wait for its turn, answer, send the answer (or report it failed); never throws
+async function work(slot, job, pulledAt) {
+  const kind = kindOf(job);
+  let out = null; let err = null;
+  const limit = await startTurn(kind, pulledAt);
+  try { out = await answer(job, limit); failsInRow = 0; } catch (e) { err = e; } finally { endTurn(kind); }
+  if (err) {
+    if (err?.tooLong) {
+      // report it failed at once through the existing path (an empty answer: the republic takes its fallback),
+      // without a retry or a pause, so the slot goes straight to the next question; counted for the minute's line
+      stats.tooLong++; tooLongWindow.n++; if (err.tokens > tooLongWindow.largest) tooLongWindow.largest = err.tokens;
+      await reportFailed(slot, job);
+      return;
+    }
+    if (err?.cut) {
+      // reasoning that ran out of tokens: reported failed at once, not an error of the model server (no pause)
+      stats.cut++; stats.failed++; console.error(`[${slot}] ${err.message}`);
+      await reportFailed(slot, job);
+      return;
+    }
+    stats.failed++; console.error(`[${slot}] ${err?.message || err}`);
+    // the model ran out of time: the question is reported failed at once (the republic takes its fallback now,
+    // not after its own wait); the loop goes on (16 Dec)
+    if (err?.timeout) await reportFailed(slot, job);
+    if (BACKEND === 'llamacpp' && ++failsInRow >= BACKEND_FAILS_MAX) { console.error(`llama-server failed ${failsInRow} times in a row at ${LLAMA}: stopping so it can be started again`); process.exit(1); }
+    await sleep(3000); return;
+  }
+  try {
+    if (out.text) { await server('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model }] }); stats.answered++; if (kind === 'reason') stats.reasoned++; countAdapter(out.adapter); }
+    else stats.failed++;
+  } catch (e) { stats.failed++; console.error(`[${slot}] ${e.message}`); await sleep(3000); }
+}
+const apart = new Set(); // reasoning jobs waiting for their turn apart from the slots
 async function loop(slot) {
   let idle = 0;
-  while (!reload) {
+  while (await mayPull()) {
     try {
+      const pulledAt = Date.now();
       const { jobs } = await server('/api/worker/pull', { max: 1, model: PULL_MODEL, runner: RUNNER });
+      pulled(jobs);
       if (!jobs.length) { await sleep(Math.min(2000, 500 + idle++ * 250)); continue; }
       idle = 0;
       for (const job of jobs) {
-        let out = null;
-        try { out = await answer(job); failsInRow = 0; } catch (e) {
-          if (e?.tooLong) {
-            // report it failed at once through the existing path (an empty answer: the republic takes its fallback),
-            // without a retry or a pause, so the slot goes straight to the next question; counted for the minute's line
-            stats.tooLong++; tooLongWindow.n++; if (e.tokens > tooLongWindow.largest) tooLongWindow.largest = e.tokens;
-            try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); }
-            continue;
-          }
-          stats.failed++; console.error(`[${slot}] ${e.message}`);
-          // the model ran out of time: the question is reported failed at once (the republic takes its fallback now,
-          // not after its own wait); the loop goes on (16 Dec)
-          if (e?.timeout) { try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); } }
-          if (BACKEND === 'llamacpp' && ++failsInRow >= BACKEND_FAILS_MAX) { console.error(`llama-server failed ${failsInRow} times in a row at ${LLAMA}: stopping so it can be started again`); process.exit(1); }
-          await sleep(3000); continue;
-        }
-        try {
-          if (out.text) { await server('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model }] }); stats.answered++; countAdapter(out.adapter); }
-          else stats.failed++;
-        } catch (e) { stats.failed++; console.error(`[${slot}] ${e.message}`); await sleep(3000); }
+        // a reasoning job brought by a pull in an adapter turn waits apart, so this slot goes on with adapter jobs
+        if (GROUPS && isReason(job) && G.phase !== 'reason') { const p = work(slot, job, pulledAt).finally(() => apart.delete(p)); apart.add(p); }
+        else await work(slot, job, pulledAt);
       }
     } catch (e) { console.error(`[${slot}] ${e.message}`); await sleep(10000); }
   }
@@ -265,7 +391,7 @@ if (BACKEND === 'llamacpp') {
   if (LORA_SCALE > 0 && missing.length) { console.error(`llama-server has not loaded the adapter(s) ${missing.map(([n, id]) => `${n}:${id}`).join(', ')} (loaded ids: ${LOADED_IDS.join(', ') || 'none'}). Start it with --lora for each, or set LLAMA_LORA_SCALE=0 for the plain base model.`); process.exit(1); }
   setAdaptersInUse();
   const fields = [...LORAS.keys()].filter(n => n !== 'general');
-  console.log(`local brain: ${llamaLabel('general')} via llama-server ${LLAMA}, adapter scale ${LORA_SCALE}${LORA_SCALE > 0 && fields.length ? `, own adapters for ${fields.join(', ')}` : ''}, ${PARALLEL} at a time, daily-life temperature ${LIFE_TEMP} (exams 0.4), serving ${URL_}${SUPERVISED ? ', reloads itself when its code changes' : ''}`);
+  console.log(`local brain: ${llamaLabel('general')} via llama-server ${LLAMA}, adapter scale ${LORA_SCALE}${LORA_SCALE > 0 && fields.length ? `, own adapters for ${fields.join(', ')}` : ''}, ${PARALLEL} at a time, daily-life temperature ${LIFE_TEMP} (exams 0.4), reasoning jobs up to ${REASON_MAX_TOKENS} tokens${GROUPS ? ` in turns with the adapter jobs (${Math.round(REASON_TURN_MS / 1000)} s / ${Math.round(LORA_TURN_MS / 1000)} s)` : ''}, serving ${URL_}${SUPERVISED ? ', reloads itself when its code changes' : ''}`);
 } else {
   // make sure the model is there before starting
   try {
@@ -274,11 +400,11 @@ if (BACKEND === 'llamacpp') {
   } catch { console.error(`Ollama is not running at ${OLLAMA}. Start Ollama first.`); process.exit(1); }
   // load the model into the GPU now and keep it there
   try { await fetch(`${OLLAMA}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: MODEL, keep_alive: -1, options: { num_ctx: CTX } }), signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS) }); } catch { /* answered later */ }
-  console.log(`local brain: ${MODEL} via ${OLLAMA}, ${PARALLEL} at a time, context ${CTX}, daily-life temperature ${LIFE_TEMP} (exams 0.4), kept in memory, serving ${URL_}${SUPERVISED ? ', reloads itself when its code changes' : ''}`);
+  console.log(`local brain: ${MODEL} via ${OLLAMA}, ${PARALLEL} at a time, context ${CTX}, daily-life temperature ${LIFE_TEMP} (exams 0.4), reasoning jobs up to ${REASON_MAX_TOKENS} tokens, kept in memory, serving ${URL_}${SUPERVISED ? ', reloads itself when its code changes' : ''}`);
 }
 setInterval(() => {
   const mins = (Date.now() - stats.started) / 60000;
-  console.log(`[${new Date().toLocaleTimeString()}] answered ${stats.answered} (${(stats.answered / Math.max(mins, 1)).toFixed(1)}/min), failed ${stats.failed}, tokens ${stats.tokens}`);
+  console.log(`[${new Date().toLocaleTimeString()}] answered ${stats.answered} (${(stats.answered / Math.max(mins, 1)).toFixed(1)}/min), failed ${stats.failed}, tokens ${stats.tokens}${stats.reasoned || stats.cut ? `, reasoned ${stats.reasoned} (cut off ${stats.cut}; turns: reasoning ${G.turns.reason}, adapters ${G.turns.lora}${G.outOfTurn ? `, ${G.outOfTurn} started out of turn` : ''})` : ''}`);
 }, 60000).unref();
 setInterval(() => {
   if (!tooLongWindow.n) return;
@@ -286,4 +412,5 @@ setInterval(() => {
   tooLongWindow.n = 0; tooLongWindow.largest = 0;
 }, Math.max(200, Number(process.env.TOO_LONG_LOG_MS) || 60000)).unref(); // TOO_LONG_LOG_MS: tests
 await Promise.all(Array.from({ length: PARALLEL }, (_, i) => loop(i + 1)));
+await Promise.allSettled([...apart]); // reasoning jobs still waiting apart are answered before a reload
 if (reload) process.exit(RELOAD_EXIT); // only reached when reloading: the loops run forever otherwise
