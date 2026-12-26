@@ -6,7 +6,7 @@
 //   Election and Audit Commission: 5 Commissioners ranked on the record by a Merit Board drawn by lot,
 //     30-day terms; they co-sign every certified election and every daily audit.
 //   When the presidency is vacant, the Vice President acts as President (orders only, no nominations).
-import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
+import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, loadPartners, partnerAmong, noteRecusal, fairOrder } from './roles.mjs';
 import { think } from './brains.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { qualifiedPool, vacate } from './academy.ts';
@@ -198,7 +198,7 @@ export async function cabinetStep(ctx: Ctx) {
       const res = await think(ctx, next, `confirm:${p.post}:${p.day}:${p.agent}:${next.id}`, {
         kind: 'vote', format: 'json', options: ['yes', 'no'],
         system: `You are ${next.name}, member of the Council of ${NATION}.\nConstitution:\n${constitutionText('council')}\nCharter: ${ROLES.council.charter}`,
-        user: `${p.by === pres.id ? 'The President nominates' : p.by === 'state' ? 'The President stepped aside; on the record the nominee is' : 'The President stepped aside; the Vice President nominates'} ${nominee.name} as ${p.title}. Record: fitness ${f}, exam ${nominee.quals?.[p.office]?.score ?? '-'}/${nominee.quals?.[p.office]?.total ?? 5}, ${(nominee.record || []).length} record entries${postFields(S, nominee, p.post)}. Reason given: ${p.reason}\nConfirm? Reply with JSON only: {"vote":"yes"|"no","reason":"<max 20 words>"}`,
+        user: `${p.by === pres.id ? 'The President nominates' : p.by === 'state' ? 'The President stepped aside; on the record the nominee is' : 'The President stepped aside; the Vice President nominates'} ${nominee.name} as ${p.title}. Record: fitness ${f}, exam ${nominee.quals?.[p.office]?.score ?? '-'}/${nominee.quals?.[p.office]?.total ?? 5}, ${(nominee.record || []).length} record entries${postFields(S, nominee, p.post)}. Reason given: ${p.reason}\nConfirm? Reply with JSON only: {"vote":${fairOrder(['"yes"', '"no"'], `${p.post}|${p.agent}|${next.id}`).join('|')},"reason":"<max 20 words>"}`,
       });
       if (res.pending) return;
       const j = ctx.llm.json(res.text);

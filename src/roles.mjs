@@ -97,6 +97,15 @@ export function civilOnDuty(S, type, city, now) {
   if (!EXPERTISE || typeof EXPERTISE.onDuty !== 'function' || !city) return [];
   try { const r = EXPERTISE.onDuty(S, type, city, now); return Array.isArray(r) ? r : []; } catch { return []; }
 }
+// ---------------------------------------------------------------- the order of two options (owner, 26 Dec)
+// A small model tends to pick whichever option is written first; a yes/no question shows its options in an order
+// fixed per question and person (FNV hash of the seed): half see them as given, half reversed. Parsing is unchanged.
+export function fairOrder(options, seed) {
+  let h = 2166136261; const s = String(seed);
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0) % 2 ? [...options].reverse() : [...options];
+}
+
 // ---------------------------------------------------------------- recusal for a partner (owner, 21 Dec)
 // Citizens can be a couple (src/feelings.ts, Rakyat: arePartners). An official whose decision concerns their own
 // partner steps aside for that one decision, with one plain line on the record; the next eligible person decides,
