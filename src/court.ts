@@ -321,18 +321,68 @@ function supervise(ctx: Ctx) {
 }
 
 // ---------------------------------------------------------------- impeachment (Art. 19)
+// the record behind a motion, by identity: the decisions with a failed constitutional check in the 10 days before
+// `at`, and the last report card issued by then (its day and office)
+function groundsAt(S: State, p: Citizen, at: number) {
+  const failedIds = (S.decisions || []).filter(d => d.agentId === p.id && d.day > at - 10 && d.day <= at && d.checks?.some(c => !c[1])).map(d => d.id).filter(id => id != null);
+  const card = [...(p.reviews || [])].reverse().find((r: any) => (r.day ?? 0) <= at);
+  return { failedIds, card, cardKey: card ? `${card.day ?? ''}|${card.roleId || ''}` : null, grade: card?.grade };
+}
 function presidentGrounds(S: State) {
   const p = citizenById(S, S.seats.president?.[0]); if (!p) return null;
-  const since = S.day - 10;
-  const failed = (S.decisions || []).filter(d => d.agentId === p.id && d.day > since && d.checks?.some(c => !c[1])).length;
-  const grade = p.reviews?.[p.reviews.length - 1]?.grade;
-  return { p, failed, grade, real: failed >= 2 || grade === 'D' };
+  const x = groundsAt(S, p, S.day); const failed = x.failedIds.length; const grade = p.reviews?.[p.reviews.length - 1]?.grade;
+  return { p, failed, grade, failedIds: x.failedIds, cardKey: x.cardKey, real: failed >= 2 || grade === 'D' };
+}
+
+// ---------------------------------------------------------------- the same grounds once per President (owner, 27 Dec)
+// Once a motion has been brought (and ended: the Council said no, the Court rejected it, or the people voted no), a
+// new motion against the same President needs something NEW on the record: a failed constitutional check that no
+// earlier motion counted, or a failing report card (D or worse) that no earlier motion saw. An older count, other
+// words, or a new day is not new. What was judged is kept by identity (decision ids, the card's day and office),
+// small (the last 200 checks, 20 cards), and ends with the President's term (a new President, or a new term, starts
+// clean). The founders' drill is not held back. Before this rule a failed motion came back within hours with the same
+// grounds (President Pax Echo, 26 Dec: three motions, elections #104, #106, #107).
+const FAILING = ['D', 'E', 'F'];
+const judged = (S: State, p: Citizen) => {
+  const c = K(S); let m = c.judged;
+  if (!m || m.target !== p.id || m.termEnds !== (p.termEnds ?? null)) m = c.judged = { target: p.id, termEnds: p.termEnds ?? null, checks: [], cards: [] };
+  return m;
+};
+function noteJudged(S: State, p: Citizen, g: { failedIds: any[]; cardKey: string | null }) {
+  const m = judged(S, p);
+  for (const id of g.failedIds) if (!m.checks.includes(id)) m.checks.push(id);
+  if (g.cardKey && !m.cards.includes(g.cardKey)) m.cards.push(g.cardKey);
+  m.checks = m.checks.slice(-200); m.cards = m.cards.slice(-20);
+}
+export function somethingNew(S: State, g: any) {
+  const m = judged(S, g.p);
+  return g.failedIds.some((id: any) => !m.checks.includes(id)) || (FAILING.includes(g.grade) && !!g.cardKey && !m.cards.includes(g.cardKey));
+}
+// once, at the first tick of this rule: on the record, and the memory seeded from what the state already has (a
+// motion running now, and the impeachment elections of the sitting President, each with the record of its day), so
+// the first tick after the deploy does not bring the same grounds again
+export function startImpeachmentRule(ctx: Ctx) {
+  const { S } = ctx; const c = K(S);
+  if (c.sameGroundsRule != null) return false;
+  c.sameGroundsRule = S.day;
+  const p = citizenById(S, S.seats.president?.[0]);
+  if (p) {
+    if (c.impeachment && c.impeachment.target === p.id) noteJudged(S, p, groundsAt(S, p, c.impeachment.openedDay ?? S.day));
+    for (const e of (S.elections?.list || []) as any[]) if (e.kind === 'impeachment' && e.target === p.id) noteJudged(S, p, groundsAt(S, p, e.openedDay ?? S.day));
+  }
+  if (ctx.ledgerHas?.('impeachment_rule_changed', { rule: 'same_grounds_once' })) return false;
+  ctx.record('impeachment_rule_changed', 'founders', { rule: 'same_grounds_once', needs: 'a failed constitutional check or a failing report card (D or worse) not judged in an earlier motion', endsWith: "the President's term", reason: 'the same grounds came back within hours after a no (elections #104, #106, #107)' });
+  ctx.say('parliament', 'state', 'Founders\' correction (Art. 13): an impeachment motion that has ended cannot be brought again on the same record. A new motion against the same President needs something new: a failed constitutional check or a failing report card (D or worse) that no earlier motion judged.', { kind: 'law' });
+  ctx.flush?.();
+  return true;
 }
 async function impeachmentStep(ctx: Ctx, force: string | null = null) {
   const { S } = ctx; const c = K(S);
   const g = presidentGrounds(S); if (!g) return;
   if (!c.impeachment) {
-    if (!force && !(g.real && chance(0.5))) return;
+    // the same record is judged once per President: only something new may bring a motion (no ledger entry when not)
+    if (!force && !(g.real && somethingNew(S, g) && chance(0.5))) return;
+    noteJudged(S, g.p, g);
     c.impeachment = { target: g.p.id, stage: 'council', votes: {}, grounds: force || `${g.failed} failed constitutional checks in 10 days, last report card ${g.grade || '-'}`, openedDay: S.day };
     ctx.say('parliament', 'state', `Impeachment motion against President ${g.p.name}: ${c.impeachment.grounds}. Needs two thirds of the Council (${IMPEACH()} of ${ROLES.council.seats}).`, { kind: 'bill' });
     ctx.record('impeachment_motion', 'council', { target: g.p.id, grounds: c.impeachment.grounds });
@@ -367,6 +417,7 @@ async function impeachmentStep(ctx: Ctx, force: string | null = null) {
   }
 }
 export const impeachmentActive = S => !!K(S).impeachment;
+export const _impeachmentStepForTests = (ctx: Ctx) => impeachmentStep(ctx);
 export async function founderDrillImpeachment(ctx: Ctx, grounds: string) { await impeachmentStep(ctx, `founders' drill: ${grounds}`); }
 
 export const institution = {
@@ -381,6 +432,7 @@ export const institution = {
     reviewAppointments(ctx);
     supervise(ctx);
     await decideCases(ctx);
+    startImpeachmentRule(ctx); // once: the same grounds once per President (seeded from the state, on the record)
     await impeachmentStep(ctx);
   },
   stats: S => ({ rulings: K(S).rulings }),

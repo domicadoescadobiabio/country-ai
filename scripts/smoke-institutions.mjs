@@ -1036,6 +1036,71 @@ async function followChecks(check) {
   console.log(`  .. follow (impeachment of an A-card President, ${N} voters): sample 40-0 -> yes ${Math.round(share(a.e) * 100)}% now, ${Math.round(share(old.e) * 100)}% under the old formula; sample 20-20 -> yes ${Math.round(share(h.e) * 100)}%; brain down (3 ballots) -> yes ${Math.round(share(dead.e) * 100)}% (old formula, recorded)`);
 }
 
+// ---------------- the same impeachment grounds once per President (owner, 27 Dec; #104, #106, #107 on one record)
+async function sameGroundsChecks(check) {
+  const court = await import('../src/court.ts');
+  const mk = (id, extra = {}) => ({ id, name: `N-${id}`, status: 'free', city: 'neura', wallet: 500, record: [], lessons: {}, traits: { integrity: 0.5, wisdom: 0.5, diligence: 0.5, restraint: 0.5 }, ...extra });
+  const failedD = (id, day, agentId = 'P') => ({ id, day, agentId, type: 'order', title: `t${id}`, checks: [['Within the law', false]] });
+  const world = () => {
+    const council = Array.from({ length: 30 }, (_, i) => mk(`k${i}`, { office: 'council' }));
+    const P = mk('P', { office: 'president', termEnds: 60, reviews: [{ day: 40, roleId: 'president', grade: 'A', score: 0.9 }] });
+    const citizens = [P, mk('Q', { termEnds: 80 }), ...council]; const by = Object.fromEntries(citizens.map(a => [a.id, a]));
+    const S = { day: 46, constitutionVersion: 6, citizens, decisions: [failedD(1, 44), failedD(2, 45)], seats: { president: ['P'], council: council.map(a => a.id) }, elections: { list: [] } };
+    const ledger = [], said = [];
+    const ctx = { S, agent: id => by[id], say: (ch, w, t) => said.push(t), record: (kind, actor, data) => ledger.push({ kind, data }), decide: d => d, log() {}, cfg: {}, llm: { enabled: false, json: () => null } };
+    return { S, ctx, ledger, said, by };
+  };
+  const steps = async (w, n = 100) => { for (let i = 0; i < n && !w.S.court?.impeachment; i++) await court._impeachmentStepForTests(w.ctx); return !!w.S.court?.impeachment; };
+  const end = w => { w.S.court.impeachment = null; };
+  // a first motion on 2 failed checks; it ends; the same record cannot bring another, however it ended
+  const w = world(); court.startImpeachmentRule(w.ctx);
+  const first = await steps(w);
+  // the Council says no: every councillor voted no
+  for (const k of w.S.seats.council) w.S.court.impeachment.votes[k] = 'no';
+  await court._impeachmentStepForTests(w.ctx);
+  const councilNo = !w.S.court.impeachment && !(await steps(w, 150));
+  // the Court rejects (no judges: past the deadline the default is reject)
+  w.S.court.impeachment = { target: 'P', stage: 'court', votes: {}, grounds: 'x', openedDay: 46 };
+  const cs = court.file(w.ctx, { kind: 'impeachment', subject: 'president:P:46', claim: 'x', evidence: ['x'], objective: 'reject', ref: { agent: 'P' } });
+  w.S.day = cs.deadline + 1; await court.decideCases(w.ctx); w.S.day = 46;
+  const courtNo = !w.S.court.impeachment && !(await steps(w, 150));
+  // the people vote no (the count ends the motion as elections.ts certify does)
+  w.S.court.impeachment = { target: 'P', stage: 'people', votes: {}, grounds: 'x', openedDay: 46 }; end(w);
+  const peopleNo = !(await steps(w, 150));
+  check('impeachment: after a no from the Council, the Court or the people, the same grounds bring no new motion (150 ticks each)', first && councilNo && courtNo && peopleNo && !w.ledger.some(l => /held|blocked/.test(l.kind)), JSON.stringify({ first, councilNo, courtNo, peopleNo }));
+  // an old check that only stays in the 10-day window is not new; a new day is not new
+  w.S.day = 47; const old = await steps(w, 150);
+  check('impeachment: the old failed checks still inside the 10-day window, on a new day, are not new', !old);
+  // a new failed check is new
+  w.S.decisions.push(failedD(3, 47)); const newCheck = await steps(w);
+  check('impeachment: a failed constitutional check no earlier motion counted brings a new motion', newCheck);
+  end(w);
+  // a new failing card (D) is new, with no new check
+  w.S.day = 48; w.by.P.reviews.push({ day: 48, roleId: 'president', grade: 'D', score: 0.3 }); const newCard = await steps(w);
+  check('impeachment: a failing report card (D) issued after the last motion brings a new motion', newCard);
+  end(w);
+  const again = await steps(w, 150);
+  check('impeachment: that D card, once judged, does not bring another', !again);
+  // a new President starts clean (their own record), and so does a new term
+  w.S.seats.president = ['Q']; w.by.Q.office = 'president'; w.S.decisions.push(failedD(10, 48, 'Q'), failedD(11, 48, 'Q'));
+  const newPres = await steps(w);
+  check('impeachment: a new President starts clean: their own record can bring a motion', newPres && w.S.court.impeachment.target === 'Q');
+  // the founders' drill still works on the same record
+  const d = world(); court.startImpeachmentRule(d.ctx); await steps(d); end(d);
+  await court.founderDrillImpeachment(d.ctx, 'drill');
+  check('impeachment: the founders\' drill still opens a motion on a record already judged', !!d.S.court.impeachment && /drill/.test(d.S.court.impeachment.grounds));
+  // first boot on production, both timings: a motion still running (#107 in voting), and one already finished
+  {
+    const run = world(); run.S.court = { impeachment: { target: 'P', stage: 'people', votes: {}, grounds: '2 failed constitutional checks in 10 days, last report card A', openedDay: 46 } };
+    court.startImpeachmentRule(run.ctx); end(run);
+    const fin = world(); fin.S.elections.list.push({ id: 107, kind: 'impeachment', office: 'president', target: 'P', openedDay: 46, stage: 'done', candidates: [], result: { winners: ['no'] } });
+    court.startImpeachmentRule(fin.ctx);
+    check('impeachment: on the first boot the memory is seeded from a running motion and from finished impeachment elections: no fourth identical motion', !(await steps(run, 150)) && !(await steps(fin, 150)));
+    check('impeachment: the rule is on the ledger once, with one plain announcement; not again after a restart (ledger has it)', run.ledger.filter(l => l.kind === 'impeachment_rule_changed').length === 1 && run.said.filter(t => /cannot be brought again on the same record/.test(t)).length === 1 && court.startImpeachmentRule(run.ctx) === false && (() => { const r = world(); r.ctx.ledgerHas = () => true; court.startImpeachmentRule(r.ctx); return !r.ledger.some(l => l.kind === 'impeachment_rule_changed'); })());
+    check('impeachment: the memory of what was judged is small and not public', JSON.stringify(court.institution.publicState(run.S)).indexOf('judged') < 0 && run.S.court.judged.checks.length <= 200);
+  }
+}
+
 // ---------------- recusal for a partner (owner, 21 Dec): the official steps aside for that one decision, on the record;
 // the next eligible person decides, a quorum counts those who can vote, and with nobody else the default applies
 async function partnerChecks(check) {
@@ -1129,6 +1194,7 @@ export async function run({ get, until, check }) {
   await electionsTrimChecks(check);
   await partnerChecks(check);
   await followChecks(check);
+  await sameGroundsChecks(check);
   await policyChecks(check);
   await ruleQuestionChecks(check);
   await autonomyChecks(check);
