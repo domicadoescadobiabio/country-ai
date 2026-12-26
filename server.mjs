@@ -241,6 +241,8 @@ const ctx = {
   flush: () => { dirty = true; flush(true); },
 };
 
+// newborns of the current republic day (src/daily.ts births: S.daily.births.last), 0 until the day's births happen
+function bornToday() { const L = S.daily?.births?.last; return L && L.day === S.day ? Math.max(0, Math.round(Number(L.born) || 0)) : 0; }
 function stats() {
   const seated = ROLE_ORDER.reduce((n, r) => n + (S.seats[r]?.length || 0), 0);
   // owner, 16 Dec: a newborn student is not yet a citizen; citizens = everyone who is not a trainee (officials and the
@@ -250,6 +252,7 @@ function stats() {
   const out = { day: S.day, citizens: pop.citizens, trainees: pop.trainees, residents: pop.total, treasury: Math.round(S.treasury), seated, seats: totalSeats(), messages: S.counters.messages };
   for (const inst of INSTITUTIONS) Object.assign(out, inst.stats?.(S) || {});
   out.students = pop.students; // university students (no work), for the header
+  out.bornToday = bornToday(); // the header's "+N today" (owner, 26 Dec), live through the SSE state
   return out;
 }
 // What a citizen does (owner, 15 Nov: every citizen is an adult): 'student' at the university (no work), 'official'
@@ -579,7 +582,7 @@ function mapState() {
     court: { cases: (c.court?.cases || []).filter(x => x.status === 'open') },
     elections: (c.elections || []).filter(e => e.stage === 'voting').map(e => ({ id: e.id, title: e.title, city: e.city || null, voted: e.voted, electorate: e.electorate })),
     // the intro (#heroPeople) and the map HUD count the same citizens as the header (trainees apart)
-    population: (({ byStatus, students, citizens, trainees, total, graduatedTotal, graduatedToday }) => ({ byStatus, students, citizens, trainees, residents: total, graduatedTotal, graduatedToday }))(populationSummary()),
+    population: (({ byStatus, students, citizens, trainees, total, graduatedTotal, graduatedToday }) => ({ byStatus, students, citizens, trainees, residents: total, graduatedTotal, graduatedToday, bornToday: bornToday() }))(populationSummary()),
     held: S.citizens.filter(a => a.status === 'jailed' || a.status === 'detained').slice(0, 500).map(lite),
   };
 }

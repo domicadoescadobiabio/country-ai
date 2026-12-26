@@ -918,6 +918,16 @@ try {
     check('/api/map population carries the same citizens / trainees / residents and the graduations (graduatedTotal, graduatedToday) for the intro and the map',
       sums(mp) && Number.isInteger(mp.graduatedTotal) && Number.isInteger(mp.graduatedToday) && mp.residents === st.residents, JSON.stringify(mp && { citizens: mp.citizens, trainees: mp.trainees, residents: mp.residents, g: mp.graduatedTotal, gt: mp.graduatedToday }));
   }
+  // owner, 26 Dec: "+N today" in the header and the intro: stats.bornToday (live through the SSE state) and
+  // population.bornToday on /api/map = the newborns of the current republic day, 0 before the day's births
+  {
+    const s = await get('/api/state'), mp = (await get('/api/map')).population;
+    const L = s.daily?.births?.last, want = L && L.day === s.day ? L.born : 0;
+    const birthsSeen = (await (await fetch(BASE + '/api/ledger?kind=births&limit=5')).json()).entries?.length || 0;
+    check('stats.bornToday is the newborns of this republic day (daily.births.last when its day is today, else 0), a whole number, and /api/map carries the same for the intro',
+      Number.isInteger(s.stats?.bornToday) && s.stats.bornToday >= 0 && s.stats.bornToday === want && Number.isInteger(mp?.bornToday) && mp.bornToday >= 0 && (mp.day ?? s.day) === s.day,
+      JSON.stringify({ bornToday: s.stats?.bornToday, want, last: L, map: mp?.bornToday, birthsSeen }));
+  }
   // #1298: an election that left the list of the newest 60 still answers from the ballot archive and the ledger
   {
     const listed = new Set((await get('/api/state')).elections?.list?.map(e => e.id) || (await get('/api/elections')).elections.map(e => e.id));
