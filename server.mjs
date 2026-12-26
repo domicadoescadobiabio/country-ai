@@ -392,7 +392,7 @@ async function step() {
     console.error('step error', e);
     S.counters.stepErrors = (S.counters.stepErrors || 0) + 1;
     // public through /api/census: keep the message, drop anything that looks like a key, a token or a file path
-    S.counters.lastStepError = { ts: Date.now(), day: S.day, message: String(e?.message || e).replace(/(sk|key|token|bearer)[-_\w]*[=: ]+\S+/gi, '$1 [redacted]').replace(/[A-Za-z]:\\[^\s'"]+|\/(?:app|home|usr|data)\/[^\s'"]+/g, '[path]').slice(0, 200) };
+    S.counters.lastStepError = { ts: Date.now(), day: S.day, message: String(e?.message || e).replace(/(sk|key|token|bearer)[-_\w]*[=: ]+\S+/gi, '$1 [redacted]').replace(/[A-Za-z]:\\[^\s'"]+|\/(?:app|home|usr|data)\/[^\s'"]+/g, '[path]').replace(/\bvote:\d+:[\w.-]+/g, 'vote:[ballot]').slice(0, 200) }; // a ballot's question id names its voter (Security #1615)
   } finally { busy = false; }
 }
 
@@ -620,7 +620,8 @@ setInterval(() => { brainSamples.push({ t: Date.now(), answered: localStatus().a
 const perMin = key => { const a = brainSamples[0], b = brainSamples.at(-1); return a && b && b.t > a.t ? Math.round(((b[key] - a[key]) / ((b.t - a.t) / 60000)) * 10) / 10 : null; };
 placeViews.data_center = (Sx, city) => {
   const ls = localStatus(), q = localQueueView(PLACE_MAX_OCC), T = trainBudgetState(ctx);
-  const KIND = { exam: 'sitting an exam question', vote: 'deciding a vote', life: 'thinking about the day', train: 'at school', night: 'at night school', poke: 'grumbling about a poke' };
+  // voters are never listed (src/brains.ts localQueueView leaves ballots out): only how many are deciding (Security #1615)
+  const KIND = { exam: 'sitting an exam question', life: 'thinking about the day', train: 'at school', night: 'at night school', poke: 'grumbling about a poke' };
   // the technicians on duty (People box: programming and engineering, 2 by day and 1 at night per city, never empty);
   // without a city, the data centre of every city
   let staff = [];
@@ -628,7 +629,7 @@ placeViews.data_center = (Sx, city) => {
   const waiting = q.list.map(j => { const a = citizenById(Sx, j.agent); return a && (!city || a.city === city) && { id: a.id, name: a.name, role: 'citizen', activity: KIND[j.kind] || 'thinking', detail: j.leased ? 'the local model is answering' : 'waiting in the queue', since: j.since, mood: moodLite(a) }; }).filter(Boolean);
   return {
     occupants: [...staff, ...waiting],
-    board: { onDuty: staff.length, online: ls.online, model: ls.model || null, answeredPerMin: perMin('answered'), queued: ls.queued, queuedTrain: ls.queuedTrain, answered: ls.answered, expired: ls.expired, trainExpired: ls.trainExpired,
+    board: { onDuty: staff.length, votersDeciding: q.voting || 0, online: ls.online, model: ls.model || null, answeredPerMin: perMin('answered'), queued: ls.queued, queuedTrain: ls.queuedTrain, answered: ls.answered, expired: ls.expired, trainExpired: ls.trainExpired,
       runnerVersion: ls.runner?.version ?? null, lessonsPerMin: perMin('lessons'), lessonsToday: Number(Sx.school?.stats?.today ?? 0),
       teachersToday: { openrouter: Math.round(T.spentBy.openrouter * 100) / 100, claude: Math.round(T.spentBy.claude * 100) / 100 } },
     more: Math.max(0, q.total - q.list.length),

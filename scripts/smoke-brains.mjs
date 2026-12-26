@@ -103,7 +103,7 @@ try {
   check('/api/state publishes budget.train (spent, calls per provider, denied)', s.budget?.train && typeof s.budget.train.spent === 'number' && 'claude' in (s.budget.train.calls || {}) && 'openrouter' in s.budget.train.calls && typeof s.budget.train.denied === 'number', JSON.stringify(s.budget?.train));
   check('/api/state publishes budget.yesterday (null until a day has finished, #1242)', s.budget && 'yesterday' in s.budget && (s.budget.yesterday === null || typeof s.budget.yesterday.day === 'number'), JSON.stringify(s.budget?.yesterday));
   process.env.ANTHROPIC_BASE_URL = MOCK; // the SDK in this process talks to the same mock
-  const { teach, trainBudgetState, budgetState, workerPull, workerAnswer, localStatus, saveExample, parseTeacherMix, _resetLocal, trainPaceView, teachRoomNow, questionHash, claudeTotal, behaviorWanted, distillBehavior } = await import('../src/brains.ts');
+  const { teach, trainBudgetState, budgetState, workerPull, workerAnswer, localStatus, saveExample, parseTeacherMix, _resetLocal, _setLocalOffline, trainPaceView, teachRoomNow, questionHash, claudeTotal, behaviorWanted, distillBehavior } = await import('../src/brains.ts');
   const { makeLLM } = await import('../src/llm.ts');
   const llmT = makeLLM({ anthropicKey: 'test-claude', orKey: 'test-or', orBase: MOCK, llmPerMin: 5000, claudeModel: 'claude-opus-5-5' }, () => {});
   const OR_T = 'deepseek/deepseek-v4-pro-0813', CL_T = 'claude-sonnet-5-5';
@@ -445,6 +445,72 @@ try {
       check('runner back after 10 minutes: stale jobs are swept, a new thought is queued and handed out (no restart needed)',
         r3.pending === true && got.includes('q-rs-3') && !got.includes('q-rs-2') && localStatus().jobs === 1, JSON.stringify({ r3, got, st: localStatus() }));
     } finally { Date.now = realNow; }
+  }
+  // owner, 26 Dec: think(..., { reason: true }) -> the job carries reason: true -> the runner thinks before answering
+  // (a yes/no ballot answered without thinking followed the order of the options). 1,500 reply tokens reserved, a
+  // 200 s lease, 15 min to wait, first like a vote but at most 2 at the runner, counted; ignored by any other brain
+  {
+    _resetLocal(); workerPull(0);
+    const realNow = Date.now; let shift = 0; Date.now = () => realNow() + shift;
+    try {
+      const r0 = localStatus().reasonAnswered, e0 = localStatus().expired;
+      const pull8 = n => workerPull(n, null, { version: 8 }); // a runner that can think (Rakyat #1609)
+      await think(qctx, cit('rv1'), 'q-rs-vote', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      await think(qctx, cit('rv2'), 'q-plain-vote', { system: 's', user: 'Impeach? yes or no', kind: 'vote' });
+      const got = pull8(16); const jr = got.find(j => j.id === 'q-rs-vote'), jp = got.find(j => j.id === 'q-plain-vote');
+      check('reason: the job handed to the runner carries reason: true only when think was asked for it (a plain job has no such field)', jr?.reason === true && jp && !('reason' in jp), JSON.stringify({ jr, jp }));
+      // the lease: 200 s for a reasoned job (a plain one is handed out again after 90 s)
+      shift += 100000; const at100 = pull8(16).map(j => j.id);
+      shift += 101000; const at201 = pull8(16).map(j => j.id);
+      check('reason: a reasoned job stays with the runner 200 s (not handed out again at 100 s, a plain job is), then goes back to the queue',
+        at100.includes('q-plain-vote') && !at100.includes('q-rs-vote') && at201.includes('q-rs-vote'), JSON.stringify({ at100, at201 }));
+      // the wait: still pending after 4 minutes (a plain question would have lapsed at 3), lapses after 15
+      const w4 = await think(qctx, cit('rv1'), 'q-rs-vote', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      shift += 13 * 60000; workerPull(0);
+      const w16 = await think(qctx, cit('rv1'), 'q-rs-vote', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      check('reason: its caller waits up to 15 minutes (still pending after 4, lapsed after 16, counted as expired)', w4.pending === true && w16.pending !== true && localStatus().expired >= e0 + 1, JSON.stringify({ w4, w16 }));
+      // tokens: 1,500 reserved for the reply of a reasoned job (400 for others) against LOCAL_CTX 3,072
+      _resetLocal(); workerPull(0);
+      const mid = 'x'.repeat(5200); // ~1,625 tokens: 2,025 with a plain reply, 3,125 with a reasoned one
+      const tl0 = localStatus().tooLong;
+      const fitPlain = await think(qctx, cit('rt1'), 'q-tok-plain', { system: '', user: mid, kind: 'vote' });
+      const fitReason = await think(qctx, cit('rt2'), 'q-tok-reason', { system: '', user: mid, kind: 'vote', reason: true });
+      check('reason: 1,500 reply tokens are reserved for a reasoned job (a prompt that fits as a plain question is too long when it must think first)', fitPlain.pending === true && fitReason.pending !== true && localStatus().tooLong === tl0 + 1, JSON.stringify({ fitPlain, fitReason }));
+      // at most 2 reasoned jobs at the runner together; daily life keeps moving meanwhile
+      _resetLocal(); workerPull(0);
+      for (let i = 0; i < 4; i++) await think(qctx, cit('rm' + i), `q-rm-${i}`, { system: 's', user: 'yes or no', kind: 'vote', reason: true });
+      for (let i = 0; i < 3; i++) await think(qctx, cit('rl' + i), `q-rl-${i}`, { system: 's', user: 'u', kind: 'life', paid: false });
+      const p1 = pull8(16).map(j => j.id), p2 = pull8(16).map(j => j.id);
+      const firstReason = p1.filter(id => id.startsWith('q-rm-'));
+      workerAnswer(firstReason[0], '<think>The charges are on the record; weighing them carefully.</think>yes');
+      const p3 = pull8(16).map(j => j.id);
+      const answer = await think(qctx, cit('rm' + firstReason[0].slice(-1)), firstReason[0], { system: 's', user: 'yes or no', kind: 'vote', reason: true });
+      check('reason: at most 2 reasoned jobs are out at the runner together (daily life is handed out with them); one answered lets the next go',
+        firstReason.length === 2 && p1.filter(id => id.startsWith('q-rl-')).length === 3 && p2.length === 0 && p3.filter(id => id.startsWith('q-rm-')).length === 1, JSON.stringify({ p1, p2, p3 }));
+      check('reason: the reasoned answer keeps only what follows the thinking, and localBrain counts reasoned answers (reasonAnswered, reasonQueued)',
+        answer.text === 'yes' && localStatus().reasonAnswered === r0 + 1 && localStatus().reasonQueued === 3, JSON.stringify({ answer, st: { a: localStatus().reasonAnswered, q: localStatus().reasonQueued } }));
+      // Rakyat #1609: a reasoned job only goes to a runner of version 8 or later; an older one (or one that says no
+      // version) still gets every other job, and a reasoned job nobody able takes lapses at the end of its wait
+      _resetLocal(); workerPull(0);
+      const e1 = localStatus().expired;
+      await think(qctx, cit('ro1'), 'q-ro-reason', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      await think(qctx, cit('ro2'), 'q-ro-life', { system: 's', user: 'u', kind: 'life', paid: false });
+      const v7 = workerPull(16, null, { version: 7 }).map(j => j.id), none = workerPull(16, null, undefined).map(j => j.id);
+      shift += 91000; const v8 = pull8(16).map(j => j.id);
+      _resetLocal(); workerPull(0, null, { version: 7 });
+      await think(qctx, cit('ro3'), 'q-ro-lapse', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      shift += 16 * 60000; workerPull(0, null, { version: 7 });
+      const lapsed = await think(qctx, cit('ro3'), 'q-ro-lapse', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+      check('reason: only a runner of version 8 or later gets a reasoned job; version 7 (or none said) still gets daily life; with no able runner the reasoned job lapses after its wait (expired)',
+        v7.includes('q-ro-life') && !v7.includes('q-ro-reason') && !none.includes('q-ro-reason') && v8.includes('q-ro-reason') && lapsed.pending !== true && localStatus().expired === e1 + 1,
+        JSON.stringify({ v7, none, v8, lapsed, expired: localStatus().expired - e1 }));
+    } finally { Date.now = realNow; }
+    // any other brain ignores it: no extra call, no flag sent to the paid API
+    _resetLocal(); _setLocalOffline();
+    const seenArgs = []; const pctx = { S: { ...qS, foundedAt: Date.now() - 3600000 }, cfg: { dailyBudgetUsd: 25, dayMs: 86400000 }, llm: { enabled: true, askDetailed: async args => { seenArgs.push(args); return { text: 'no', via: 'openrouter:test', cost: 0.001 }; } } };
+    const paidR = await think(pctx, cit('rp1'), 'q-rs-paid', { system: 's', user: 'Impeach? yes or no', kind: 'vote', reason: true });
+    check('reason: when the local brain is not the one answering, the flag is ignored (one paid call as usual, no reason sent, no extra tokens asked)',
+      paidR.text === 'no' && seenArgs.length === 1 && !('reason' in seenArgs[0]) && !seenArgs[0].maxTokens, JSON.stringify({ paidR, args: seenArgs.map(a => Object.keys(a)) }));
   }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 

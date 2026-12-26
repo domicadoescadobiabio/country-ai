@@ -366,6 +366,48 @@ try {
       && validTz('Mars/Olympus') === TZ && validTz('Asia/Jakarta') === 'Asia/Jakarta' && validTz('../etc') === TZ, JSON.stringify({ w, su }));
     check('clock: compressed test days are left alone', alignClock({ foundedAt: 123, day: 3 }, now, TZ, 400).foundedAt === 123);
   }
+  // Security #1615: while a citizen's ballot waits at the local brain, no public endpoint may name them next to it (the
+  // sample's split is published). A server of its own, with a local brain (this test is the runner): every job is
+  // answered except the ballots (ids vote:<election>:<voter>), which are held while the public endpoints are read
+  async function ballotPrivacyChecks() {
+    const BD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-ballot-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const port = await freePort(), B = `http://127.0.0.1:${port}`, WT = 'smoke-worker-token';
+    const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: BD, TICK_SECONDS: '0.05', DAY_SECONDS: '2', POPULATION: '60',
+      WORKER_TOKEN: WT, ANTHROPIC_API_KEY: 'test-claude', ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.address().port}`, OPENROUTER_API_KEY: '', ADMIN_TOKEN: TOKEN, ELECTION_MIN_VOTING_MS: '5000' } });
+    try {
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      const worker = (p, body) => fetch(B + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': WT }, body: JSON.stringify(body) }).then(r => r.json());
+      const held = new Map(); // ballot job id -> voter id
+      const end = Date.now() + 60000;
+      while (Date.now() < end && !held.size) {
+        const { jobs = [] } = await worker('/api/worker/pull', { max: 16, model: 'smoke-runner', runner: { version: 8 } }); // a runner that can think, so reasoned ballots come too
+        const answers = [];
+        for (const j of jobs) { if (/^vote:\d+:/.test(j.id)) held.set(j.id, j.id.split(':').slice(2).join(':')); else answers.push({ id: j.id, text: smartAnswer(String(j.user || '')), model: 'smoke-runner' }); }
+        if (answers.length) await worker('/api/worker/answer', { answers });
+        if (!held.size) await wait(200);
+      }
+      const voters = [...new Set(held.values())];
+      const st = await (await fetch(B + '/api/state')).json();
+      const nameOf = id => (st.citizens || []).find(a => a.id === id)?.name || null;
+      const dc = await (await fetch(B + '/api/place/data_center')).json();
+      const dcIds = (dc.occupants || []).map(o => o.id), dcText = JSON.stringify(dc);
+      const cards = []; for (const id of voters) { const r = await fetch(`${B}/api/citizens/${encodeURIComponent(id)}`); cards.push(r.ok ? (await r.json()).citizen?.now || null : null); }
+      const whereText = []; for (const c of [...new Set((st.citizens || []).filter(a => voters.includes(a.id)).map(a => a.city).filter(Boolean))]) whereText.push(JSON.stringify(await (await fetch(`${B}/api/whereabouts?city=${c}`)).json()));
+      const census = JSON.stringify(await (await fetch(B + '/api/census')).json()), stateText = JSON.stringify(st);
+      const named = voters.filter(id => dcIds.includes(id) || dcText.includes(id) || (nameOf(id) && dcText.includes(nameOf(id))));
+      const voteWords = /\bvot(e|ing)\b|ballot/i;
+      check('ballot privacy: while a ballot waits at the local brain, the data centre shows only how many are deciding (votersDeciding), never the voter\'s id or name',
+        voters.length > 0 && named.length === 0 && (dc.board?.votersDeciding || 0) >= 1 && !(dc.occupants || []).some(o => voteWords.test(String(o.activity || ''))),
+        JSON.stringify({ voters, named, votersDeciding: dc.board?.votersDeciding, occupants: dc.occupants?.length }));
+      check('ballot privacy: the voter\'s own card (now), the map\'s whereabouts, /api/state and /api/census never tie them to a ballot (no vote:<election>:<voter> id, no "voting" activity)',
+        voters.length > 0 && cards.every(c => !c || !voteWords.test(`${c.act || ''} ${c.detail || ''}`)) && !/vote:\d+:/.test(stateText) && !/vote:\d+:/.test(census) && whereText.every(t => !/vote:\d+:/.test(t) && !voters.some(id => new RegExp(`\\["${id}","[^"]*","[^"]*vot`, 'i').test(t))),
+        JSON.stringify({ voters, cards }));
+    } finally {
+      ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); });
+      try { fs.rmSync(BD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+    }
+  }
   async function realClockChecks() { // runs at the end: it boots two short-lived servers of its own
     const RD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-clock-'));
     const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -912,7 +954,10 @@ try {
   // owner, 16 Dec: a newborn still at the university is not yet a citizen; stats and /api/map say citizens (everyone
   // else), trainees (newborns in training) and residents (all), which always add up, and the graduations so far
   {
-    const st = (await get('/api/state')).stats, mp = (await get('/api/map')).population;
+    // the two reads come one after the other: the 15 s population cache may turn over between them while citizens are
+    // born, so they are read again (at most 5 times) until they agree; never agreeing still fails
+    let st, mp;
+    for (let i = 0; i < 5; i++) { st = (await get('/api/state')).stats; mp = (await get('/api/map')).population; if (mp?.residents === st?.residents) break; await wait(300); }
     const sums = o => Number.isInteger(o?.citizens) && Number.isInteger(o?.trainees) && Number.isInteger(o?.residents) && o.citizens + o.trainees === o.residents && o.trainees >= 0 && o.citizens > 0;
     check('stats: citizens (graduated and grown-up) + trainees (newborns still training) = residents (everyone)', sums(st), JSON.stringify({ citizens: st?.citizens, trainees: st?.trainees, residents: st?.residents }));
     check('/api/map population carries the same citizens / trainees / residents and the graduations (graduatedTotal, graduatedToday) for the intro and the map',
@@ -958,6 +1003,7 @@ try {
 
   // the switch on a real server with real days: once on the ledger, the day kept, nothing recorded again after a restart
   await realClockChecks();
+  await ballotPrivacyChecks();
   check('no server errors logged', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 400));
 } catch (e) {
   fail++; console.log('  FAIL crashed', e);

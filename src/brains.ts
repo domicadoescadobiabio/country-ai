@@ -176,7 +176,7 @@ export function isAspirant(S, a) {
 // ---------------------------------------------------------------- the local brain (a worker on the founders' machine)
 // The worker pulls questions over HTTPS (/api/worker/pull), answers them with an open model it runs itself
 // and posts the answers back. The server never calls out to it, and it costs the treasury nothing.
-const LOCAL = { jobs: new Map(), lastPull: 0, lastAnswerAt: 0, model: null, answered: 0, expired: 0, trainExpired: 0, tooLong: 0, uncollected: 0, abandoned: 0, runner: null, trainCredit: 0 };
+const LOCAL = { jobs: new Map(), lastPull: 0, lastAnswerAt: 0, model: null, answered: 0, reasonAnswered: 0, expired: 0, trainExpired: 0, tooLong: 0, uncollected: 0, abandoned: 0, runner: null, trainCredit: 0 };
 const LOCAL_WAIT_MS = 180000, LOCAL_LEASE_MS = 90000, LOCAL_QUEUE_MAX = 400;
 // Queue priorities: aspirants 0, votes 1, other questions 2, daily life 3, school and night school 4.
 // Aspirants and votes always go first. The rest is shared: while training jobs are waiting they get
@@ -197,8 +197,17 @@ export const localOnline = () => Date.now() - LOCAL.lastPull < 20000;
 // question goes the next way (paid API within budget, memory, offline) and is counted as localBrain.tooLong.
 export const LOCAL_CTX = Math.round(envNum('LOCAL_CTX', 3072, 256, 1048576));
 const LOCAL_REPLY_TOKENS = Math.round(envNum('LOCAL_REPLY_TOKENS', 400, 0, 32768));
-export const localTokens = ({ system = '', user = '', options = null } = {} as any) =>
-  Math.ceil((String(system || '').length + String(user || '').length + (options ? JSON.stringify(options).length : 0)) / 3.2) + LOCAL_REPLY_TOKENS;
+// a job marked reason (think(..., { reason: true }), owner 26 Dec: a yes/no ballot answered without thinking followed
+// the order of the options, 8-0 / 0-8; thinking on the base model, no LoRA, judged it, ~581 tokens, ~40 s): the runner
+// thinks first (enable_thinking, every adapter at scale 0, up to 1,500 tokens), so it reserves 1,500 for the reply,
+// keeps its lease 200 s (not 90: a second runner would answer it again), may wait 15 minutes, goes first like a vote,
+// and at most LOCAL_REASON_MAX are out at the runner together so daily life and the school keep moving
+const LOCAL_REASON_TOKENS = 1500, LOCAL_REASON_LEASE_MS = 200000, LOCAL_REASON_WAIT_MS = 900000, LOCAL_REASON_MAX = 2, LOCAL_REASON_RUNNER_MIN = 8;
+export const localTokens = ({ system = '', user = '', options = null, reason = false } = {} as any) =>
+  Math.ceil((String(system || '').length + String(user || '').length + (options ? JSON.stringify(options).length : 0)) / 3.2) + (reason ? LOCAL_REASON_TOKENS : LOCAL_REPLY_TOKENS);
+// how long a job may stay with the runner before it is handed out again, and how long its caller waits in all
+const leaseOf = j => (j.reason ? LOCAL_REASON_LEASE_MS : LOCAL_LEASE_MS);
+const waitOf = j => (j.reason ? LOCAL_REASON_WAIT_MS : j.priority >= TRAIN_PRIORITY ? LOCAL_TRAIN_WAIT_MS : LOCAL_WAIT_MS);
 let tooLongLog = { at: 0, n: 0 };
 function noteTooLong(kind, tokens, chars) {
   LOCAL.tooLong++; tooLongLog.n++;
@@ -208,19 +217,24 @@ function noteTooLong(kind, tokens, chars) {
 }
 // who is waiting on the local brain right now (the data centre's occupants): agent id, the kind of question, since
 // when and whether the runner has it; never the prompt itself
+// A ballot (kind 'vote') or a reasoned judgement (reason: true) is never listed by who, only counted in `voting`: the
+// sample's split is published, so a name next to "deciding a vote" would tie a citizen to their ballot (Security #1615)
 export function localQueueView(limit = 60) {
-  const out = [];
+  const out = []; let voting = 0;
   for (const j of LOCAL.jobs.values()) {
     if (j.answer != null || !j.agent) continue;
+    if (j.kind === 'vote' || j.reason) { voting++; continue; }
     out.push({ agent: j.agent, kind: j.kind || 'question', since: j.createdAt, leased: !!j.leasedAt });
   }
   out.sort((x, y) => x.since - y.since);
-  return { total: out.length, list: out.slice(0, Math.max(0, limit)) };
+  return { total: out.length, list: out.slice(0, Math.max(0, limit)), voting };
 }
 export function localStatus() { return { online: localOnline(), model: LOCAL.model, queued: [...LOCAL.jobs.values()].filter(j => j.answer == null).length, answered: LOCAL.answered, expired: LOCAL.expired, trainExpired: LOCAL.trainExpired, tooLong: LOCAL.tooLong, ctx: LOCAL_CTX, trainShare: LOCAL_TRAIN_SHARE,
   // jobs: every job held (open + answered and not yet collected); uncollected / abandoned: jobs swept because their
   // caller stopped asking (answered and never collected / never answered); lastAnswerAt: the runner's last answer
   jobs: LOCAL.jobs.size, uncollected: LOCAL.uncollected, abandoned: LOCAL.abandoned, lastAnswerAt: LOCAL.lastAnswerAt || null,
+  // reasoned questions (think ... reason: true): answered so far, and waiting or at the runner now
+  reasonAnswered: LOCAL.reasonAnswered, reasonQueued: [...LOCAL.jobs.values()].filter(j => j.reason && j.answer == null).length,
   queuedTrain: [...LOCAL.jobs.values()].filter(j => j.answer == null && j.priority >= TRAIN_PRIORITY).length, runner: LOCAL.runner }; }
 // What the runner says it is (scripts/local-brain.mjs sends it with every pull). Shown on /api/state, so only
 // known fields survive, each a clamped number or a boolean; anything else (strings, nested objects) is dropped.
@@ -268,7 +282,7 @@ function sweepLocal(now = Date.now()) {
   for (const [id, j] of LOCAL.jobs) {
     if (j.answer != null) {
       if (now - (j.answeredAt ?? j.createdAt) > LOCAL_WAIT_MS) { LOCAL.jobs.delete(id); LOCAL.uncollected++; }
-    } else if (now - j.createdAt > (j.priority >= TRAIN_PRIORITY ? LOCAL_TRAIN_WAIT_MS : LOCAL_WAIT_MS) + LOCAL_LEASE_MS) {
+    } else if (now - j.createdAt > waitOf(j) + leaseOf(j)) {
       LOCAL.jobs.delete(id); LOCAL.abandoned++;
     }
   }
@@ -279,12 +293,20 @@ export function workerPull(max = 4, model = null, runner = undefined) {
   sweepLocal();
   const now = Date.now(); const out = [];
   const byAge = (x, y) => x.priority - y.priority || x.createdAt - y.createdAt;
-  const open = [...LOCAL.jobs.values()].filter(j => j.answer == null && (!j.leasedAt || now - j.leasedAt > LOCAL_LEASE_MS));
-  const first = open.filter(j => j.priority <= 1).sort(byAge);                       // aspirants, votes
+  // a reasoned job only to a runner that can think (version 8 or later, Rakyat #1609): an older one would answer at once,
+  // without thinking, and a ballot would follow the order of the options again. It still gets every other job; a
+  // reasoned job nobody able takes lapses at the end of its wait like any other
+  const canReason = (LOCAL.runner?.version ?? 0) >= LOCAL_REASON_RUNNER_MIN;
+  const open = [...LOCAL.jobs.values()].filter(j => j.answer == null && (!j.leasedAt || now - j.leasedAt > leaseOf(j)) && (!j.reason || canReason));
+  // reason jobs out at the runner now (leased, not answered, lease not over): at most LOCAL_REASON_MAX at a time
+  let reasonOut = [...LOCAL.jobs.values()].filter(j => j.reason && j.answer == null && j.leasedAt && now - j.leasedAt <= leaseOf(j)).length;
+  const first = open.filter(j => j.priority <= 1 && (!j.reason || reasonOut < LOCAL_REASON_MAX)).sort(byAge); // aspirants, votes, reasoned
   const rest = open.filter(j => j.priority >= 2 && j.priority < TRAIN_PRIORITY).sort(byAge); // questions, daily life
   const train = open.filter(j => j.priority >= TRAIN_PRIORITY).sort(byAge);          // school, night school
   for (let n = Math.max(1, Math.min(16, max)); n > 0; n--) {
     let j = first.shift();
+    while (j && j.reason && reasonOut >= LOCAL_REASON_MAX) j = first.shift(); // the reason places are full: the next
+    if (j?.reason) reasonOut++;
     if (!j) {
       if (rest.length && train.length) {
         LOCAL.trainCredit += LOCAL_TRAIN_SHARE;
@@ -292,7 +314,8 @@ export function workerPull(max = 4, model = null, runner = undefined) {
       } else j = rest.shift() || train.shift(); // one group is empty: the other takes its share
     }
     if (!j) break;
-    j.leasedAt = now; out.push({ id: j.id, system: j.system, user: j.user, format: j.format, options: j.options, ...(j.domain ? { domain: j.domain } : {}) });
+    // reason: true only on a job asked to think (an older runner ignores the field and answers as before)
+    j.leasedAt = now; out.push({ id: j.id, system: j.system, user: j.user, format: j.format, options: j.options, ...(j.domain ? { domain: j.domain } : {}), ...(j.reason ? { reason: true } : {}) });
   }
   return out;
 }
@@ -302,16 +325,20 @@ export function _resetLocal() { LOCAL.jobs.clear(); LOCAL.trainCredit = 0; }
 export function _setLocalOffline() { LOCAL.lastPull = 0; }
 export function workerAnswer(id, text, model = null) {
   const j = LOCAL.jobs.get(String(id)); if (!j || j.answer != null) return false;
-  j.answer = cleanText(text, 900); j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
+  // a reasoned answer keeps only what comes after the model's thinking (the runner strips it; this is the backstop)
+  const t = j.reason ? String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '') : text;
+  j.answer = cleanText(t, 900); j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
+  if (j.reason) LOCAL.reasonAnswered++;
   j.answeredAt = LOCAL.lastAnswerAt = Date.now();
   return true;
 }
-function askLocal(qid, a, { system, user, kind, format, options, domain = null }, priority) {
+function askLocal(qid, a, { system, user, kind, format, options, domain = null, reason = false }, priority) {
   sweepLocal();
   let j = LOCAL.jobs.get(qid);
   if (!j) {
+    if (reason) priority = Math.min(priority, 1); // a reasoned question goes first, like a vote
     // too long for the local model's context: never queued, the caller goes the next way
-    const tokens = localTokens({ system, user, options });
+    const tokens = localTokens({ system, user, options, reason });
     if (tokens > LOCAL_CTX) { noteTooLong(kind, tokens, String(system || '').length + String(user || '').length); return { tooLong: true }; }
     const train = priority >= TRAIN_PRIORITY;
     const trainJobs = () => [...LOCAL.jobs.values()].filter(x => x.priority >= TRAIN_PRIORITY);
@@ -323,14 +350,14 @@ function askLocal(qid, a, { system, user, kind, format, options, domain = null }
       if (!victim) return null; // use another path
       LOCAL.jobs.delete(victim.id);
     }
-    j = { id: qid, agent: a.id, system, user, format, options, kind, priority, domain: localDomain(domain), createdAt: Date.now(), leasedAt: 0, answer: null };
+    j = { id: qid, agent: a.id, system, user, format, options, kind, priority, domain: localDomain(domain), createdAt: Date.now(), leasedAt: 0, answer: null, ...(reason ? { reason: true } : {}) };
     LOCAL.jobs.set(qid, j);
     return { pending: true };
   }
   if (j.answer != null) { LOCAL.jobs.delete(qid); return { text: j.answer, engine: `local:${j.model || 'model'}` }; }
   // worker too slow: another path. Training waits longer (it stands behind exams and shares with daily life) and
   // simply lapses, not counted as an error.
-  if (Date.now() - j.createdAt > (j.priority >= TRAIN_PRIORITY ? LOCAL_TRAIN_WAIT_MS : LOCAL_WAIT_MS)) {
+  if (Date.now() - j.createdAt > waitOf(j)) {
     LOCAL.jobs.delete(qid);
     if (j.priority >= TRAIN_PRIORITY) LOCAL.trainExpired++; else LOCAL.expired++;
     return null;
@@ -618,7 +645,9 @@ export const REMOTE_WAIT_MS = 150000; // a self-run agent has 2.5 minutes to ans
 // distill: 'life' | 'voice' | 'reflection' | 'plan' marks a citizen's own choice whose local answer may also become a
 // behaviour example (daily life, kind 'life', counts as 'life' by itself); distill: false = never (pass it for any
 // thought that was offered a wrong)
-export async function think(ctx, a, qid, { system, user, kind = 'question', format = 'text', options = null, claudeModel = null, wait = true, paid = true, domain = null, effort = null, distill = null }) {
+// reason: true = the local brain thinks before it answers (a ballot, a hard judgement; owner 26 Dec). Only the local
+// brain is asked to: when another brain answers (paid API, memory, offline) the flag is ignored, no extra call or token
+export async function think(ctx, a, qid, { system, user, kind = 'question', format = 'text', options = null, claudeModel = null, wait = true, paid = true, domain = null, effort = null, distill = null, reason = false }) {
   // school (kind 'train') and night school (kind 'night'): the student answers with the free local brain only;
   // the paid teachers are teach()
   // the daily fixed exam (kind 'bench', src/bench.ts) too: local only, last in the queue like the school
@@ -659,7 +688,7 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   // seat moves up to their own model on OpenRouter; the leadership thinks with Claude Opus.
   // 1. the local brain, free: every citizen and aspirant while it is online and its queue has room
   // school and night-school study (kind 'train' / 'night') is always last, an aspirant's included: exams and votes go first
-  const local = () => askLocal(qid, a, { system, user, kind, format, options, domain }, kind === 'train' || kind === 'night' || kind === 'bench' ? TRAIN_PRIORITY : aspirant ? 0 : kind === 'vote' ? 1 : kind === 'life' ? 3 : 2);
+  const local = () => askLocal(qid, a, { system, user, kind, format, options, domain, reason: reason === true }, kind === 'train' || kind === 'night' || kind === 'bench' ? TRAIN_PRIORITY : aspirant ? 0 : kind === 'vote' ? 1 : kind === 'life' ? 3 : 2);
   // a citizen's own choice answered locally: maybe also a behaviour example, in the background (never awaited)
   const behaviour = r => {
     if (!r?.text) return;
