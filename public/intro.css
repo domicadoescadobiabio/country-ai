@@ -27,6 +27,8 @@ body.intro-on { overflow: hidden; }
 .beat h2 { font-size: clamp(28px, 4.6vw, 64px); line-height: 1.04; }
 .beat h2 em { font-style: normal; background: linear-gradient(90deg, #22d3ee, #f472b6 55%, #a78bfa); -webkit-background-clip: text; background-clip: text; color: transparent; text-shadow: none; filter: drop-shadow(0 0 14px rgba(244, 114, 182, .55)); }
 .beat .sub { margin: 18px auto 0; max-width: 620px; font: 500 clamp(15px, 1.6vw, 19px)/1.5 var(--sans); color: #d7d4ff; text-shadow: 0 0 12px rgba(5, 3, 15, .9); }
+/* the opening line names residents and new students (26 Dec): room for one line on a desktop */
+.beat.hero .sub { max-width: 860px; }
 
 /* the glitch: two coloured copies of the text slip sideways for a moment every few seconds */
 .glitch { position: relative; }

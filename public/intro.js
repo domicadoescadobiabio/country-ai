@@ -34,7 +34,7 @@ let running = false, renderer = null, cleanup = null;
 // a shared deep link (/#treasury, /#academy) opens the tab directly instead of playing the opening first
 // (a self-test, /?selftest=breaking, opens on the page itself too)
 // (but ?selftest=overflow measures the page with the opening on top: that is where the hero was clipped, #1004)
-const deepLink = location.hash.length > 1 || (params.has('selftest') && params.get('selftest') !== 'overflow');
+const deepLink = location.hash.length > 1 || (params.has('selftest') && !['overflow', 'births'].includes(params.get('selftest')));
 if (intro && (force || (!store.get() && !deepLink))) start();
 else if (intro) leave(true);
 
@@ -149,7 +149,14 @@ function start() {
     const held = (Number(by.jailed) || 0) + (Number(by.detained) || 0);
     const set = (id, v) => { const el = $(id); if (el) el.textContent = Number(v).toLocaleString('en-US'); };
     set('#liveDay', s.day || 1); set('#livePeople', people || 10000); set('#liveSeats', seats); set('#liveHeld', held);
-    if (people) set('#heroPeople', people); // the population grows every day: the opening line counts them too
+    // the opening line (owner, 26 Dec): everyone who lives here and how many are new students, so the daily births
+    // show; an older server without the split: the citizens as before
+    const fmt = v => Number(v).toLocaleString('en-US');
+    // (?selftest=births: production-like numbers, made up, to see the line before the local republic has new students)
+    const P = params.get('selftest') === 'births' ? { ...(s.population || {}), residents: 11100, trainees: 800 } : s.population || {};
+    const residents = Number(P.residents), trainees = Number(P.trainees); const hero = $('#heroPeople');
+    if (hero && Number.isFinite(residents) && residents > 0 && Number.isFinite(trainees) && trainees > 0) hero.textContent = `${fmt(residents)} AI residents, ${fmt(trainees)} new students`;
+    else if (hero && people) hero.textContent = `${fmt(people)} AI citizens`;
     set('#liveThoughts', (s.daily?.recent || []).length);
   }).catch(() => { /* the beat keeps its placeholders */ });
 

@@ -43,11 +43,22 @@ async function post(path, body) {
 // ------------------------------------------------------------ header
 // citizens = full citizens only; trainees = newborns still at the university, not citizens yet (owner, 16 Dec, #1459)
 const STAT_LABELS = [['day', 'DAY'], ['citizens', 'CITIZENS'], ['trainees', 'NEW STUDENTS'], ['treasury', 'TREASURY'], ['seated', 'SEATED'], ['lifeThoughts', 'THOUGHTS TODAY'], ['laws', 'LAWS'], ['arrests', 'ARRESTS'], ['blocked', 'BLOCKED']];
+// the newborns of today (owner, 26 Dec: "the population grows every day, show it"): stats.bornToday when the server
+// sends it (it rides the live stream), else daily.births.last when it is today's; null = not known (an older server)
+function bornToday() {
+  const n = v => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+  if (n(st.stats?.bornToday) != null) return n(st.stats.bornToday);
+  const last = st.daily?.births?.last; const day = n(st.stats?.day ?? st.day);
+  if (!last || day == null) return null;
+  return n(last.day) === day ? n(last.born) ?? 0 : 0;
+}
 function renderStats() {
   const box = $('#stats'); box.replaceChildren();
   for (let [k, label] of STAT_LABELS) {
     if (st.stats[k] === undefined) continue;
     let v = st.stats[k];
+    // NEW STUDENTS: and how many were born today, small beside the number (only when some were)
+    if (k === 'trainees') { const b = bornToday(); if (b > 0) { box.append(h('div', { class: 'stat' }, h('b', {}, String(v), h('small', { class: 'stat-plus', text: ` +${b.toLocaleString('en')} today` })), h('span', { text: label }))); continue; } }
     if (k === 'treasury') v = v >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : Math.round(v / 1000) + 'K';
     if (k === 'seated') v = `${st.stats.seated}/${st.stats.seats}`;
     // the republic's date and time (ET): the day starts at midnight in the republic's zone
@@ -512,8 +523,10 @@ const PANELS = {
     const nn = v => (Number.isFinite(Number(v)) ? Number(v) : null);
     const residents = nn(pop.total) ?? st.citizens.length, trainees = nn(pop.trainees), citizensN = nn(pop.citizens) ?? (trainees != null ? residents - trainees : residents);
     const summary = h('div', { class: 'card' }, h('h4', { text: `${citizensN.toLocaleString('en')} citizens${trainees ? ` + ${trainees.toLocaleString('en')} new students` : ''} in ${Object.keys(pop.byCity || {}).length} cities` }),
-      kv([...(trainees != null ? [['New students', `${trainees.toLocaleString('en')} newborns at the university: citizens once they graduate${nn(pop.graduatedToday) ? ` · ${nn(pop.graduatedToday).toLocaleString('en')} graduated today` : ''}${nn(pop.graduatedTotal) ? ` · ${nn(pop.graduatedTotal).toLocaleString('en')} in all` : ''}`],
-        ['Residents', `${residents.toLocaleString('en')} (citizens and new students)`]] : []), ['By city', Object.entries(pop.byCity || {}).map(([c, n]) => `${cityName(c)} ${n}`).join(' · ')], ['Status', Object.entries(pop.byStatus || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
+      kv([...(trainees != null ? [['New students', `${trainees.toLocaleString('en')} newborns at the university: citizens once they graduate${nn(pop.graduatedTotal) ? ` · ${nn(pop.graduatedTotal).toLocaleString('en')} graduated in all` : ''}`],
+        ['Residents', `${residents.toLocaleString('en')} (citizens and new students)`]] : []),
+        // today's change: the newborns (who join as new students) and those who graduated into citizens (owner, 26 Dec)
+        ...(bornToday() != null ? [['Born today', bornToday().toLocaleString('en')]] : []), ...(nn(pop.graduatedToday) != null ? [['Graduated today', nn(pop.graduatedToday).toLocaleString('en')]] : []), ['By city', Object.entries(pop.byCity || {}).map(([c, n]) => `${cityName(c)} ${n}`).join(' · ')], ['Status', Object.entries(pop.byStatus || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ['Path', Object.entries(pop.byFaction || {}).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ...((n => (typeof n === 'number' ? [['University students', `${n.toLocaleString('en')} (they study, they do not work)`]] : []))(st.stats?.students ?? pop.students)), ['Thinks with', Object.entries(pop.byFamily || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(' · ')],
         ['Wallets', pop.wallets ? `median ${cai(pop.wallets.median)}, max ${cai(pop.wallets.max)}` : '-'],
@@ -1072,7 +1085,8 @@ setInterval(() => { if (st.tab === 'ledger') loadLedger(); }, 15000);
 function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() || [])); }
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
-function applyCompact(d) { Object.assign(st, d); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
+// (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)
+function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
 
 // ------------------------------------------------------------ boot + stream
 async function load() {
@@ -1085,7 +1099,16 @@ async function load() {
   const want = location.hash.slice(1);
   if (TABS.some(([id, , show]) => id === want && show())) st.tab = want;
   if (new URLSearchParams(location.search).get('selftest') === 'love') loveTest();
+  if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest();
   renderAll();
+}
+// ?selftest=births: production-like numbers (made up, only on this page) to see today's newborns before the local
+// republic has any: 11,100 residents, 800 new students, 100 born today, 3 graduated today
+function birthsTest() {
+  const day = st.stats?.day ?? st.day ?? 1;
+  st.stats = { ...(st.stats || {}), citizens: 10300, trainees: 800, residents: 11100 };
+  st.population = { ...(st.population || {}), total: 11100, citizens: 10300, trainees: 800, graduatedToday: 3, graduatedTotal: 300 };
+  st.daily = { ...(st.daily || {}), births: { perDay: 100, lastDay: day, total: 1100, last: { day, born: 100 } } };
 }
 // ?selftest=love: made-up romance (marked as tests) to see the #life lines, a profile with a partner and a crush, and
 // the Relationships numbers before the republic has any; with #citizen the test profile opens. Nothing is sent anywhere

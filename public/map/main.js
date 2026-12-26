@@ -421,7 +421,10 @@ function renderPeopleHud() {
   // everyone on the map is a resident; with the server's split (owner, 16 Dec, #1459): citizens + newborns in training
   const S = st.state?.stats || {}; const tr = Number.isFinite(Number(S.trainees)) && S.trainees != null ? Number(S.trainees) : null;
   // (the full citizens are in the clock's corner; the HUD line stays one line: everyone, and how many are in training)
-  const who = tr != null ? `${c.total.toLocaleString('en-US')} residents (${tr.toLocaleString('en-US')} new students)`
+  // (and the newborns of today, 26 Dec: stats.bornToday when the server sends it, else daily.births.last of today)
+  const lastB = st.state?.daily?.births?.last; const bornT = Number.isFinite(Number(S.bornToday)) && S.bornToday != null ? Number(S.bornToday)
+    : lastB && Number(lastB.day) === Number(S.day ?? st.state?.day) ? Number(lastB.born) || 0 : 0;
+  const who = tr != null ? `${c.total.toLocaleString('en-US')} residents (${tr.toLocaleString('en-US')} new students${bornT > 0 ? `, +${bornT.toLocaleString('en-US')} today` : ''})`
     : `${c.total.toLocaleString('en-US')} citizens${stu ? ` (${stu.toLocaleString('en-US')} students)` : ''}`;
   $('#peopleCounts').textContent = `${who} · outside ${c.out.toLocaleString('en-US')} · at home ${c.home.toLocaleString('en-US')} · asleep ${c.asleep.toLocaleString('en-US')} · at work/school ${c.work.toLocaleString('en-US')} · held ${c.prison}${est}`;
   const drawn = agents.list.filter(a => a.person).length;
@@ -1091,6 +1094,8 @@ function showLive(e) {
   if (e.act === 'poke' && e.note) bubble(a, `${emoji(moodLabel(a))} ${e.note}`, 9000);
 }
 function ingest(s) {
+  // (?selftest=births: production-like numbers, made up, to see the HUD's "+N today" on a small local republic)
+  if (new URLSearchParams(location.search).get('selftest') === 'births' && s) { s.stats = { ...(s.stats || {}), trainees: 800 }; s.daily = { ...(s.daily || {}), births: { last: { day: s.stats.day ?? s.day, born: 100 } } }; }
   st.state = s; agents.setWeights(s.daily?.byAct);
   setClock(s.config?.clock);
   agents.officials(s.seats, s.cities, nameOf, postedCity); // police and soldiers stand in the city they are posted to
