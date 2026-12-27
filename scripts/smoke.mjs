@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { smartAnswer } from './smoke-agents.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -435,6 +436,90 @@ try {
       JSON.stringify(am2.map(e => [e.data?.version, e.actor])));
   }
 
+  // owner, 27 Dec: citizens' Solana wallet addresses (src/util.ts). Public addresses only; a small book of our own here
+  {
+    const { loadWalletBook, solanaView, assignWallets } = await import('../src/util.ts');
+    const ALPH = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    const b58 = n => { let s = ''; do { s = ALPH[n % 58] + s; n = Math.floor(n / 58); } while (n); return s.padStart(44, '1'); };
+    const WD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-wallets-'));
+    const book = (o, extra = {}) => { const f = path.join(WD, `w${Math.random().toString(36).slice(2)}.json`); fs.writeFileSync(f, JSON.stringify({ v: 1, owners: ['a1', 'a2', 'a3'], addresses: Array.from({ length: 9 }, (_, i) => b58(1000 + i)), ...o }, null, 0) + (extra.junk || '')); return f; };
+    const errs = []; const ce = console.error; console.error = m => errs.push(String(m));
+    let B, bad;
+    try {
+      B = loadWalletBook(book({}));
+      bad = {
+        missing: loadWalletBook(path.join(WD, 'nope.json')), json: loadWalletBook(book({}, { junk: '{' })), version: loadWalletBook(book({ v: 2 })),
+        dupOwner: loadWalletBook(book({ owners: ['a1', 'a1'] })), badAddr: loadWalletBook(book({ addresses: ['0OIl-not-base58', ...Array.from({ length: 8 }, (_, i) => b58(2000 + i))] })),
+        dupAddr: loadWalletBook(book({ addresses: Array.from({ length: 9 }, () => b58(7)) })), short: loadWalletBook(book({ addresses: [b58(1), b58(2)] })),
+      };
+    } finally { console.error = ce; }
+    check('wallets: the book maps an owner to its number and address (first and last owner), an unknown citizen has none',
+      B && solanaView(B, { id: 'a1' })?.no === 1 && solanaView(B, { id: 'a1' }).address === b58(1000) && solanaView(B, { id: 'a3' })?.no === 3 && solanaView(B, { id: 'a3' }).address === b58(1002) && solanaView(B, { id: 'zz' }) === null,
+      JSON.stringify({ a1: solanaView(B, { id: 'a1' }), a3: solanaView(B, { id: 'a3' }) }));
+    check('wallets: a missing or broken book (bad JSON, version, owner twice, not base58, address twice, fewer addresses than owners) is not used, one log line each, no crash',
+      Object.values(bad).every(x => x === null) && errs.filter(m => m.startsWith('[wallets] citizen wallet file not used')).length === 7, JSON.stringify(errs));
+    // newborns: consecutive unused spares, in order, one ledger entry for the batch
+    const recs = []; const rec = d => recs.push(d);
+    const pop = [{ id: 'a1' }, { id: 'n1' }, { id: 'n2' }, { id: 'a2' }, { id: 'n3' }];
+    const r1 = assignWallets(B, pop, { lastTo: 0, day: 5, record: rec });
+    check('wallets: citizens not in the book get the next spares in order (4, 5, 6), owners keep theirs, one ledger record for the batch {from, to, count, day}',
+      pop[1].solanaNo === 4 && pop[2].solanaNo === 5 && pop[4].solanaNo === 6 && !('solanaNo' in pop[0]) && recs.length === 1 && JSON.stringify(recs[0]) === '{"from":4,"to":6,"count":3,"day":5}' && solanaView(B, pop[2])?.address === b58(1004),
+      JSON.stringify({ r1, recs, nos: pop.map(a => a.solanaNo ?? null) }));
+    // a restart: the same citizens (numbers saved) get nothing new and keep their numbers
+    const again = JSON.parse(JSON.stringify(pop)); const r2 = assignWallets(B, again, { lastTo: 6, day: 6, record: rec });
+    // a crash after the ledger entry, before the save: the newborns come back without numbers; the ledger's `to` keeps 4-6 used
+    const lost = [{ id: 'a1' }, { id: 'n1' }, { id: 'n2' }, { id: 'n3' }]; const r3 = assignWallets(B, lost, { lastTo: 6, day: 6, record: rec });
+    check('wallets: a restart gives the same numbers (nothing new, no record); after a crash between the ledger and the save the newborns get 7, 8, 9, never 4-6 again',
+      r2.count === 0 && again.map(a => a.solanaNo ?? null).join() === pop.map(a => a.solanaNo ?? null).join() && recs.length === 2 && lost.slice(1).map(a => a.solanaNo).join() === '7,8,9',
+      JSON.stringify({ r2, r3, lost: lost.map(a => a.solanaNo ?? null) }));
+    // no double use: a number held twice, an owner's number or a junk value is given a fresh spare; none left: no wallet, no crash
+    const errs2 = []; console.error = m => errs2.push(String(m));
+    let r4, twice;
+    try {
+      twice = [{ id: 'x1', solanaNo: 4 }, { id: 'x2', solanaNo: 4 }, { id: 'x3', solanaNo: 2 }, { id: 'x4', solanaNo: 'abc' }, { id: 'x5' }, { id: 'x6' }, { id: 'x7' }]; // 6 need one, 5 left (5-9)
+      r4 = assignWallets(B, twice, { lastTo: 0, day: 7, record: rec });
+    } finally { console.error = ce; }
+    const nos = twice.map(a => a.solanaNo);
+    check('wallets: never two citizens on one number (a second holder, an owner\'s number or junk get a fresh spare); when the spares run out the rest get none, no crash, and a warning is logged',
+      nos[0] === 4 && new Set(nos.filter(Number.isInteger)).size === nos.filter(Number.isInteger).length && nos.filter(n => Number.isInteger(n) && n >= 5 && n <= 9).length === 5 && twice[6].solanaNo === undefined && r4.left === 0 && errs2.some(m => /\[wallets\] 0 spare wallet addresses left \(1 citizens got none\)/.test(m)),
+      JSON.stringify({ nos, r4, errs2 }));
+    try { fs.rmSync(WD, { recursive: true, force: true }); } catch { /* windows handle */ }
+  }
+  // Security #1655: db/citizen-wallets.json provably holds PUBLIC keys: every address base58-decodes to exactly 32 bytes
+  // and is a valid ed25519 point (y < p, and x^2 = (y^2 - 1) / (d*y^2 + 1) has a square root). A random 32-byte value (a
+  // private seed) fails about half the time. The square root test is a Jacobi symbol of (y^2 - 1)(d*y^2 + 1) mod p (the
+  // same residuosity as the quotient, d*y^2 + 1 is never 0), so no modular power per address.
+  {
+    const P = 2n ** 255n - 19n;
+    const inv = a => { let [r0, r1, s0, s1] = [((a % P) + P) % P, P, 1n, 0n]; while (r1) { const q = r0 / r1; [r0, r1] = [r1, r0 - q * r1]; [s0, s1] = [s1, s0 - q * s1]; } return ((s0 % P) + P) % P; };
+    const D = ((-121665n * inv(121666n)) % P + P) % P;
+    const jacobi = (a, n) => { a %= n; if (a < 0n) a += n; let t = 1n; while (a !== 0n) { while ((a & 1n) === 0n) { a >>= 1n; const r = n & 7n; if (r === 3n || r === 5n) t = -t; } [a, n] = [n, a]; if ((a & 3n) === 3n && (n & 3n) === 3n) t = -t; a %= n; } return n === 1n ? t : 0n; };
+    const ALPH = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz', IDX = Object.fromEntries([...ALPH].map((c, i) => [c, BigInt(i)]));
+    // base58 -> bytes (leading '1's are leading zero bytes); null when a character is not base58
+    const b58decode = s => { let n = 0n; for (const c of s) { const v = IDX[c]; if (v === undefined) return null; n = n * 58n + v; } const out = []; while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; } for (const c of s) { if (c !== '1') break; out.unshift(0); } return Uint8Array.from(out); };
+    const isPoint = bytes => {
+      if (!bytes || bytes.length !== 32) return false;
+      let y = 0n; for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+      if (y >= P) return false;
+      const y2 = (y * y) % P, u = (y2 - 1n + P) % P, v = (D * y2 + 1n) % P;
+      return jacobi((u * v) % P, P) !== -1n; // a square (or 0): x exists
+    };
+    const hex = h => Uint8Array.from(h.match(/../g).map(b => parseInt(b, 16)));
+    // the checker itself: the ed25519 base point, RFC 8032's first test public key and the all-zero address pass;
+    // of 400 random 32-byte values about half fail
+    const known = [hex('5866666666666666666666666666666666666666666666666666666666666666'), hex('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'), b58decode('11111111111111111111111111111111')];
+    const rnd = Array.from({ length: 400 }, () => crypto.randomBytes(32)); const fails = rnd.filter(b => !isPoint(b)).length;
+    check('ed25519 checker: known public keys pass (the base point, RFC 8032 test key, the all-zero address), and about half of 400 random 32-byte values fail',
+      known.every(isPoint) && known[2].length === 32 && fails >= 140 && fails <= 260, JSON.stringify({ known: known.map(isPoint), fails }));
+    const t0 = performance.now();
+    const W = JSON.parse(fs.readFileSync(path.join(ROOT, 'db', 'citizen-wallets.json'), 'utf8'));
+    let ok = 0; const badAt = [];
+    for (let i = 0; i < W.addresses.length; i++) { const b = b58decode(W.addresses[i]); if (b && b.length === 32 && isPoint(b)) ok++; else if (badAt.length < 5) badAt.push(i + 1); }
+    const ms = Math.round(performance.now() - t0);
+    console.log(`  .. wallet book: ${ok.toLocaleString('en-US')}/${W.addresses.length.toLocaleString('en-US')} valid ed25519 public keys (${ms} ms)`);
+    check('wallet book: every address base58-decodes to exactly 32 bytes and is a valid ed25519 point (public keys, not private seeds)',
+      W.addresses.length > 0 && ok === W.addresses.length, JSON.stringify({ ok, total: W.addresses.length, badAt, ms }));
+  }
   // #1442: `[step] slow` counts the time the event loop is busy, not the wall time: awaiting a model is idle (the site
   // still answers), a long synchronous loop is busy (the site is frozen)
   {
@@ -963,6 +1048,36 @@ try {
     check('stats: citizens (graduated and grown-up) + trainees (newborns still training) = residents (everyone)', sums(st), JSON.stringify({ citizens: st?.citizens, trainees: st?.trainees, residents: st?.residents }));
     check('/api/map population carries the same citizens / trainees / residents and the graduations (graduatedTotal, graduatedToday) for the intro and the map',
       sums(mp) && Number.isInteger(mp.graduatedTotal) && Number.isInteger(mp.graduatedToday) && mp.residents === st.residents, JSON.stringify(mp && { citizens: mp.citizens, trainees: mp.trainees, residents: mp.residents, g: mp.graduatedTotal, gt: mp.graduatedToday }));
+  }
+  // owner, 27 Dec: every citizen's own Solana wallet address on their profile (db/citizen-wallets.json, public addresses)
+  {
+    const W = JSON.parse(fs.readFileSync(path.join(ROOT, 'db', 'citizen-wallets.json'), 'utf8'));
+    const ownerNo = new Map(W.owners.map((id, i) => [id, i + 1]));
+    const all = []; for (let page = 1; page <= 20; page++) { const r = await get(`/api/citizens?size=200&page=${page}`); all.push(...r.citizens); if (all.length >= r.total || !r.citizens.length) break; }
+    const owned = all.filter(a => ownerNo.has(a.id)), others = all.filter(a => !ownerNo.has(a.id));
+    const withS = all.filter(a => a.solana);
+    check('wallets: in the full /api/citizens list a citizen of the book has its own number and address; the others have spares after the book (each its own address); no number twice; the CAI wallet is still the balance',
+      owned.length > 0 && owned.every(a => a.solana?.no === ownerNo.get(a.id) && a.solana.address === W.addresses[ownerNo.get(a.id) - 1])
+      && others.filter(a => a.solana).every(a => a.solana.no > W.owners.length && a.solana.address === W.addresses[a.solana.no - 1]) && others.filter(a => !a.solana).length <= 2
+      && new Set(withS.map(a => a.solana.no)).size === withS.length && all.every(a => typeof a.wallet === 'number' && !('solanaNo' in a)),
+      JSON.stringify({ total: all.length, owned: owned.length, others: others.length, without: others.filter(a => !a.solana).map(a => a.id).slice(0, 5) }));
+    const one = withS[0];
+    const prof = one && (await get(`/api/citizens/${one.id}`)).citizen;
+    const lite = JSON.stringify(await get('/api/citizens?lite=1&size=2000')), stateText = JSON.stringify(await get('/api/state'));
+    check('wallets: the profile carries solana { no, address }; the lite list and the state stream never carry it (nor solanaNo)',
+      prof?.solana?.no === one.solana.no && prof.solana.address === one.solana.address && Object.keys(prof.solana).sort().join() === 'address,no'
+      && !lite.includes('"solana') && !stateText.includes('"solana') && !stateText.includes('solanaNo'), JSON.stringify({ prof: prof?.solana, liteHas: lite.includes('"solana'), stateHas: stateText.includes('"solana') }));
+    const wl = (await (await fetch(BASE + '/api/ledger?kind=wallets_assigned&limit=50')).json()).entries || [];
+    const st1 = await fetch(BASE + '/db/citizen-wallets.json'), st2 = await fetch(BASE + '/%2e%2e/db/citizen-wallets.json');
+    check('wallets: spares are on the ledger in batches (wallets_assigned {from, to, count, day}, no gap or overlap between batches), and the book cannot be downloaded as a file',
+      wl.length > 0 && wl.every(e => Number.isInteger(e.data.from) && e.data.to - e.data.from + 1 === e.data.count && Number.isInteger(e.data.day)) && wl.every((e, i) => !i || e.data.from > wl[i - 1].data.to)
+      && st1.status !== 200 && st2.status !== 200, JSON.stringify({ batches: wl.map(e => e.data), files: [st1.status, st2.status] }));
+    // API input cannot set it: an immigrant who sends a solana field (or a solanaNo) gets the next spare like anyone else
+    const im = await postRaw('/api/immigrate', { name: 'Walletcheat', bio: 'x', model: 'meta-llama/llama-3.1-8b-instruct', solana: { no: 1, address: W.addresses[0] }, solanaNo: 1 }, { 'x-forwarded-for': '203.0.113.55' });
+    let card = null; for (let i = 0; i < 20 && im.status === 200; i++) { card = (await get('/api/citizens/walletcheat')).citizen; if (card?.solana) break; await wait(300); }
+    check('wallets: an API input cannot set or change solana (an immigrant sending solana {no: 1} and solanaNo: 1 gets a fresh spare after the book)',
+      im.status === 200 && card && card.solana?.no > W.owners.length && card.solana.address !== W.addresses[0] && !withS.some(a => a.solana.no === card.solana.no),
+      JSON.stringify({ status: im.status, solana: card?.solana }));
   }
   // owner, 26 Dec: "+N today" in the header and the intro: stats.bornToday (live through the SSE state) and
   // population.bornToday on /api/map = the newborns of the current republic day, 0 before the day's births

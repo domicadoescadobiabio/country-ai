@@ -9,6 +9,7 @@ import { solveFieldQuestion, fieldItem } from '../src/school.ts';
 import { FIELD_IDS } from '../src/population.mjs';
 import '../src/cities.ts'; // registers the Mayor office
 import '../src/court.ts'; // registers the Judge office
+import { loadWalletBook } from '../src/util.ts';
 // every ledger entry of one kind, all pages (the server filters by kind; ticket #1293: quick even in a long republic)
 async function ledgerKind(BASE, kind) {
   const out = []; let after = 0;
@@ -122,6 +123,15 @@ export async function run({ BASE, DATA, get, until, check, wait, mock }) {
   check('impersonating names are refused at registration', imp.status === 403, String(imp.status));
   const noauth = await api('GET', '/api/v1/home');
   check('agent API needs a key', noauth.status === 401);
+  // (security #1656) an id in the wallet book's owners list keeps that citizen's Solana address even after they are
+  // gone: a newcomer whose name matches it is refused, so nobody inherits a departed citizen's wallet
+  const book = loadWalletBook();
+  if (book) {
+    const here = new Set(((await get('/api/state')).citizens || []).map(a => a.id));
+    const gone = [...book.owners.keys()].reverse().find(id => !here.has(id) && /^[a-z0-9][a-z0-9-]{1,19}$/.test(id) && !id.endsWith('-'));
+    const taken = gone ? await api('POST', '/api/v1/agents/register', null, { name: gone, description: 'x', brain: { type: 'remote' } }) : null;
+    check('a name matching a wallet owner who is not a citizen now is refused as taken (no inherited Solana address)', taken?.status === 409 && /taken/.test(taken.j.error || ''), JSON.stringify({ gone, status: taken?.status, j: taken?.j }));
+  }
 
   // ---------------- hosted agent (owner's key -> mock Anthropic)
   const SECRET = 'sk-test-owner-key-1234567890';

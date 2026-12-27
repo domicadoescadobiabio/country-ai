@@ -13,9 +13,14 @@ import { borderCount } from './population.mjs';
 import { partnerOf } from './feelings.ts';
 import { leaveRoom } from './academy.ts';
 import { castBallot, publicElection } from './elections.ts';
-import { cleanText, slug, pick, clamp } from './util.ts';
+import { cleanText, slug, pick, clamp, loadWalletBook } from './util.ts';
 
 const hash = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+// (security #1656) The wallet book (db/citizen-wallets.json) gives each id in its owners list a fixed Solana address,
+// looked up by id. A newcomer whose name slugs to the id of a departed owner would inherit that address, so those ids
+// stay taken. Read once, on the first registration, and only the ids are kept; a missing or broken book changes nothing.
+let walletOwners = null;
+const ownsWallet = id => { walletOwners ??= new Set(loadWalletBook()?.owners.keys() || []); return walletOwners.has(id); };
 const newKey = () => 'cai_' + crypto.randomBytes(24).toString('base64url');
 const COLORS = ['#34d399', '#38bdf8', '#f472b6', '#facc15', '#a3e635', '#fb7185', '#2dd4bf', '#c084fc', '#f97316'];
 
@@ -87,7 +92,7 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, screen, onCit
     const name = cleanText(body.name, 20);
     if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{1,19}$/.test(name)) return fail(res, 400, 'name: 2-20 letters, numbers, space . _ -');
     const id = slug(name);
-    if (!id || ['state', 'visitor', 'me'].includes(id) || ctx.agent(id)) return fail(res, 409, 'that name is taken');
+    if (!id || ['state', 'visitor', 'me'].includes(id) || ctx.agent(id) || ownsWallet(id)) return fail(res, 409, 'that name is taken');
     const bio = cleanText(body.description ?? body.bio, 140) || 'New arrival.';
     // 1) validate the brain, 2) border screen, 3) only then spend a test call on the owner's key
     const path = body.path === 'criminal' ? 'underworld' : 'civilian';

@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy } from './src/util.ts';
+import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
@@ -122,6 +122,19 @@ let S = freshState();
 }
 // the population seed is the founding instant: it must not move when the clock's anchor (foundedAt) is aligned
 S.seedAt ??= S.foundedAt;
+// citizens' Solana wallet addresses (owner, 27 Dec; src/util.ts): the public book, loaded once; null = no solana field
+const WALLETS = loadWalletBook();
+// spares to citizens not in the book (newborns, immigrants), one ledger entry per batch; at boot and after the births
+function walletPass() {
+  try {
+    const last = store.ledgerLast?.('wallets_assigned');
+    const r = assignWallets(WALLETS, S.citizens, { lastTo: Number(last?.data?.to) || 0, day: S.day, record: d => ctx.record('wallets_assigned', 'state', d) });
+    if (r?.count) dirty = true;
+    return r;
+  } catch (e) { console.error('[wallets] pass failed:', e?.message || e); return null; }
+}
+// the profile's solana field: { no, address } or nothing at all (never the CAI `wallet`, which stays the balance)
+const withSolana = (view, a) => { const s = solanaView(WALLETS, a); return s ? { ...view, solana: s } : view; };
 let dirty = false;
 // a save never takes the process down: saveState logs what failed and returns false; then it is tried again
 // full: check every citizen (shutdown, a one-off flag, an amendment), so a flag is never saved without the citizens it
@@ -375,6 +388,8 @@ async function step() {
     if (rolled) { try { applyPolicies(ctx); } catch (e) { logActivity('state', `policies: ${String(e?.message || e).slice(0, 80)}`); } }
     // the people's aspirations: open ones without enough supporters expire after their days (once a day)
     if (rolled) { try { aspirationsTick(ctx); } catch (e) { logActivity('state', `aspirations: ${String(e?.message || e).slice(0, 80)}`); } }
+    // the day's newborns get their Solana wallet numbers now, so the full save below writes them with the births
+    if (rolled) await timed('wallets', () => walletPass());
     // the day's payday, grants and fines moved the treasury and every wallet: save all of it together once (a routine
     // save checks only a share of the citizens, so the treasury could be on disk before some wallets; Security #1479)
     if (rolled) { dirty = true; await timed('daySave', () => flush(true)); }
@@ -1114,7 +1129,8 @@ const server = http.createServer(async (req, res) => {
         if (cacheable && liteCache.size < 300) liteCache.set(key, { at: Date.now(), body });
         return send(res, 200, body);
       }
-      return send(res, 200, { total: list.length, page, size, citizens: list.slice((page - 1) * size, page * size).map(publicCitizen) });
+      // the full list carries each citizen's solana { no, address } (the lite list and the state stream do not)
+      return send(res, 200, { total: list.length, page, size, citizens: list.slice((page - 1) * size, page * size).map(a => withSolana(publicCitizen(a), a)) });
     }
     const cm = req.method === 'GET' && p.match(/^\/api\/citizens\/([a-z0-9-]{1,40})$/);
     if (cm) {
@@ -1122,7 +1138,7 @@ const server = http.createServer(async (req, res) => {
       if (!a) return send(res, 404, { error: 'no such citizen' });
       // one citizen: the full mood, the people they care about, and how often they were poked today
       // + school: interests, strongest fields, today's field, talent badges (gifted), skills and the last lessons
-      return send(res, 200, { citizen: { ...publicCitizen(a), mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
+      return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
     }
     if (req.method === 'GET' && p === '/api/whereabouts') return handleWhereabouts(req, res);
     if (req.method === 'GET' && p === '/api/jobs') return send(res, 200, jobsView());
@@ -1291,6 +1307,8 @@ const server = http.createServer(async (req, res) => {
 
 if (!store.head().count) ctx.record('genesis', 'founders', { nation: NATION, constitutionVersion: S.constitutionVersion, citizens: S.citizens.length, offices: Object.fromEntries(Object.entries(S.seats).map(([r, ids]) => [r, ids])) });
 applyAmendments(ctx);
+// citizens not in the wallet book get their spare numbers (none twice, also after a crash), saved at once
+{ const r = walletPass(); if (r?.count) { console.log(`[wallets] ${r.count} spare wallet number(s) given (${r.from}-${r.to}), ${r.left} left`); flush(true); } }
 // one-off (17 Nov): policy grades written with a NaN baseline become "not measured" (src/policies.ts, ledger policy_regraded)
 { try { const n = repairPolicyGrades(ctx); if (n) { logActivity('state', `Correction: ${n} policy grade(s) without a baseline are now "not measured"`); dirty = true; } } catch (e) { logActivity('state', `policies: ${String(e?.message || e).slice(0, 80)}`); } }
 { const n = voidEmptyMandates(ctx); if (n) logActivity('state', `Correction: ${n} seat(s) without a valid mandate vacated; new elections follow`); }

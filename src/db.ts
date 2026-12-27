@@ -137,6 +137,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     add: db.prepare('INSERT INTO ledger (seq, ts, day, kind, actor, data, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
     page: db.prepare('SELECT * FROM ledger WHERE seq > ? ORDER BY seq LIMIT ?'),
     pageKind: db.prepare('SELECT * FROM ledger WHERE kind = ? AND seq > ? ORDER BY seq LIMIT ?'), // index ledger_kind (kind, seq)
+    lastKind: db.prepare('SELECT * FROM ledger WHERE kind = ? ORDER BY seq DESC LIMIT 1'),
     all: db.prepare('SELECT * FROM ledger ORDER BY seq'),
     count: db.prepare('SELECT COUNT(*) AS n FROM ledger'),
     dec: db.prepare('INSERT OR REPLACE INTO decisions (id, day, agent, role, type, json) VALUES (?, ?, ?, ?, ?, ?)'),
@@ -364,6 +365,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       const r = findStmt(pairs.length).get(...matchArgs(kind, pairs));
       return r ? { ...r, data: JSON.parse(r.data) } : null;
     },
+    // the newest entry of a kind (index ledger_kind), or null
+    ledgerLast(kind) { const r = q.lastKind.get(String(kind)); return r ? { ...r, data: JSON.parse(r.data) } : null; },
     head: () => ({ ...head, count: q.count.get().n }),
     verify() {
       let prev = GENESIS, n = 0;
@@ -452,6 +455,7 @@ function jsonStore(file: string) {
       const pairs = matchPairs(match); if (!pairs) return null;
       return ledger.find(r => r.kind === String(kind) && pairs.every(([k, v]) => (r.data?.[k] ?? null) === v)) || null;
     },
+    ledgerLast(kind) { for (let i = ledger.length - 1; i >= 0; i--) if (ledger[i].kind === String(kind)) return ledger[i]; return null; },
     decisionCount: () => 0,
     decisionsPage: null, // no archive without sqlite: the server falls back to the decisions kept in memory
     // without sqlite the distillation set lives in memory only (lost on restart), capped the same way

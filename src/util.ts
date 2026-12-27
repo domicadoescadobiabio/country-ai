@@ -36,6 +36,80 @@ export function pickNotable(S: any, max = 600): any[] {
 // time spent awaiting a model or the network is idle time, when the server still answers requests (Pemerintah #1442:
 // a judge waiting on Claude made `[step] slow` fire while nothing was blocked). The busy time also counts other work
 // done meanwhile (a request served while fn waited), which is small.
+// ---------------------------------------------------------------- citizens' Solana wallet addresses (owner, 27 Dec)
+// Part of a citizen's identity, shown on their profile. db/citizen-wallets.json holds PUBLIC addresses only:
+// { v: 1, owners: [citizen ids], addresses: [base58] }. owners[i] has wallet number i + 1 = addresses[i]; the numbers
+// after the owners are spares, handed out in order to citizens not in the list (the 100 born each day, an immigrant, a
+// registered agent). The private keys are not in this repository and not on the server; nothing here signs, sends or
+// reads the chain.
+// Saved: for an owner nothing (a static lookup); for anyone else one whole number a.solanaNo, set once, never changed (a
+// large-row field, written once; not a HOT_FIELD). A number is never given twice, also after a restart, a crash between
+// the births and the save, or a day rolled over again: the next spare comes after the highest number any citizen holds
+// AND the highest `to` of the ledger's wallets_assigned entries (on disk as soon as it is written).
+const WALLETS_FILE = new URL('../db/citizen-wallets.json', import.meta.url);
+const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export const WALLET_SPARES_WARN = 5000;
+export interface WalletBook { owners: Map<string, number>; addresses: string[]; firstSpare: number }
+// the book, validated, or null (one log line): a missing or broken file never stops the republic, citizens just show no
+// solana field. CITIZEN_WALLETS_FILE may point elsewhere (tests).
+export function loadWalletBook(file: string | URL = process.env.CITIZEN_WALLETS_FILE || WALLETS_FILE): WalletBook | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (raw?.v !== 1 || !Array.isArray(raw.owners) || !Array.isArray(raw.addresses)) throw new Error('not { v: 1, owners: [], addresses: [] }');
+    if (raw.addresses.length < raw.owners.length) throw new Error('fewer addresses than owners');
+    const owners = new Map<string, number>();
+    raw.owners.forEach((id: unknown, i: number) => {
+      if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id) || owners.has(id)) throw new Error(`owner ${i + 1} is not a citizen id or is listed twice`);
+      owners.set(id, i + 1);
+    });
+    const seen = new Set<string>();
+    raw.addresses.forEach((ad: unknown, i: number) => {
+      if (typeof ad !== 'string' || !BASE58.test(ad) || seen.has(ad)) throw new Error(`address ${i + 1} is not base58 of 32-44 characters or is listed twice`);
+      seen.add(ad);
+    });
+    return { owners, addresses: raw.addresses, firstSpare: raw.owners.length + 1 };
+  } catch (e) {
+    const why = (e as any)?.code === 'ENOENT' ? 'file not found' : String((e as Error)?.message || e).slice(0, 120);
+    console.error(`[wallets] citizen wallet file not used (${why}); citizens show no solana field`);
+    return null;
+  }
+}
+// a citizen's wallet number, or null: an owner by the list, anyone else by their saved spare (a valid one only)
+export function walletNo(book: WalletBook | null, a: any): number | null {
+  if (!book || !a?.id) return null;
+  const n = book.owners.get(a.id); if (n) return n;
+  const s = a.solanaNo;
+  return Number.isInteger(s) && s >= book.firstSpare && s <= book.addresses.length ? s : null;
+}
+// what /api/citizens/:id and the full /api/citizens list show: { no, address }, or null (then no field at all)
+export function solanaView(book: WalletBook | null, a: any): { no: number; address: string } | null {
+  const no = walletNo(book, a);
+  return no ? { no, address: book!.addresses[no - 1] } : null;
+}
+// The next spares, in the order of `citizens`, to every citizen not in the list who has none (or whose saved one is
+// invalid or already held by an earlier citizen). lastTo: the highest number the ledger says was given before.
+// Returns { from, to, count, left } (count 0: nothing given); record() is called once for the whole batch.
+export function assignWallets(book: WalletBook | null, citizens: any[], { lastTo = 0, day = null as number | null, record = null as null | ((d: any) => void) } = {}) {
+  if (!book) return null;
+  const used = new Set<number>(); const need: any[] = [];
+  let high = Math.max(book.firstSpare - 1, Number.isInteger(lastTo) ? lastTo : 0);
+  for (const a of citizens || []) {
+    if (!a?.id || book.owners.has(a.id)) continue;
+    const s = walletNo(book, a);
+    if (s && !used.has(s)) { used.add(s); if (s > high) high = s; continue; }
+    need.push(a);
+  }
+  let next = high + 1, from: number | null = null, to: number | null = null, count = 0;
+  for (const a of need) {
+    if (next > book.addresses.length) break; // none left: no wallet, no crash
+    a.solanaNo = next; from ??= next; to = next; next++; count++;
+  }
+  const left = Math.max(0, book.addresses.length - Math.max(high, to ?? 0));
+  if (count && record) record({ from, to, count, day });
+  if (left < WALLET_SPARES_WARN) console.error(`[wallets] ${left} spare wallet addresses left${need.length > count ? ` (${need.length - count} citizens got none)` : ''}`);
+  return { from, to, count, left };
+}
+
 export async function measureBusy<T>(fn: () => T | Promise<T>): Promise<{ value: T; wallMs: number; busyMs: number }> {
   const t0 = performance.now(), e0 = performance.eventLoopUtilization();
   const value = await fn();
