@@ -807,6 +807,15 @@ function showAgent(a, keepBonds) {
   const info = isReal(a) ? (rec || citizen(a.id)) : null; // goal and reputation from the citizen record
   if (typeof info?.reputation === 'number') rows.push(['Reputation', `${Math.round(info.reputation * 100)}%`]);
   body.append(h('div', { class: 'kv' }, rows.flatMap(([k, v]) => [h('span', { text: k }), h('b', { text: v })])));
+  // their Solana wallet, small (owner, 27 Dec): from the record this card already reads, never a request of its own;
+  // the address checked as base58 first, always labelled as run by the project
+  const solA = rec?.solana && typeof rec.solana === 'object' ? String(rec.solana.address || '') : '';
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(solA)) {
+    const no = Number(rec.solana.no);
+    body.append(h('p', { class: 'sol-mini' }, `Solana wallet${Number.isInteger(no) && no >= 0 ? ` No. ${no.toLocaleString('en-US')}` : ''} · `,
+      h('a', { href: `https://solscan.io/account/${solA}`, target: '_blank', rel: 'noopener noreferrer', title: solA, text: `${solA.slice(0, 6)}…${solA.slice(-3)}` }),
+      h('small', { text: ' · Wallet run by the project' })));
+  }
   // what the server says they are doing right now (citizen.now from /api/citizens/:id; null = nothing yet)
   const now = rec?.now;
   if (now && typeof now === 'object') {

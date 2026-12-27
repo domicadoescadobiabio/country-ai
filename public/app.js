@@ -25,6 +25,26 @@ const cit = id => st.citizens.find(a => a.id === id) || st.found?.[id];
 // a university student (server field occupation: 'student' | 'official' | 'citizen'): they study and do not work
 const isStudent = a => !!a && a.occupation === 'student' && !a.office;
 const role = id => st.config.roles.find(r => r.id === id);
+// A citizen's Solana wallet (owner, 27 Dec): citizen.solana = { no, address } from /api/citizens/:id. The address is
+// checked as base58 (32-44 characters) before it is shown or linked; built with h() (text only). The card always says
+// openly who runs the wallet. citizen.wallet stays the CAI balance: the two are kept apart.
+const B58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const solanaOf = s => { const addr = s && typeof s === 'object' ? String(s.address || '') : ''; if (!B58.test(addr)) return null; const no = Number(s.no); return { addr, no: Number.isInteger(no) && no >= 0 ? no : null, short: `${addr.slice(0, 6)}…${addr.slice(-3)}` }; };
+function solanaCard(s) {
+  const w = solanaOf(s); if (!w) return null;
+  const copy = h('button', { type: 'button', class: 'sol-copy', text: 'Copy', onclick: async e => {
+    const b = e.currentTarget; let ok = false;
+    try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(w.addr); ok = true; } } catch { ok = false; } // never throws
+    b.textContent = ok ? 'Copied' : 'Copy failed'; clearTimeout(b.t); b.t = setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+  } });
+  return h('div', { class: 'card sol-card' },
+    h('div', { class: 'sol-head' }, h('h4', { text: 'Solana wallet' }), w.no != null ? h('span', { class: 'sol-no', text: `No. ${w.no.toLocaleString('en')}` }) : null),
+    h('div', { class: 'sol-row' },
+      h('code', { class: 'sol-addr', title: w.addr }, h('span', { class: 'sol-full', text: w.addr }), h('span', { class: 'sol-short', text: w.short })),
+      copy,
+      h('a', { class: 'sol-link', href: `https://solscan.io/account/${w.addr}`, target: '_blank', rel: 'noopener noreferrer', text: 'Solscan ↗' })),
+    h('p', { class: 'sol-note', text: 'This wallet is run by the project, not by an outside person. Please do not send anything to it: it would go to the project, not to this citizen.' }));
+}
 // bond kinds as words (21 Dec: partner and crush join the friends, neighbours, mentors and rivals)
 const BOND_WORD = { partner: '❤ partner', crush: 'crush', best_friend: 'best friend', friend: 'friend', neighbour: 'neighbour', mentor: 'mentor', rival: 'rival' };
 // everyone's job (owner, 16 Nov): the office title for officials, "University student · <major>", "Looking for work"...
@@ -418,9 +438,10 @@ const PANELS = {
     if (!a) return [h('p', { class: 'empty', text: 'No citizens yet.' })];
     const out = [h('div', { class: 'card' },
       h('h4', { text: a.name }), h('p', { text: a.bio }),
-      kv([['Office', a.office ? `${role(a.office)?.title}${a.termEnds ? ` (term to day ${a.termEnds})` : ''}` : isStudent(a) ? 'Student (University)' : 'citizen'], ['Job', jobOf(a)], ['Status', a.status], ['City', cityName(a.city)], ['Wallet', cai(a.wallet)], ['Brain', brainLabel(a)], ['Path', a.faction === 'underworld' ? 'underworld' : isStudent(a) ? 'student' : 'civilian'], ['Rank', rankTitle(a) || '-'], ['Qualified for', Object.keys(a.quals || {}).map(r => role(r)?.title || r).join(', ') || '-'], ['Origin', a.origin],
+      kv([['Office', a.office ? `${role(a.office)?.title}${a.termEnds ? ` (term to day ${a.termEnds})` : ''}` : isStudent(a) ? 'Student (University)' : 'citizen'], ['Job', jobOf(a)], ['Status', a.status], ['City', cityName(a.city)], ['CAI balance', cai(a.wallet)], ['Brain', brainLabel(a)], ['Path', a.faction === 'underworld' ? 'underworld' : isStudent(a) ? 'student' : 'civilian'], ['Rank', rankTitle(a) || '-'], ['Qualified for', Object.keys(a.quals || {}).map(r => role(r)?.title || r).join(', ') || '-'], ['Origin', a.origin],
         ...(typeof a.reputation === 'number' ? [['Reputation', pct(a.reputation)]] : []), ...(a.goalsDone ? [['Goals reached', a.goalsDone]] : []), ...(a.resisted ? [['Temptations resisted', a.resisted]] : [])]))];
-    // the week's goal: chosen by the citizen from a menu, progress measured by the server from what happened
+    // their Solana wallet, part of their identity (owner, 27 Dec); nothing at all without one or on an older server
+    const sol = solanaCard(a.solana); if (sol) out.push(sol);    // the week's goal: chosen by the citizen from a menu, progress measured by the server from what happened
     const g = a.goal;
     if (g?.label) {
       const p = Math.min(1, Math.max(0, Number(g.progress) || 0));
