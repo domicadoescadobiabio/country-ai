@@ -6,8 +6,7 @@ import { constitutionText, NATION } from './constitution.mjs';
 import { pick, chance, round, clamp, cleanText, cai, shuffle } from './util.ts';
 import { think } from './brains.ts';
 import { nationFacts, ownRecord, ownLessons, tally, teach, isOffline, queueReview, dailyBudget, safeForPrompts, runwayText, policyMenu, policyError, proposeOfficial, onPolicyGraded, problemBoard, portfolioOf, PORTFOLIO_LEVERS } from './president.ts';
-import { fieldLevelOf, fairOrder, asData } from './roles.mjs';
-import { outsideVoter } from './elections.ts';
+import { fieldLevelOf, fairOrder, asData, outsideVoter, BILL_TYPES } from './roles.mjs'; // (from the leaf: no import cycle)
 import type { Ctx, State, Citizen } from './types.ts';
 
 // ---------------------------------------------------------------- free policies (src/policies.ts, Negara box)
@@ -67,8 +66,10 @@ function voteChecks(S: State, type: any, bill: any, a: Citizen) {
 const QUORUM = Math.floor(ROLES.council.seats / 2) + 1; // a majority of the seats must be present
 const OVERRIDE = Math.ceil(ROLES.council.seats * 2 / 3); // two thirds of the seats
 
-// Every bill type: what it changes, the legal range, and how an agent's traits shape its ideal.
-export const BILL_TYPES = [
+// Every bill type: what it changes, the legal range, and how an agent's traits shape its ideal. The list lives in
+// roles.mjs (a leaf: police.ts and military.ts add theirs while they load, which through an import cycle could come
+// before this module ran); the three of this module go first, as before, whatever the order of loading.
+BILL_TYPES.unshift(...[
   {
     id: 'tax', name: 'Tax Act', what: 'the tax rate',
     current: S => S.policy.taxRate, apply: (S, v) => { S.policy.taxRate = v; },
@@ -93,7 +94,8 @@ export const BILL_TYPES = [
     fmt: v => cai(v),
     why: { up: 'work should pay', down: 'wages are outrunning productivity' },
   },
-];
+].filter(t => !BILL_TYPES.some(x => x.id === t.id)));
+export { BILL_TYPES };
 
 const SPEECH = {
   yes: ['I support it: {why}.', 'Yes from me. {Why}.', 'I read it twice. It is sound: {why}.', 'This moves us the right way. {Why}.'],

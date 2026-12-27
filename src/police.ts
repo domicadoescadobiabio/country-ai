@@ -4,10 +4,9 @@
 // - Arrests happen only in code, only when an incident with evidence exists. Arrested suspects are
 //   DETAINED and tried by the Constitutional Court (Art. 21); the Court decides guilt and the sentence.
 //   Officers bought by a suspect leave that suspect's cases alone (src/underworld.mjs).
-import { ROLES, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
+import { ROLES, loadPartners, partnerAmong, noteRecusal, EXTRA_ORDERS } from './roles.mjs'; // (the leaf: no cycle at load)
 import { vacate, leaveRoom } from './academy.ts';
-import { EXTRA_ORDERS } from './president.ts';
-import { BILL_TYPES } from './council.ts';
+import { BILL_TYPES } from './roles.mjs';
 import { scan, SNIPPETS, SABOTAGE, RULES } from './audit.ts';
 import { pick, chance, rint, round, clamp, weighted, cai, cleanText } from './util.ts';
 import { NATION } from './constitution.mjs';

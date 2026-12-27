@@ -7,7 +7,7 @@ import { constitutionText, CONSTITUTION, NATION } from './constitution.mjs';
 import { clamp, chance, pick, shuffle } from './util.ts';
 import { think } from './brains.ts';
 import { candidatesFor, onSworn, silentOutside } from './careers.ts';
-import { outsideWords } from './elections.ts';
+import { outsideWords } from './roles.mjs'; // (a leaf: importing elections.ts here closed an import cycle)
 import { caseStudies } from './cases.mjs';
 import type { Ctx, State, Citizen } from './types.ts';
 

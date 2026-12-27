@@ -1,7 +1,7 @@
 // The Military: guards the border. Every visitor message and citizenship application from
 // outside passes a real rule-based screen before it reaches any AI citizen (or any LLM).
 // It never acts inside the country - that is the Police.
-import { BILL_TYPES } from './council.ts';
+import { BILL_TYPES } from './roles.mjs'; // (the leaf: no import cycle at load)
 import { pick, chance, rint, clamp } from './util.ts';
 import { NATION } from './constitution.mjs';
 import type { Ctx } from './types.ts';

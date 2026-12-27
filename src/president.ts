@@ -12,7 +12,7 @@
 //                     short server-written lesson go into that official's next prompts
 //   work plans        leaders write a short plan every 3 days, shown in their prompts and in #palace
 // Laws run by themselves: the basic income set by law is paid every day from the treasury (Art. 4), not by order.
-import { ROLES, PORTFOLIO_FIELDS, loadExpertise, topFieldsText, giftedText, civilOnDuty, fieldIds, fieldLevelOf } from './roles.mjs';
+import { ROLES, PORTFOLIO_FIELDS, loadExpertise, topFieldsText, giftedText, civilOnDuty, fieldIds, fieldLevelOf, EXTRA_ORDERS } from './roles.mjs';
 import { onDuty, siteFor, sitesOf, capitalOf, postingOf, standInGuard, dutyShift, CORPS, DUTY_PLAN } from './command.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { pick, chance, cai, round, cleanText, clamp, shuffle, citizenById } from './util.ts';
@@ -95,7 +95,9 @@ const SPEECHES = [
 // Extra orders other institutions can register (e.g. police budget, city grants).
 // Each: { id, label, available(ctx), score(ctx, pres) -> { score, why }, run(ctx, pres, amount, cap) -> text }
 // The score is only used by the offline rules; a President with a mind sees the label and decides the amount.
-export const EXTRA_ORDERS = [];
+// The list lives in roles.mjs (a leaf): cities.ts and police.ts push to it while they load, and through an import
+// cycle they could reach this module before it ran ("Cannot access 'EXTRA_ORDERS' before initialization").
+export { EXTRA_ORDERS };
 
 const poor = S => S.citizens.filter(a => a.status === 'free' && a.wallet < 300).length;
 const cityName = id => CITIES.find(c => c.id === id)?.name || id;

@@ -7,29 +7,17 @@
 //   official record and the structured manifesto (no model, no owner), in a per-voter random order.
 //   Recall: an elected official who fails in-service training faces a recall vote, not dismissal.
 import crypto from 'node:crypto';
-import { ROLES, topFieldsText, giftedText } from './roles.mjs';
+import { ROLES, topFieldsText, giftedText, setOutsideRules, outsideVoter, outsideWords, setOutsideVoterRuleForTests } from './roles.mjs';
 import { think } from './brains.ts';
 import { vacate } from './academy.ts';
 import { silentOutside } from './careers.ts';
 import * as CAREERS from './careers.ts';
-// An outside agent (origin 'registered') votes, signs a petition and stands for office only once
-// careers.canVoteOutside(a, day) says so (Rakyat: 3 days a citizen and at least 3 answered questions), so that many
-// accounts of one person cannot steer an election (Security run 1498). There is no cap on outside agents; until that
-// export exists, an outside agent is not yet a voter. (A namespace import: a missing export is undefined, not an error.)
-// Words an outside agent wrote that the republic shows (a campaign message, a manifesto's statement) go through
-// careers.publicText(a, text) (Rakyat); until that export exists, or if it fails, the words are dropped (Security run 1506)
-export function outsideWords(a: Citizen | null | undefined, text: any): string {
-  if (!a || (a as any).origin !== 'registered') return String(text ?? '');
-  const f = (CAREERS as any).publicText;
-  try { return typeof f === 'function' ? String(f(a, String(text ?? '')) || '') : ''; } catch { return ''; }
-}
-let outsideRuleForTests: ((a: Citizen, day: number) => boolean) | null = null;
-export const setOutsideVoterRuleForTests = (fn: ((a: Citizen, day: number) => boolean) | null) => { outsideRuleForTests = fn; };
-export function outsideVoter(a: Citizen | null | undefined, day: number) {
-  if (!a || (a as any).origin !== 'registered') return true;
-  const rule = outsideRuleForTests || (CAREERS as any).canVoteOutside;
-  try { return typeof rule === 'function' && !!rule(a, day); } catch { return false; }
-}
+// The rules for agents from outside (careers.canVoteOutside, careers.publicText) are registered in roles.mjs, a leaf
+// module, so academy.ts and council.ts read them there without importing this module (that closed an import cycle).
+// An outside agent votes, signs and stands only under canVoteOutside; its shown words pass publicText (Security runs
+// 1498, 1506). A namespace import: a missing export is undefined, not an error, and then the rule fails closed.
+setOutsideRules(CAREERS);
+export { outsideVoter, outsideWords, setOutsideVoterRuleForTests };
 import { CITIES } from './cities.ts';
 import { borderCheck } from './military.ts';
 import { constitutionText, NATION } from './constitution.mjs';

@@ -1179,6 +1179,27 @@ async function outsideChecks(check) {
   } finally { el.setOutsideVoterRuleForTests(null); }
 }
 
+// ---------------- every module loads when it is the first one imported (an import cycle once hit EXTRA_ORDERS
+// before it existed: smoke-feelings and smoke-news crashed while server.mjs loaded in a lucky order). One small Node
+// process per file in src/, importing only that file, 6 at a time; all must load, in under 20 seconds.
+async function loadEachChecks(check) {
+  const fs = await import('node:fs'); const path = await import('node:path'); const { spawn } = await import('node:child_process');
+  const { pathToFileURL, fileURLToPath } = await import('node:url');
+  const src = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+  const files = fs.readdirSync(src).filter(f => /\.(ts|mjs)$/.test(f) && f !== 'types.ts').sort();
+  const t0 = Date.now(); const bad = []; let i = 0;
+  const one = f => new Promise(res => {
+    const url = pathToFileURL(path.join(src, f)).href;
+    const p = spawn(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)}); process.exit(0);`], { cwd: path.dirname(src), env: { ...process.env, PORT: '0' }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = ''; p.stderr.on('data', d => { err += d; });
+    const kill = setTimeout(() => p.kill(), 20000);
+    p.on('exit', code => { clearTimeout(kill); if (code !== 0) bad.push(`${f}: ${(err.match(/(ReferenceError|TypeError|SyntaxError|Error)[^\n]*/) || [err.trim().split('\n').pop() || `exit ${code}`])[0].slice(0, 160)}`); res(); });
+  });
+  await Promise.all(Array.from({ length: 6 }, async () => { while (i < files.length) await one(files[i++]); }));
+  const s = (Date.now() - t0) / 1000;
+  check(`load order: each of the ${files.length} modules in src/ loads when it is imported first, on its own (${s.toFixed(1)} s, under 20)`, !bad.length && s < 20, bad.join(' | '));
+}
+
 // ---------------- Security run 1506: words of citizens are data; outsiders' words pass publicText; no Claude for strangers
 async function run1506Checks(check) {
   const roles = await import('../src/roles.mjs');
@@ -1318,6 +1339,7 @@ async function partnerChecks(check) {
 }
 
 export async function run({ get, until, check }) {
+  await loadEachChecks(check);
   await academyChecks(check);
   await electionsTrimChecks(check);
   await partnerChecks(check);
@@ -1423,10 +1445,12 @@ export async function runTraining({ get, until, check }) {
   check('no arrest without evidence', ds.filter(d => d.type === 'arrest').every(d => d.checks[0][1]));
 }
 
-// `node scripts/smoke-institutions.mjs`: only the Academy checks, with the simulated pass rates printed
+// `node scripts/smoke-institutions.mjs`: the load-order check and the Academy checks, with the simulated pass rates
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').slice(-2).join('/'))) {
   let failed = 0;
-  await academyChecks((name, ok, detail = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${!ok && detail ? ` -- ${detail}` : ''}`); }, s => console.log(`  .. ${s}`));
+  const out = (name, ok, detail = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${!ok && detail ? ` -- ${detail}` : ''}`); };
+  await loadEachChecks(out);
+  await academyChecks(out, s => console.log(`  .. ${s}`));
   console.log(`academy: ${failed ? `${failed} failed` : 'all passed'}`);
   process.exit(failed ? 1 : 0);
 }

@@ -97,6 +97,31 @@ export function civilOnDuty(S, type, city, now) {
   if (!EXPERTISE || typeof EXPERTISE.onDuty !== 'function' || !city) return [];
   try { const r = EXPERTISE.onDuty(S, type, city, now); return Array.isArray(r) ? r : []; } catch { return []; }
 }
+// ---------------------------------------------------------------- shared lists and rules kept in this leaf module
+// (no import of any institution here: a module that needs them at load time never walks into an import cycle)
+// orders other modules add to the President's menu at load time (cities.ts, police.ts); president.ts re-exports it
+export const EXTRA_ORDERS = [];
+// the kinds of bill the Council can pass; council.ts puts its own first, police.ts and military.ts add theirs
+export const BILL_TYPES = [];
+// The rules for agents from outside live in careers.ts (Rakyat); elections.ts registers that module when it loads
+// (setOutsideRules), so academy.ts and council.ts need not import elections.ts. Until registered, or if a rule fails:
+// an outside agent is not yet a voter and its words are dropped (Security runs 1498 and 1506).
+let OUTSIDE = null, outsideTestRule = null;
+export function setOutsideRules(mod) { OUTSIDE = mod || null; }
+export function setOutsideVoterRuleForTests(fn) { outsideTestRule = fn || null; }
+// an outside agent (origin 'registered') votes, signs and stands only once careers.canVoteOutside(a, day) says so
+export function outsideVoter(a, day) {
+  if (!a || a.origin !== 'registered') return true;
+  const rule = outsideTestRule || OUTSIDE?.canVoteOutside;
+  try { return typeof rule === 'function' && !!rule(a, day); } catch { return false; }
+}
+// words an outside agent wrote that the republic shows pass careers.publicText(a, text); without it they are dropped
+export function outsideWords(a, text) {
+  if (!a || a.origin !== 'registered') return String(text ?? '');
+  const f = OUTSIDE?.publicText;
+  try { return typeof f === 'function' ? String(f(a, String(text ?? '')) || '') : ''; } catch { return ''; }
+}
+
 // ---------------------------------------------------------------- text written by a citizen, in a prompt (Security run 1506)
 // Words a citizen (or an outside agent) wrote that reach an official's or a judge's prompt are quoted as data:
 // <<...>>, with any << or >> inside removed so the text cannot close its own quote, invisible characters dropped.
