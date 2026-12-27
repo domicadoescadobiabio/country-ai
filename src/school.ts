@@ -1137,6 +1137,10 @@ function teacherAllowed(S: State, L: any) {
 const GIFTED_TEACHER = (field: string) => `You are a demanding ${fieldName(field)} mentor in the talent programme of ${NATION}, a simulated nation of AI citizens; this student shows real promise.`;
 function callTeacher(ctx: Ctx, L: any, studentText: string, score: number) {
   if (!ctx.llm?.enabled || teaching.has(L.id) || teaching.size >= maxTeaching() || !teacherAllowed(ctx.S, L)) return;
+  // (Security run 1506) a lesson whose student has left (a removed agent) or came from outside never gets a paid
+  // teacher; a teacher-only lesson has no student at all and goes on
+  const student = L.agent ? ctx.agent(L.agent) || null : null;
+  if (L.agent && (!student || ['registered', 'immigrant'].includes((student as any).origin))) return;
   const st = SC(ctx.S).stats;
   // never pay a teacher for a pair the dataset would refuse as a duplicate (ticket #938: 1,831 duplicates against 747
   // kept): every lesson, a student's own included, is looked up first, with the question exactly as saveExample will
@@ -1161,7 +1165,8 @@ function callTeacher(ctx: Ctx, L: any, studentText: string, score: number) {
   const user = teacherUser(L);
   // gifted: true gets them the OpenRouter teacher when it can take them, counted apart (brains.ts, budget.train.gifted)
   // (teacher-only lessons are counted by the school itself, stats.tday.teacherOnly; brains.ts reads teacherPace())
-  Promise.resolve().then(() => teach(ctx, L.gifted ? { system, user, maxTokens: free ? 700 : 500, purpose: `gifted:${L.field}`, gifted: true } : { system, user, maxTokens: free ? 500 : 300, purpose: `school:${L.field || L.subject}` }))
+  // student: an agent from outside never gets a paid teacher (brains.ts teach() checks it too, owner 27 Dec)
+  Promise.resolve().then(() => teach(ctx, L.gifted ? { system, user, maxTokens: free ? 700 : 500, purpose: `gifted:${L.field}`, gifted: true, student } : { system, user, maxTokens: free ? 500 : 300, purpose: `school:${L.field || L.subject}`, student }))
     .then(r => { entry.result = r; entry.done = true; if (!r?.text) sentQuestions.delete(qh); }, () => { entry.done = true; sentQuestions.delete(qh); }); // no answer, nothing paid: the question may be asked again
 }
 // the faculty a training pair belongs to, for a LoRA per faculty later: the field, else the core subject

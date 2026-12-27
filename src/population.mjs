@@ -169,7 +169,7 @@ export const borderCount = S => Math.max(0, (S?.citizens?.length || 0) - (Number
 // even: true deals the newcomers out to the cities in turn (daily births, owner 16 Dec: split evenly over the
 // five cities); without it each goes to the least populated city (the founding growth).
 export function growPopulation(S, target, { cities, seed = 'country-ai', underworldShare = 0.02, day = S.day, even = false } = {}) {
-  const have = new Set(S.citizens.map(a => a.id));
+  const have = new Set([...S.citizens.map(a => a.id), ...(S.departedIds || [])]); // a departed id is never given again (27 Dec)
   const names = Object.fromEntries(cities.map(c => [c.id, c.name]));
   const counts = Object.fromEntries(cities.map(c => [c.id, 0]));
   for (const a of S.citizens) if (counts[a.city] != null) counts[a.city]++;

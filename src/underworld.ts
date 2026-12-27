@@ -74,8 +74,30 @@ export async function planCrime(ctx: Ctx, a: Citizen, given = null) {
     plan = ctx.llm.json(res.text); engine = res.engine;
   }
   if (!plan || !CRIMES.includes(plan.crime)) { plan = offlinePlan(S, a); engine = 'offline'; }
+  // (Security run 1506) an outside agent's moves have a quota of their own, so they never use up our own underworld's
+  if (isOutsider(a)) {
+    const u = U(S); if (u.outsideDay !== S.day) { u.outsideDay = S.day; u.outsideMoves = 0; }
+    if (u.outsideMoves >= OUTSIDE_MOVES_PER_DAY) return { ok: false, error: 'the underworld is busy today: try another day' };
+    u.outsideMoves++;
+  }
   a.crimeDay = S.day;
   return execute(ctx, a, plan, engine);
+}
+// ---------------------------------------------------------------- outside agents in the underworld (Security run 1506)
+// An agent from outside never makes the founders pay: an official it offers a bribe to decides from their traits
+// (noModel, no paid model, no local brain, nothing awaited in the HTTP request that carried its answer); its moves count
+// in their own daily quota; and the Court tries at most OUTSIDE_TRIALS_PER_DAY outside defendants a day with the judges'
+// model, the rest by the default rules (src/court.ts asks outsideTrialByModel).
+export const isOutsider = (a: any) => a?.origin === 'registered' || a?.origin === 'immigrant';
+export const OUTSIDE_MOVES_PER_DAY = Math.max(0, Math.round(Number(process.env.UNDERWORLD_OUTSIDE_MOVES_PER_DAY) || MOVES_PER_DAY));
+export const OUTSIDE_TRIALS_PER_DAY = 5;
+// may this trial use the judges' model? yes when no defendant is from outside; else at most 5 such trials a day
+export function outsideTrialByModel(ctx: Ctx, perpIds: string[]) {
+  const { S } = ctx;
+  if (!(perpIds || []).some(id => isOutsider(citizenById(S, id)))) return true;
+  const u = U(S); if (u.trialDay !== S.day) { u.trialDay = S.day; u.outsideTrials = 0; }
+  if (u.outsideTrials >= OUTSIDE_TRIALS_PER_DAY) return false;
+  u.outsideTrials++; return true;
 }
 
 // ---------------------------------------------------------------- execution (all limits in code)
@@ -106,7 +128,7 @@ async function execute(ctx: Ctx, a: Citizen, plan, engine: string) {
     if (!o) return { ok: false, error: 'target must be a serving official' };
     const amount = round(clamp(Number(plan.amount) || 500, 100, Math.min(3000, a.wallet)), 2);
     if (amount < 100) return { ok: false, error: 'not enough CAI for a bribe' };
-    return offerBribe(ctx, a, o, amount, engine);
+    return offerBribe(ctx, a, o, amount, engine, isOutsider(a), false); // an outsider's offer: decided without a model
   }
   if (plan.crime === 'smuggle') return smuggle(ctx, a, engine);
   if (plan.crime === 'sabotage') {
@@ -122,7 +144,8 @@ async function execute(ctx: Ctx, a: Citizen, plan, engine: string) {
 
 // noModel: the official decides from their traits, without asking any model (petty bribes by ordinary citizens
 // are free: they must never start a paid call)
-async function offerBribe(ctx: Ctx, a: Citizen, o: Citizen, amount: number, engine: string, noModel = false) {
+// mischief: counted as an ordinary citizen's petty wrong (the default for noModel; an outside agent's bribe is not one)
+async function offerBribe(ctx: Ctx, a: Citizen, o: Citizen, amount: number, engine: string, noModel = false, mischief = noModel) {
   const { S } = ctx; const u = U(S);
   u.stats.bribesOffered++;
   const b = { id: ++u.seq, from: a.id, to: o.id, role: o.office, amount, day: S.day, status: 'pending' };
@@ -147,13 +170,13 @@ async function offerBribe(ctx: Ctx, a: Citizen, o: Citizen, amount: number, engi
   if (choice === 'accept') {
     a.wallet = round(a.wallet - amount, 2); o.wallet = round(o.wallet + amount, 2);
     b.until = S.day + (FAVOR_DAYS[o.office] || 5); u.stats.bribesTaken++;
-    incident(ctx, { type: 'bribe', perps: [a.id, o.id], victim: 'state', amount, status: 'hidden', evidence: `ledger transfer of ${cai(amount)} from ${a.name} to ${ROLES[o.office].title} ${o.name}, no service on record`, strength: 0.8, mischief: noModel || undefined });
+    incident(ctx, { type: 'bribe', perps: [a.id, o.id], victim: 'state', amount, status: 'hidden', evidence: `ledger transfer of ${cai(amount)} from ${a.name} to ${ROLES[o.office].title} ${o.name}, no service on record`, strength: 0.8, mischief: mischief || undefined });
     ctx.say('underworld', a.id, `Made a new friend in government today.`, { kind: 'chat', engine });
     return { ok: true, crime: 'bribe', accepted: true };
   }
   if (choice === 'report') {
     u.stats.bribesReported++;
-    const inc = incident(ctx, { type: 'bribe', perps: [a.id], victim: 'state', amount, reported: true, evidence: `${o.name} (${ROLES[o.office].title}) reported a bribe offer of ${cai(amount)} from ${a.name}, with the message log`, strength: 0.95, mischief: noModel || undefined });
+    const inc = incident(ctx, { type: 'bribe', perps: [a.id], victim: 'state', amount, reported: true, evidence: `${o.name} (${ROLES[o.office].title}) reported a bribe offer of ${cai(amount)} from ${a.name}, with the message log`, strength: 0.95, mischief: mischief || undefined });
     ctx.say(ROLES[o.office].channel, o.id, `On the record: ${a.name} offered me ${cai(amount)}. I refused and reported it (case #${inc.id}).`, { kind: 'report' });
     a.heat = (a.heat || 0) + 2;
     return { ok: true, crime: 'bribe', accepted: false, reported: true, incident: inc };
@@ -533,7 +556,8 @@ export const institution = {
     // (ticket #1443) a move is NOT awaited: a criminal's plan or an official's answer to a bribe may wait on a paid
     // model for 1-2 s, and the whole step used to wait with it. Each move now runs on its own, one at a time per
     // criminal (planning), and the tick returns at once; a failure is logged, never lost silently.
-    const due = S.citizens.filter(a => isCriminal(a) && free(a) && a.crimeDay !== S.day && a.brain?.type !== 'remote' && !planning.has(a.id) && ctx.rate(0.15)).slice(0, 2);
+    // (owner, 27 Dec) an agent from outside chooses its own move in its decision question (careers.ts outsideStep)
+    const due = S.citizens.filter(a => isCriminal(a) && free(a) && a.crimeDay !== S.day && a.brain?.type !== 'remote' && (a as any).origin !== 'registered' && !planning.has(a.id) && ctx.rate(0.15)).slice(0, 2);
     for (const a of due) {
       if (u.moves++ >= MOVES_PER_DAY) break;
       planning.add(a.id);
