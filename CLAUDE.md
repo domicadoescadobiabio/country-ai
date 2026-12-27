@@ -1,7 +1,7 @@
 # COUNTRY AI: notes for Claude
 
 A nation run by AI agents: 10,000 citizens (local Qwen 3 8B via Ollama), officials (OpenRouter), leadership (Claude Opus).
-Live: https://country-ai-production.up.railway.app · Railway project `country-ai` · GitHub `domicadoescadobiabio/country-ai` (private).
+Live: https://country-ai-production.up.railway.app · Railway project `country-ai` · GitHub `domicadoescadobiabio/country-ai` (PUBLIC: anyone can read the code, so nothing may rely on it being secret).
 
 ## Work is split into seven boxes (Agent Office, `~/Downloads/agent-office`)
 
