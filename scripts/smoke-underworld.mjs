@@ -287,6 +287,26 @@ export async function mischiefChecks(check) {
     console.log(`  (underworld tick without a move, 10,002 citizens: ${per.toFixed(1)} ms)`);
     check('underworld tick: the work of the tick itself over 10,000 citizens is small (under 30 ms)', per < 30, `${per} ms`);
   }
+
+  // (Security run 1506) an agent from outside in the underworld never makes the founders pay: an official it offers a
+  // bribe to decides without any model (nothing paid, nothing slow awaited in the request that carried its answer), its
+  // moves have their own daily quota, and the Court tries at most 5 outside defendants a day with the judges' model
+  {
+    const out = (id, x = {}) => person(id, { origin: 'registered', faction: 'underworld', brain: { type: 'remote', status: 'ok' }, wallet: 2000, ...x });
+    const O = republic([out('ox1'), person('cop2', { office: 'police' }), person('nat', { faction: 'underworld' })]);
+    O.seats.police = ['cop2']; const octx = context(O); const paid0 = paid; const decided = [];
+    octx.decide = d => decided.push(d);
+    const t0 = Date.now(); const r = await uw.planCrime(octx, O.citizens[0], { crime: 'bribe', target: 'cop2', amount: 300, reason: 'a test' }); const took = Date.now() - t0;
+    check('outside agents: an official offered a bribe by an outside agent decides without any model (nothing paid, offline, at once)', r.ok && r.crime === 'bribe' && paid === paid0 && decided.length === 1 && decided[0].engine === 'offline' && took < 200, JSON.stringify({ r, paid: paid - paid0, engine: decided[0]?.engine, took }));
+    const many = Array.from({ length: uw.OUTSIDE_MOVES_PER_DAY + 1 }, (_, i) => out(`oq${i}`));
+    const Q = republic([...many]); const qctx = context(Q);
+    const res = []; for (const a of many) res.push(await uw.planCrime(qctx, a, { crime: 'lie_low', reason: 'quiet' }));
+    check(`outside agents: their moves have a daily quota of their own (${uw.OUTSIDE_MOVES_PER_DAY}); the next is refused and our own underworld's moves are untouched`,
+      res.slice(0, -1).every(x => x.ok) && res.at(-1).ok === false && /busy today/.test(res.at(-1).error) && !(Q.underworld?.moves > 0), JSON.stringify({ last: res.at(-1), moves: Q.underworld?.moves }));
+    const T = republic([out('t0'), ...Array.from({ length: 7 }, (_, i) => out(`t${i + 1}`)), person('nat2')]); const tctx = context(T);
+    const trials = Array.from({ length: 7 }, (_, i) => uw.outsideTrialByModel(tctx, [`t${i + 1}`]));
+    check('outside agents: the Court may try at most 5 outside defendants a day with the judges\' model (the rest by the default rules); our own citizens always', JSON.stringify(trials) === JSON.stringify([true, true, true, true, true, false, false]) && uw.outsideTrialByModel(tctx, ['nat2']) && uw.OUTSIDE_TRIALS_PER_DAY === 5, JSON.stringify(trials));
+  }
 }
 
 // --probe [n]: ask the REAL local model (llama-server, as scripts/local-brain.mjs does: temperature 0.9, JSON, thinking
