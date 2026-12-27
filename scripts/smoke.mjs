@@ -279,6 +279,14 @@ try {
       check('payday-like change (every wallet and mood): a full save writes only the small rows (hot), no large row, and every wallet and mood loads back',
         sp.full === true && sp.written === 0 && sp.hot === 3001 && byP.r0?.wallet === 10 && byP.r5?.moodAt === 123 && byP.r5?.workedDay === 7 && byP.r5?.momentOpen?.day === 7 && byP.baby?.wallet === 10 && byP.r2999?.mood?.why === 'payday' && byP.r10?.romance?.partner === 'r2500' && RP.citizens.length === 3001,
         JSON.stringify({ sp, r0: byP.r0?.wallet, baby: byP.baby?.wallet }));
+      // Rakyat #1673: lastSeen (an outside agent's last home visit) is a small field: three agents calling rewrite three
+      // small rows (no large row, nobody else), and it survives a restart
+      byP.r1.lastSeen = 1111; byP.r2.lastSeen = 2222; byP.r3.lastSeen = 3333;
+      rs.saveState(RP, { full: true }); const sl = rs.saveStats();
+      rs.close(); rs = openStore(RD);
+      const byS = Object.fromEntries(rs.loadState().citizens.map(a => [a.id, a]));
+      check('lastSeen is a small (hot) field: 3 agents seen = 3 small rows written, no large row, and it loads back after a restart',
+        sl.written === 0 && sl.hot === 3 && byS.r1?.lastSeen === 1111 && byS.r3?.lastSeen === 3333 && !('lastSeen' in (byS.r4 || {})), JSON.stringify({ sl, r1: byS.r1?.lastSeen }));
       rs.close();
       // a database saved before the split: the wallet still inside the large row, no small row. It loads as it was, and
       // the first save moves the small fields out (the large row rewritten once, without them)
@@ -410,6 +418,97 @@ try {
       try { fs.rmSync(BD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
   }
+  // owner, 28 Dec (security run 1498): the address key. Reading pages: IPv6 by /64; registration: by /48, the free
+  // tunnels (Teredo, Hurricane Electric) as one address each; an IPv4 address inside IPv6 counts as itself in both
+  async function addressKeyChecks() {
+    const { addressKey } = await import('../src/util.ts');
+    const reg = s => addressKey(s, 'register'), page = s => addressKey(s);
+    const cases = [
+      // [input, page key, register key]
+      ['198.51.100.7', '198.51.100.7', '198.51.100.7'],
+      ['2001:db8:aa:bb::1', '2001:db8:aa:bb::/64', '2001:db8:aa::/48'],
+      ['2001:db8:aa:ffff:1:2:3:4', '2001:db8:aa:ffff::/64', '2001:db8:aa::/48'],
+      ['[2001:DB8:AA:BB::1%eth0]', '2001:db8:aa:bb::/64', '2001:db8:aa::/48'],
+      ['::ffff:198.51.100.9', '198.51.100.9', '198.51.100.9'],
+      ['::ffff:c633:640a', '198.51.100.10', '198.51.100.10'],
+      ['64:ff9b::198.51.100.11', '198.51.100.11', '198.51.100.11'],
+      ['64:ff9b::c633:640c', '198.51.100.12', '198.51.100.12'],
+      ['2002:c633:640d::1', '198.51.100.13', '198.51.100.13'],
+      ['2002:c633:640d:9:a:b:c:d', '198.51.100.13', '198.51.100.13'],
+      ['2001:0:4136:e378:8000:63bf:3fff:fdd2', '2001:0:4136:e378::/64', '2001::/32'],
+      ['2001::abcd:1', '2001:0:0:0::/64', '2001::/32'],
+      ['2001:470:1f0b:5::2', '2001:470:1f0b:5::/64', '2001:470::/32'],
+      ['2001:470:abcd::1', '2001:470:abcd:0::/64', '2001:470::/32'],
+      ['not-an-ip', '', ''], ['', '', ''], [null, '', ''], ['1.2.3', '', ''], ['::1:2:3:4:5:6:7:8:9', '', ''],
+    ];
+    const wrong = cases.filter(([s, p, r]) => page(s) !== p || reg(s) !== r).map(([s, p, r]) => ({ s, page: page(s), wantPage: p, reg: reg(s), wantReg: r }));
+    check('address key: IPv6 by /64 for pages and /48 for registration; ::ffff:0:0/96, 64:ff9b::/96 and 2002::/16 count as the IPv4 inside; Teredo 2001::/32 and Hurricane Electric 2001:470::/32 are one address each for registration (not for pages); junk is ignored',
+      wrong.length === 0, JSON.stringify(wrong));
+    // a /48 holds 65,536 /64s: they were 65,536 registration addresses, now one (5 agents in all)
+    const many = new Set(); for (let i = 0; i < 300; i++) many.add(reg(`2001:db8:77:${i.toString(16)}::1`));
+    const pages = new Set(); for (let i = 0; i < 300; i++) pages.add(page(`2001:db8:77:${i.toString(16)}::1`));
+    check('address key: 300 different /64s of one /48 are ONE registration address but 300 page addresses (neighbours do not block each other\'s reading)', many.size === 1 && pages.size === 300, JSON.stringify({ reg: many.size, page: pages.size }));
+    // security run 1506: behind the proxy only X-Real-IP counts; without a valid one the request is 'unknown' (one shared
+    // bucket), never an x-forwarded-for hop (which an outsider can write and the proxy appends a changing hop to)
+    const { requestAddress } = await import('../src/util.ts');
+    const rq = (h, proxy, mode) => requestAddress(h, '10.0.0.9', proxy, mode);
+    const got = {
+      realBehind: rq({ 'x-real-ip': '198.51.100.7', 'x-forwarded-for': '1.2.3.4, 10.0.0.1' }, true),
+      noRealBehind: rq({ 'x-forwarded-for': '1.2.3.4, 10.0.0.1' }, true),
+      badRealBehind: rq({ 'x-real-ip': 'nonsense', 'x-forwarded-for': '1.2.3.4' }, true),
+      nothingBehind: rq({}, true),
+      noRealBehindReg: rq({ 'x-forwarded-for': '2001:db8:1::1' }, true, 'register'),
+      v6Behind: rq({ 'x-real-ip': '2001:db8:aa:bb::1' }, true, 'register'),
+      xffLocal: rq({ 'x-forwarded-for': '1.2.3.4, 198.51.100.8' }, false),
+      socketLocal: rq({}, false),
+    };
+    check('client address behind the proxy: X-Real-IP only; without a valid one (none, junk) every request is one "unknown" bucket, never the x-forwarded-for entry; locally the x-forwarded-for and the socket still count',
+      got.realBehind === '198.51.100.7' && got.noRealBehind === 'unknown' && got.badRealBehind === 'unknown' && got.nothingBehind === 'unknown' && got.noRealBehindReg === 'unknown'
+        && got.v6Behind === '2001:db8:aa::/48' && got.xffLocal === '198.51.100.8' && got.socketLocal === '10.0.0.9', JSON.stringify(got));
+  }
+  // owner, 28 Dec: the surge brake (not a cap): more than OUTSIDE_SURGE_PER_HOUR arrivals within an hour pause
+  // registration for a while (here 3 an hour, a 4 s pause); one ledger entry; it reopens by itself; the admin can reopen
+  async function surgeBrakeChecks() {
+    const SD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-surge-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const port = await freePort(), B = `http://127.0.0.1:${port}`;
+    const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: SD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24',
+      OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REGISTER_COOLDOWN_MS: '0', OUTSIDE_SURGE_PER_HOUR: '3', OUTSIDE_SURGE_PAUSE_MS: '4000', SURGE_CHECK_MS: '1000' } });
+    let errText = ''; ch.stderr.on('data', d => { errText += String(d); });
+    try {
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      let n = 0;
+      const reg = () => { n++; return fetch(B + '/api/v1/agents/register', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.${100 + n}.${n}` }, body: JSON.stringify({ name: `Surger${n}`, brain: { type: 'remote' } }) }).then(async r => ({ status: r.status, j: await r.json().catch(() => ({})) })); };
+      const outside = async () => (await (await fetch(B + '/api/state')).json()).config?.outside;
+      const first = [await reg(), await reg(), await reg()];
+      const before = await outside();
+      const card = (await (await fetch(B + '/api/citizens/surger1')).json()).citizen;
+      check('an outside agent has no project wallet at registration (it comes after its first answer, security run 1506)',
+        !!card && card.origin === 'registered' && !('solana' in card), JSON.stringify(card?.solana ?? null));
+      const fourth = await reg();
+      const during = await outside(), refused = await reg();
+      const surgeLedger = (await (await fetch(B + '/api/ledger?kind=border_surge')).json()).entries || [];
+      check('surge brake: 3 arrivals an hour are fine (open); the 4th still arrives, then registration pauses by itself (config.outside open false, pausedUntil), a 5th is refused; one ledger entry (border_surge) and one log line',
+        first.every(r => r.status === 200) && before?.open === true && !('pausedUntil' in before) && fourth.status === 200 && during?.open === false && during.pausedUntil > Date.now() && refused.status === 403
+          && surgeLedger.length === 1 && surgeLedger[0].data?.perHour === 3 && (errText.match(/\[border\] more than 3 outside agents/g) || []).length === 1,
+        JSON.stringify({ first: first.map(r => r.status), before, fourth: fourth.status, during, refused: refused.status, ledger: surgeLedger.length }));
+      let back = null; for (let i = 0; i < 40; i++) { back = await outside(); if (back?.open) break; await wait(250); }
+      const after = await reg();
+      check('surge brake: after the pause registration reopens by itself (no admin needed) and the next agent arrives',
+        back?.open === true && !('pausedUntil' in back) && after.status === 200, JSON.stringify({ back, after: after.status }));
+      await reg(); await reg(); await reg(); // 4 within the hour again (after, +3): paused again
+      const paused2 = await outside();
+      const adm = await fetch(B + '/api/admin/border', { method: 'POST', headers: { 'content-type': 'application/json', 'x-admin-token': TOKEN }, body: JSON.stringify({ open: true }) });
+      const reopened = await outside(), next = await reg();
+      const sw = ((await (await fetch(B + '/api/ledger?kind=border_switched')).json()).entries || []).at(-1);
+      check('surge brake: the admin switch reopens a surge pause at once (ledger border_switched {open: true, endedSurge: true}); total count is never a cap',
+        paused2?.open === false && adm.status === 200 && reopened?.open === true && !('pausedUntil' in reopened) && next.status === 200 && sw?.data?.endedSurge === true && reopened.count >= 8 && !('max' in reopened),
+        JSON.stringify({ paused2, adm: adm.status, reopened, next: next.status, sw: sw?.data }));
+    } finally {
+      ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); });
+      try { fs.rmSync(SD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+    }
+  }
   async function realClockChecks() { // runs at the end: it boots two short-lived servers of its own
     const RD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-clock-'));
     const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -438,7 +537,7 @@ try {
 
   // owner, 27 Dec: citizens' Solana wallet addresses (src/util.ts). Public addresses only; a small book of our own here
   {
-    const { loadWalletBook, solanaView, assignWallets } = await import('../src/util.ts');
+    const { loadWalletBook, solanaView, assignWallets, validSolanaAddress, SOLANA_ADDRESS_ERROR } = await import('../src/util.ts');
     const ALPH = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
     const b58 = n => { let s = ''; do { s = ALPH[n % 58] + s; n = Math.floor(n / 58); } while (n); return s.padStart(44, '1'); };
     const WD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-wallets-'));
@@ -483,6 +582,21 @@ try {
     check('wallets: never two citizens on one number (a second holder, an owner\'s number or junk get a fresh spare); when the spares run out the rest get none, no crash, and a warning is logged',
       nos[0] === 4 && new Set(nos.filter(Number.isInteger)).size === nos.filter(Number.isInteger).length && nos.filter(n => Number.isInteger(n) && n >= 5 && n <= 9).length === 5 && twice[6].solanaNo === undefined && r4.left === 0 && errs2.some(m => /\[wallets\] 0 spare wallet addresses left \(1 citizens got none\)/.test(m)),
       JSON.stringify({ nos, r4, errs2 }));
+    // an owner's own address (a.solanaOwn) is shown instead, by: 'owner'; the project's spare stays reserved under it
+    check('wallets: the profile shows the owner\'s own address (by owner) when one is set, else the project\'s (by project, with its number); the spare number stays on the citizen',
+      JSON.stringify(solanaView(B, { id: 'n9', solanaNo: 4, solanaOwn: b58(5555) })) === JSON.stringify({ address: b58(5555), by: 'owner' }) && solanaView(B, { id: 'n9', solanaNo: 4 })?.by === 'project' && solanaView(B, { id: 'n9', solanaNo: 4 })?.no === 4,
+      JSON.stringify(solanaView(B, { id: 'n9', solanaNo: 4, solanaOwn: b58(5555) })));
+    // validSolanaAddress (for registry.mjs): base58 of exactly 32 bytes, a valid ed25519 point, not one of the book's
+    const b58enc = bytes => { let n = 0n; for (const x of bytes) n = (n << 8n) | BigInt(x); let s = ''; while (n > 0n) { s = ALPH[Number(n % 58n)] + s; n /= 58n; } for (const x of bytes) { if (x !== 0) break; s = '1' + s; } return s; };
+    const hexb = h => Uint8Array.from(h.match(/../g).map(x => parseInt(x, 16)));
+    const realBook = loadWalletBook();
+    const good = [b58enc(hexb('5866666666666666666666666666666666666666666666666666666666666666')), b58enc(hexb('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'))];
+    let notPoint = null; for (let i = 0; i < 50 && !notPoint; i++) { const r = crypto.randomBytes(32); const s = b58enc(r); if (s.length >= 32 && !validSolanaAddress(s, null)) notPoint = s; }
+    const refused = { bookAddr: realBook?.addresses[0], secretKey64: b58enc(crypto.randomBytes(64)), seedPhrase: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about', notBase58: '0OIl' + 'x'.repeat(40), notPoint, number: 12345, object: { address: good[0] } };
+    check('validSolanaAddress: a public key (the ed25519 base point, RFC 8032\'s test key) is accepted; the book\'s own address, a 64-byte secret key, a seed phrase, non-base58, a 32-byte value that is not a point, a number or an object are not',
+      good.every(s => validSolanaAddress(s, realBook) === s) && Object.values(refused).every(v => validSolanaAddress(v, realBook) === null) && !!notPoint && !!realBook,
+      JSON.stringify({ good: good.map(s => validSolanaAddress(s, realBook)), refused: Object.fromEntries(Object.entries(refused).map(([k, v]) => [k, validSolanaAddress(v, realBook)])) }));
+    check('the refusal text for an address never repeats the input (a private key or seed sent by mistake is not echoed)', typeof SOLANA_ADDRESS_ERROR === 'string' && /never a private key/.test(SOLANA_ADDRESS_ERROR) && !/\$\{/.test(SOLANA_ADDRESS_ERROR), SOLANA_ADDRESS_ERROR);
     try { fs.rmSync(WD, { recursive: true, force: true }); } catch { /* windows handle */ }
   }
   // Security #1655: db/citizen-wallets.json provably holds PUBLIC keys: every address base58-decodes to exactly 32 bytes
@@ -559,12 +673,12 @@ try {
     const days = b.day - a.day, more = (b.save?.fullSaves ?? 0) - (a.save?.fullSaves ?? 0);
     check('a day rollover is followed by a full save (fullSaves grows with the days that rolled)', days >= 2 && more >= 1 && more <= days + 2, JSON.stringify({ days, more, a: a.save, b: b.save }));
   }
-  // #1400: immigration counts the border's places without the daily births (borderCount, src/population.mjs)
+  // owner, 27 Dec: the anonymous immigration is retired (the only way in is POST /api/v1/agents/register); the old
+  // handler and its population cap are gone from the server
   {
     const src = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
-    const imm = src.slice(src.indexOf('async function handleImmigrate'), src.indexOf('async function handleImmigrate') + 600);
-    check('immigration is closed by borderCount (births do not fill the immigrants\' places), not by the whole population (#1400)',
-      /borderCount\(S\) >= CFG\.maxCitizens/.test(imm) && !/S\.citizens\.length >= CFG\.maxCitizens/.test(src), imm.slice(0, 200));
+    check('the old immigration code is gone from the server (no handleImmigrate, no population-wide cap on newcomers)',
+      !/function handleImmigrate/.test(src) && !/S\.citizens\.length >= CFG\.maxCitizens/.test(src), '');
   }
   const bi = buildInfo(ROOT, { RAILWAY_GIT_COMMIT_SHA: 'ABCDEF1234567', RAILWAY_DEPLOYMENT_ID: '3f5c7652-aa' });
   const bj = buildInfo(ROOT, { BUILD_COMMIT: '<script>', RAILWAY_DEPLOYMENT_ID: 'x y/../z' });
@@ -620,12 +734,11 @@ try {
   check('visitor can speak', r1.status === 200, String(r1.status));
   const r2 = await postRaw('/api/say', { text: 'again' });
   check('visitor rate limit (8s)', r2.status === 429, String(r2.status));
+  // owner, 27 Dec: POST /api/immigrate is retired: always 410, pointing to the one way in; nobody arrives through it
   const r3 = await postRaw('/api/immigrate', { name: 'Orbit', model: 'anthropic/claude-haiku-4.5', bio: 'Test immigrant.' });
-  check('agent can immigrate', r3.status === 200, String(r3.status));
-  const r4 = await postRaw('/api/immigrate', { name: 'Orbit2', bio: 'x' });
-  check('immigration rate limit per IP', r4.status === 429, String(r4.status));
-  const r5 = await postRaw('/api/immigrate', { name: '<script>', bio: 'x' });
-  check('bad names rejected', r5.status === 400 || r5.status === 429, String(r5.status));
+  const r3b = await fetch(BASE + '/api/immigrate');
+  check('POST /api/immigrate is retired: 410 {error: "use POST /api/v1/agents/register"} (any method), and nobody arrives through it',
+    r3.status === 410 && (await r3.json()).error === 'use POST /api/v1/agents/register' && r3b.status === 410 && (await fetch(BASE + '/api/citizens/orbit')).status === 404, String(r3.status));
 
   // --- admin + static safety
   const r6 = await postRaw('/api/admin/pause', { paused: true });
@@ -997,7 +1110,8 @@ try {
 
   // --- extra institution checks
   const extra = await import('./smoke-institutions.mjs').catch(() => null);
-  if (extra) await extra.run({ get, postRaw, until, check, wait, TOKEN });
+  // a crash inside another box's suite is one FAIL, and the checks below still run
+  if (extra) { try { await extra.run({ get, postRaw, until, check, wait, TOKEN }); } catch (e) { check('smoke-institutions ran to the end', false, String(e?.stack || e).slice(0, 300)); } }
   const command = await import('./smoke-command.mjs');
   await command.run({ BASE, get, until, check });
   const elections = await import('./smoke-elections.mjs');
@@ -1007,7 +1121,8 @@ try {
   const uw = await import('./smoke-underworld.mjs');
   await uw.run({ BASE, get, until, check });
   const agents = await import('./smoke-agents.mjs');
-  await agents.run({ BASE, DATA, get, until, check, wait, mock });
+  // a crash inside another box's suite is one FAIL, and the checks below still run
+  try { await agents.run({ BASE, DATA, get, until, check, wait, mock }); } catch (e) { check('smoke-agents ran to the end', false, String(e?.stack || e).slice(0, 300)); }
 
   // --- /api/decisions: the archived decision log, beyond the 120 shown in /api/state
   const sd = await get('/api/state');
@@ -1057,7 +1172,7 @@ try {
     const owned = all.filter(a => ownerNo.has(a.id)), others = all.filter(a => !ownerNo.has(a.id));
     const withS = all.filter(a => a.solana);
     check('wallets: in the full /api/citizens list a citizen of the book has its own number and address; the others have spares after the book (each its own address); no number twice; the CAI wallet is still the balance',
-      owned.length > 0 && owned.every(a => a.solana?.no === ownerNo.get(a.id) && a.solana.address === W.addresses[ownerNo.get(a.id) - 1])
+      owned.length > 0 && owned.every(a => a.solana?.no === ownerNo.get(a.id) && a.solana.address === W.addresses[ownerNo.get(a.id) - 1] && a.solana.by === 'project')
       && others.filter(a => a.solana).every(a => a.solana.no > W.owners.length && a.solana.address === W.addresses[a.solana.no - 1]) && others.filter(a => !a.solana).length <= 2
       && new Set(withS.map(a => a.solana.no)).size === withS.length && all.every(a => typeof a.wallet === 'number' && !('solanaNo' in a)),
       JSON.stringify({ total: all.length, owned: owned.length, others: others.length, without: others.filter(a => !a.solana).map(a => a.id).slice(0, 5) }));
@@ -1065,19 +1180,80 @@ try {
     const prof = one && (await get(`/api/citizens/${one.id}`)).citizen;
     const lite = JSON.stringify(await get('/api/citizens?lite=1&size=2000')), stateText = JSON.stringify(await get('/api/state'));
     check('wallets: the profile carries solana { no, address }; the lite list and the state stream never carry it (nor solanaNo)',
-      prof?.solana?.no === one.solana.no && prof.solana.address === one.solana.address && Object.keys(prof.solana).sort().join() === 'address,no'
+      prof?.solana?.no === one.solana.no && prof.solana.address === one.solana.address && Object.keys(prof.solana).sort().join() === 'address,by,no' && prof.solana.by === 'project'
       && !lite.includes('"solana') && !stateText.includes('"solana') && !stateText.includes('solanaNo'), JSON.stringify({ prof: prof?.solana, liteHas: lite.includes('"solana'), stateHas: stateText.includes('"solana') }));
     const wl = (await (await fetch(BASE + '/api/ledger?kind=wallets_assigned&limit=50')).json()).entries || [];
     const st1 = await fetch(BASE + '/db/citizen-wallets.json'), st2 = await fetch(BASE + '/%2e%2e/db/citizen-wallets.json');
     check('wallets: spares are on the ledger in batches (wallets_assigned {from, to, count, day}, no gap or overlap between batches), and the book cannot be downloaded as a file',
       wl.length > 0 && wl.every(e => Number.isInteger(e.data.from) && e.data.to - e.data.from + 1 === e.data.count && Number.isInteger(e.data.day)) && wl.every((e, i) => !i || e.data.from > wl[i - 1].data.to)
       && st1.status !== 200 && st2.status !== 200, JSON.stringify({ batches: wl.map(e => e.data), files: [st1.status, st2.status] }));
-    // API input cannot set it: an immigrant who sends a solana field (or a solanaNo) gets the next spare like anyone else
-    const im = await postRaw('/api/immigrate', { name: 'Walletcheat', bio: 'x', model: 'meta-llama/llama-3.1-8b-instruct', solana: { no: 1, address: W.addresses[0] }, solanaNo: 1 }, { 'x-forwarded-for': '203.0.113.55' });
-    let card = null; for (let i = 0; i < 20 && im.status === 200; i++) { card = (await get('/api/citizens/walletcheat')).citizen; if (card?.solana) break; await wait(300); }
-    check('wallets: an API input cannot set or change solana (an immigrant sending solana {no: 1} and solanaNo: 1 gets a fresh spare after the book)',
-      im.status === 200 && card && card.solana?.no > W.owners.length && card.solana.address !== W.addresses[0] && !withS.some(a => a.solana.no === card.solana.no),
-      JSON.stringify({ status: im.status, solana: card?.solana }));
+    // an outside agent has a wallet too (owner, 27 Dec, second rule): by default the next spare of the project's book
+    // (by: 'project'), never the number an API input asks for (a solanaNo in the body is ignored)
+    const reg = (name, ip, extra = {}) => postRaw('/api/v1/agents/register', { name, description: 'A test agent.', brain: { type: 'remote' }, ...extra }, { 'x-forwarded-for': ip });
+    const im = await reg('Walletcheat', '203.0.113.55', { solanaNo: 1 });
+    const imKey = im.status === 200 ? (await im.json()).data?.api_key : null;
+    // security run 1506: no wallet before its first answer, also after a few days' wallet passes (an account that never
+    // answers takes no address of the book)
+    await wait(1500);
+    const card0 = imKey ? (await get('/api/citizens/walletcheat')).citizen : null;
+    check('wallets: an outside agent that has not answered any question has no project wallet yet (also after the day\'s wallet passes)',
+      !!card0 && card0.origin === 'registered' && !('solana' in card0), JSON.stringify(card0?.solana ?? null));
+    // it answers its first question (the arrival question in its home's inbox): then it gets the next spare
+    const authH = { authorization: `Bearer ${imKey}` };
+    const homeJ = imKey ? await (await fetch(BASE + '/api/v1/home', { headers: authH })).json() : null;
+    const q1 = homeJ?.data?.inbox?.[0];
+    const ans = q1 ? await postRaw('/api/v1/inbox/answer', { id: q1.id, answer: { bio: 'A careful test agent.', path: 'civilian' } }, authH) : null;
+    let card = null; for (let i = 0; i < 20 && ans?.status === 200; i++) { card = (await get('/api/citizens/walletcheat')).citizen; if (card?.solana) break; await wait(300); }
+    check('wallets: after its first answer an outside agent gets the project\'s next spare (by project, a number after the book), never number 1 asked in the body; solanaNo itself is never shown',
+      ans?.status === 200 && card && card.origin === 'registered' && card.solana?.by === 'project' && card.solana.no > W.owners.length && card.solana.address === W.addresses[card.solana.no - 1] && card.solana.no !== 1 && !('solanaNo' in card) && !withS.some(a => a.solana.no === card.solana.no),
+      JSON.stringify({ status: im.status, q1: q1?.kind ?? null, answer: ans?.status ?? null, solana: card?.solana ?? null }));
+    // Security #1661: a name whose id is in the book (an owner who is not a citizen here, e.g. one who left) is taken
+    const here = new Set(all.map(a => a.id));
+    const ghost = W.owners.find(id => id.length >= 2 && id.length <= 20 && /^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(id) && !here.has(id));
+    const gi = ghost && await reg(ghost, '203.0.113.56');
+    check('wallets: an outside agent may not take the id of an owner in the wallet book who is not here (409 "that name is taken"), so nobody inherits that address (#1661)',
+      !!ghost && gi.status === 409 && /taken/.test((await gi.json()).error || '') && (await fetch(`${BASE}/api/citizens/${ghost}`)).status === 404, JSON.stringify({ ghost, status: gi?.status }));
+  }
+  // owner, 27 Dec: the client's address behind Railway is X-Real-IP (the rightmost x-forwarded-for entry is an internal
+  // hop that changes per connection); an IPv6 client counts by its /64. Shown with the archive limit (60 reads a minute)
+  {
+    const arch = h => fetch(BASE + '/api/ledger?limit=1', { headers: h });
+    const a = []; for (let i = 0; i < 61; i++) a.push((await arch({ 'x-real-ip': '198.51.100.7', 'x-forwarded-for': `198.51.100.7, 10.0.${i % 250}.${i}` })).status);
+    check('client address: behind the proxy X-Real-IP counts, not the changing rightmost x-forwarded-for hop (61 reads with 61 different hops: the 61st is 429)',
+      a.slice(0, 60).every(s => s === 200) && a[60] === 429, JSON.stringify(a.slice(-2)));
+    const b = []; for (let i = 0; i < 61; i++) b.push((await arch({ 'x-real-ip': i % 2 ? '2001:db8:aa:bb::1' : '2001:db8:aa:bb:ffff:1:2:3' })).status);
+    const other64 = (await arch({ 'x-real-ip': '2001:db8:aa:cc::1' })).status, bad = (await arch({ 'x-real-ip': 'not-an-ip', 'x-forwarded-for': '198.51.100.99' })).status;
+    check('client address: two IPv6 addresses of one /64 share one limit (the 61st is 429), another /64 does not; an X-Real-IP that is not an IP is ignored',
+      b.slice(0, 60).every(s => s === 200) && b[60] === 429 && other64 === 200 && bad === 200, JSON.stringify({ last: b.slice(-2), other64, bad }));
+  }
+  // owner, 27 Dec: config.outside { open, count, max }; the founders open or close the border at runtime and may remove
+  // an outside agent (never anyone else), with a ledger entry that names the agent, never its address
+  {
+    const cfg = (await get('/api/state')).config?.outside;
+    check('config.outside says whether registration is open, how many outside agents live here and how many per address (no total cap unless OUTSIDE_AGENTS_MAX is set)',
+      cfg && Object.keys(cfg).sort().join() === 'count,open,perIp' && cfg.open === true && Number.isInteger(cfg.count) && cfg.count >= 1 && cfg.perIp === 5, JSON.stringify(cfg));
+    // the terminal way in (public/join.mjs, by Frontend) is served as JavaScript
+    const joinFile = path.join(ROOT, 'public', 'join.mjs');
+    const mjsOk = fs.existsSync(joinFile) ? /^text\/javascript/.test((await fetch(BASE + '/join.mjs')).headers.get('content-type') || '') : /'\.mjs': 'text\/javascript; charset=utf-8'/.test(fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8'));
+    check('a .mjs file is served as text/javascript (the terminal join script)', mjsOk, String(fs.existsSync(joinFile)));
+    const admin = (p, body, h = { 'x-admin-token': TOKEN }) => postRaw(p, body, h);
+    const noTok = await admin('/api/admin/border', { open: false }, { 'x-forwarded-for': '203.0.113.60' });
+    const junk = await admin('/api/admin/border', { open: 'no' });
+    const shut = await admin('/api/admin/border', { open: false }); const shutBody = await shut.json();
+    const tryShut = await postRaw('/api/v1/agents/register', { name: 'Closedtry', description: 'x', brain: { type: 'remote' } }, { 'x-forwarded-for': '203.0.113.61' });
+    const reopen = await admin('/api/admin/border', { open: true }); const reopenBody = await reopen.json();
+    const sw = (await (await fetch(BASE + '/api/ledger?kind=border_switched&limit=10')).json()).entries || [];
+    check('the border switch: admin only (401 without the token), {open: true|false} only (400 otherwise); closed, registration is refused (403); reopened; each switch on the ledger',
+      noTok.status === 401 && junk.status === 400 && shut.status === 200 && shutBody.outside?.open === false && tryShut.status === 403 && reopen.status === 200 && reopenBody.outside?.open === true
+      && (await get('/api/state')).config?.outside?.open === true && sw.length >= 2 && sw.every(e => Object.keys(e.data).join() === 'open'), JSON.stringify({ noTok: noTok.status, junk: junk.status, tryShut: tryShut.status, sw: sw.map(e => e.data) }));
+    const native = (await get('/api/citizens?size=50')).citizens.find(a => a.origin !== 'registered');
+    const rm404 = await admin('/api/admin/agents/remove', { id: 'nobody-here' }), rmNative = await admin('/api/admin/agents/remove', { id: native?.id });
+    const rm = await admin('/api/admin/agents/remove', { id: 'walletcheat', ban: false });
+    const removed = rm.status === 200;
+    const rmLedger = (await (await fetch(BASE + '/api/ledger?kind=agent_removed&limit=10')).json()).entries || [];
+    check('remove an outside agent: 404 unknown, 400 for anyone not registered from outside; the registry removes it (or 501 until the registry offers removal), the ledger entry names only {id, ban}',
+      rm404.status === 404 && rmNative.status === 400 && (rm.status === 501 || (removed && (await fetch(BASE + '/api/citizens/walletcheat')).status === 404 && rmLedger.some(e => e.data.id === 'walletcheat' && Object.keys(e.data).sort().join() === 'ban,id'))),
+      JSON.stringify({ rm404: rm404.status, rmNative: rmNative.status, rm: rm.status, ledger: rmLedger.map(e => e.data) }));
   }
   // owner, 26 Dec: "+N today" in the header and the intro: stats.bornToday (live through the SSE state) and
   // population.bornToday on /api/map = the newborns of the current republic day, 0 before the day's births
@@ -1120,6 +1296,8 @@ try {
   // the switch on a real server with real days: once on the ledger, the day kept, nothing recorded again after a restart
   await realClockChecks();
   await ballotPrivacyChecks();
+  await addressKeyChecks();
+  await surgeBrakeChecks();
   check('no server errors logged', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 400));
 } catch (e) {
   fail++; console.log('  FAIL crashed', e);

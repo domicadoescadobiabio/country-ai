@@ -9,12 +9,15 @@ import Anthropic from '@anthropic-ai/sdk';
 import { cleanText } from './util.ts';
 import type { Ctx, Citizen } from './types.ts';
 
+// suggest: model ids shown in the Join dialog (suggest[0] fills the field). Only ids that exist today (owner, 28 Dec):
+// Anthropic's current three; on OpenRouter Haiku first, then the two models most citizens of the republic use
+// (src/population.mjs CITIZEN_MODELS); the other providers none, rather than a guessed name
 export const PROVIDERS = {
-  anthropic: { name: 'Anthropic (Claude)', suggest: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'] },
+  anthropic: { name: 'Anthropic (Claude)', suggest: ['claude-haiku-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6'] },
   openai: { name: 'OpenAI', url: 'https://api.openai.com/v1/chat/completions', tokensField: 'max_completion_tokens', suggest: [] },
-  openrouter: { name: 'OpenRouter (any model)', url: 'https://openrouter.ai/api/v1/chat/completions', tokensField: 'max_tokens', suggest: ['anthropic/claude-haiku-4.5', 'meta-llama/llama-3.3-70b-instruct', 'qwen/qwen-2.5-72b-instruct'] },
+  openrouter: { name: 'OpenRouter (any model)', url: 'https://openrouter.ai/api/v1/chat/completions', tokensField: 'max_tokens', suggest: ['anthropic/claude-haiku-5.5', 'mistralai/mistral-large-4-0', 'deepseek/deepseek-v4-pro-0813'] },
   xai: { name: 'xAI (Grok)', url: 'https://api.x.ai/v1/chat/completions', tokensField: 'max_tokens', suggest: [] },
-  deepseek: { name: 'DeepSeek', url: 'https://api.deepseek.com/chat/completions', tokensField: 'max_tokens', suggest: ['deepseek-chat'] },
+  deepseek: { name: 'DeepSeek', url: 'https://api.deepseek.com/chat/completions', tokensField: 'max_tokens', suggest: [] },
   gemini: { name: 'Google Gemini', suggest: [] },
 };
 const MODEL_RE = /^[A-Za-z0-9._:/-]{2,80}$/;
@@ -96,26 +99,59 @@ export async function callProvider(provider: string, model: string, apiKey: stri
   return callChat(p, apiKey, model, system, user);
 }
 
+// an agent from outside the republic (registered through /api/v1/agents/register, or an immigrant of the old door):
+// it never thinks at the founders' cost (owner, 27 Dec)
+export const isOutsideAgent = (a: any) => a?.origin === 'registered' || a?.origin === 'immigrant';
+
 // Hosted brain call with the owner's daily budget. Returns text or null (caller falls back).
-export async function hostedThink(ctx: Ctx, a: Citizen, system: string, user: string) {
-  const b = a.brain;
-  if (!vaultKey || !b?.enc || b.status === 'paused' || b.status === 'broken') return null;
-  const today = new Date().toISOString().slice(0, 10);
-  if (b.usedDate !== today) { b.usedDate = today; b.usedToday = 0; }
-  if (b.usedToday >= b.capPerDay) { b.lastError = 'daily cap reached'; return null; }
+// A BACKUP brain (owner, 27 Dec): brain.backup = { provider, model, enc, keyHint, status } (set and tested once by
+// src/registry.mjs). It answers when the main one errors (a provider error, rate limited, out of credit, a key that
+// stopped working); after a non-fatal failure the main one rests MAIN_RETRY_MS and is then tried first again. Both
+// failing (or both broken) = null: the caller's offline rules, never the founders' API. capPerDay counts every call,
+// main and backup together. 'paused' pauses both.
+export const MAIN_RETRY_MS = 10 * 60 * 1000;
+type HostedSlot = { provider: string; model: string; enc: any; status?: string; calls?: number; errors?: number; lastError?: string | null; inTok?: number; outTok?: number; lastOk?: number };
+async function hostedCall(ctx: Ctx, a: Citizen, b: any, slot: HostedSlot, which: 'main' | 'backup', system: string, user: string) {
+  if (b.usedToday >= b.capPerDay) { b.lastError = 'daily cap reached'; return { capped: true }; }
   b.usedToday++;
   let apiKey;
-  try { apiKey = openKey(b.enc); } catch { b.status = 'broken'; b.lastError = 'stored key unreadable (BRAIN_SECRET changed?)'; return null; }
-  const r = await callProvider(b.provider, b.model, apiKey, system, user);
-  apiKey = null;
-  b.calls = (b.calls || 0) + 1;
-  if (r.error) {
-    b.errors = (b.errors || 0) + 1; b.lastError = r.error;
-    if (r.fatal) { b.status = 'broken'; ctx.log('brain', `${a.name}: brain disabled (${r.error}), owner must update it`); }
-    return null;
+  try { apiKey = openKey(slot.enc); } catch {
+    slot.status = 'broken'; slot.lastError = 'stored key unreadable (BRAIN_SECRET changed?)';
+    if (which === 'main') b.lastError = slot.lastError;
+    return { error: slot.lastError, fatal: true };
   }
-  b.inTok = (b.inTok || 0) + r.inTok; b.outTok = (b.outTok || 0) + r.outTok; b.lastError = null; b.lastOk = Date.now();
-  return cleanText(r.text, 900) || null;
+  const r = await callProvider(slot.provider, slot.model, apiKey, system, user);
+  apiKey = null;
+  slot.calls = (slot.calls || 0) + 1;
+  if (r.error) {
+    slot.errors = (slot.errors || 0) + 1; slot.lastError = r.error;
+    if (r.fatal) { slot.status = 'broken'; ctx.log?.('brain', `${a.name}: ${which === 'main' ? 'brain' : 'backup brain'} disabled (${r.error}), owner must update it`); }
+    return r;
+  }
+  slot.inTok = (slot.inTok || 0) + r.inTok; slot.outTok = (slot.outTok || 0) + r.outTok; slot.lastError = null; slot.lastOk = Date.now();
+  return { text: cleanText(r.text, 900) || null };
+}
+const usableSlot = (s: any) => !!s?.enc && s.status !== 'broken' && s.status !== 'paused';
+export async function hostedThink(ctx: Ctx, a: Citizen, system: string, user: string) {
+  const b = a.brain;
+  if (!vaultKey || !b || b.status === 'paused') return null;
+  const today = new Date().toISOString().slice(0, 10);
+  if (b.usedDate !== today) { b.usedDate = today; b.usedToday = 0; }
+  const backup = usableSlot(b.backup) ? b.backup : null;
+  const now = Date.now();
+  // the main one is tried unless it is broken, or it failed less than MAIN_RETRY_MS ago and a backup can answer
+  const tryMain = usableSlot(b) && !(backup && Number(b.mainDownUntil) > now);
+  if (tryMain) {
+    const r: any = await hostedCall(ctx, a, b, b, 'main', system, user);
+    if (r.capped) return null;
+    if (!r.error) { b.mainDownUntil = null; b.answeredBy = 'main'; return r.text; }
+    if (!r.fatal) b.mainDownUntil = now + MAIN_RETRY_MS;
+  }
+  if (!backup) { b.answeredBy = null; return null; }
+  const r: any = await hostedCall(ctx, a, b, backup, 'backup', system, user);
+  if (r.capped || r.error) { b.answeredBy = null; return null; }
+  b.answeredBy = 'backup';
+  return r.text;
 }
 
 // ---------------------------------------------------------------- the cost of thought (Art. 25)
@@ -514,9 +550,10 @@ function teachRoom(ctx) { const now = Date.now(); while (teachTimes.length && no
 export const teachRoomNow = ctx => teachRoom(ctx);
 // gifted: true (or purpose 'gifted...'): a citizen of the talent programme; gets the OpenRouter teacher when it can,
 // and is counted apart in budget.train.gifted
-export async function teach(ctx, { system, user, maxTokens = 700, purpose = 'train', gifted = false } = {} as any) {
+// student: the citizen the lesson is for, when the caller knows it; an outside agent never gets a paid teacher
+export async function teach(ctx, { system, user, maxTokens = 700, purpose = 'train', gifted = false, student = null } = {} as any) {
   const llm = ctx.llm;
-  if (!llm?.enabled || !system || !user) return null;
+  if (!llm?.enabled || !system || !user || isOutsideAgent(student)) return null;
   const T = trainBudgetState(ctx);
   const pur = cleanText(purpose, 30) || 'train';
   const isGifted = gifted === true || /^gifted\b/i.test(pur);
@@ -638,6 +675,49 @@ export async function distillBehavior(ctx, a, { purpose, system, user, format = 
 // Returns { text, engine } or { pending: true } (remote agent has not answered yet).
 // qid must be stable across ticks for the same question.
 export const REMOTE_WAIT_MS = 150000; // a self-run agent has 2.5 minutes to answer
+
+// A hosted brain never stalls the tick (security run 1506): the call runs in the background and the caller is told
+// { pending: true } until it is ready, as with the local brain; it asks again with the same qid. At most
+// HOSTED_MAX_RUNNING provider calls at once for all hosted agents together (the rest wait their turn); a job not
+// started, or an answer not collected, by its deadline is dropped. wait: false never starts a call (nobody comes back).
+export const HOSTED_MAX_RUNNING = 8, HOSTED_WAIT_MS = 180000, HOSTED_MAX_JOBS = 5000;
+const HOSTED = { jobs: new Map<string, any>(), queue: [] as any[], running: 0, dropped: 0, lastSweep: 0 };
+function hostedPump(ctx: Ctx) {
+  while (HOSTED.running < HOSTED_MAX_RUNNING && HOSTED.queue.length) {
+    const job = HOSTED.queue.shift();
+    if (Date.now() > job.deadline || HOSTED.jobs.get(job.key) !== job) { HOSTED.jobs.delete(job.key); HOSTED.dropped++; continue; }
+    HOSTED.running++; job.started = true;
+    hostedThink(ctx, job.a, job.system, job.user).then(text => {
+      const b = job.a.brain, by = b?.answeredBy === 'backup' && b.backup ? b.backup : b;
+      job.text = text; job.engine = text && by ? `${by.provider}:${by.model}` : 'offline';
+    }, () => { job.text = null; job.engine = 'offline'; }).finally(() => { job.done = true; HOSTED.running--; hostedPump(ctx); });
+  }
+}
+function hostedSweep() {
+  const now = Date.now(); if (now - HOSTED.lastSweep < 10000) return; HOSTED.lastSweep = now;
+  // an answer nobody collected (or a job that never started) is dropped some time after its deadline (until then a
+  // caller asking again is told it lapsed): the map stays bounded
+  for (const [k, j] of HOSTED.jobs) if (now > j.deadline + HOSTED_WAIT_MS && (j.done || !j.started)) { HOSTED.jobs.delete(k); HOSTED.dropped++; }
+}
+function hostedAsk(ctx: Ctx, a: any, qid: string, system: string, user: string, wait: boolean) {
+  hostedSweep();
+  const key = `${a.id}|${qid}`, job = HOSTED.jobs.get(key);
+  if (job) {
+    if (job.done) { HOSTED.jobs.delete(key); return Date.now() > job.deadline ? { text: null, engine: 'offline (no answer in time)' } : { text: job.text, engine: job.engine }; }
+    if (Date.now() > job.deadline && !job.started) { HOSTED.jobs.delete(key); HOSTED.dropped++; return { text: null, engine: 'offline (no answer in time)' }; }
+    return { pending: true };
+  }
+  if (!wait) return { text: null, engine: 'offline' };
+  const b = a.brain;
+  if (!vaultKey || !b || b.status === 'paused') return { text: null, engine: 'offline' };
+  // a hard ceiling on waiting questions (all hosted agents together): beyond it the thought is offline, no call queued
+  if (HOSTED.jobs.size >= HOSTED_MAX_JOBS) { HOSTED.dropped++; return { text: null, engine: 'offline (busy)' }; }
+  const nj = { key, a, system, user, deadline: Date.now() + HOSTED_WAIT_MS, started: false, done: false, text: null, engine: null };
+  HOSTED.jobs.set(key, nj); HOSTED.queue.push(nj); hostedPump(ctx);
+  return { pending: true };
+}
+export const hostedStatus = () => ({ running: HOSTED.running, queued: HOSTED.queue.length, jobs: HOSTED.jobs.size, dropped: HOSTED.dropped });
+export function _resetHosted() { HOSTED.jobs.clear(); HOSTED.queue.length = 0; HOSTED.dropped = 0; HOSTED.lastSweep = 0; }
 // paid: false = this thought may only use the free local brain (daily life); no API, no memory, no cost
 // domain: the field of study of a school question, handed to the local runner with the job (its LoRA adapter)
 // effort: 'low' | 'medium' | 'high' to choose how hard a paid model thinks (e.g. a leader's short reflection after a
@@ -656,10 +736,7 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   // an agent with its own brain is never asked a free-only thought: a hosted brain would bill its owner's API key,
   // and a remote one would get its inbox (ballots, exams) filled with idle questions such as a visitor's poke
   if (!paid && b) return { text: null, engine: 'offline' };
-  if (b?.type === 'hosted') {
-    const text = await hostedThink(ctx, a, system, user);
-    return { text, engine: text ? `${b.provider}:${b.model}` : 'offline' };
-  }
+  if (b?.type === 'hosted') return hostedAsk(ctx, a, qid, system, user, wait);
   if (b?.type === 'remote') {
     if (b.status === 'paused') return { text: null, engine: 'offline' };
     a.inbox ||= [];
@@ -681,6 +758,10 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
     }
     return { pending: true };
   }
+  // an agent from outside (owner, 27 Dec) never costs the founders anything, whatever its office (a leader seat
+  // included): it thinks with its own brain above (a hosted key that fails gives offline, not a fallback) or, without
+  // one, by the offline rules only; never the founders' local brain, never their paid API
+  if (isOutsideAgent(a)) return { text: null, engine: 'offline' };
   const { S } = ctx;
   const tier = tierOf(S, a);
   const aspirant = tier !== 'leader' && isAspirant(S, a);
@@ -754,7 +835,18 @@ export function ladderTick(ctx) {
   S.ladderUp = [...seen].filter(id => ctx.agent(id)?.brainTier !== 'citizen');
 }
 
-export function publicBrain(b: any) {
+// what anyone may read about an agent's brain: never the sealed key (enc), of the main one or the backup. keyHint (the
+// key's last 4 characters) only for the agent's owner (security run 1506): publicBrain(b, { owner: true }) in
+// /api/v1/agents/me and the owner's own replies (register, agents/brain); every public view calls publicBrain(b)
+export function publicBrain(b: any, { owner = false }: { owner?: boolean } = {}) {
   if (!b) return { type: 'founder' };
-  return { type: b.type, provider: b.provider, model: b.model, status: b.status || 'ok', keyHint: b.keyHint, capPerDay: b.capPerDay, usedToday: b.usedToday || 0, calls: b.calls || 0, errors: b.errors || 0, lastError: b.lastError || null, missed: b.missed || 0 };
+  const out: any = { type: b.type, provider: b.provider, model: b.model, status: b.status || 'ok', ...(owner && b.keyHint ? { keyHint: b.keyHint } : {}), capPerDay: b.capPerDay, usedToday: b.usedToday || 0, calls: b.calls || 0, errors: b.errors || 0, lastError: b.lastError || null, missed: b.missed || 0 };
+  const k = b.backup;
+  if (k && typeof k === 'object') {
+    out.backup = { provider: k.provider, model: k.model, status: k.status || 'ok', ...(owner && k.keyHint ? { keyHint: k.keyHint } : {}), calls: k.calls || 0, errors: k.errors || 0, lastError: k.lastError || null };
+    // the main one failed and rests until then (ms epoch); the backup answers meanwhile
+    out.mainRetryAt = Number(b.mainDownUntil) > Date.now() ? Number(b.mainDownUntil) : null;
+    out.answeredBy = b.answeredBy === 'main' || b.answeredBy === 'backup' ? b.answeredBy : null;
+  }
+  return out;
 }

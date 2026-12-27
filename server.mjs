@@ -6,13 +6,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, slug, cleanText, pick, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets } from './src/util.ts';
+import { loadDotEnv, clamp, uid, cleanText, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets, walletNo, WALLET_SPARES_WARN, requestAddress } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
 import { ROLES, ROLE_ORDER, HANDBOOK, PORTFOLIO_FIELDS } from './src/roles.mjs';
-import { FOUNDERS, makeCitizen, randomTraits } from './src/citizens.mjs';
-import { growPopulation, borderCount } from './src/population.mjs';
+import { FOUNDERS, makeCitizen } from './src/citizens.mjs';
+import { growPopulation } from './src/population.mjs';
 import { CITIES, assignCity } from './src/cities.ts';
 import { tierOf, budgetState, trainBudgetState, trainPaceView, questionHash, cleanDomain, workerPull, workerAnswer, localStatus, localOnline, ladderTick, localQueueView } from './src/brains.ts';
 import { borderCheck } from './src/military.ts';
@@ -79,8 +79,9 @@ const CFG = {
   allowImmigration: process.env.ALLOW_IMMIGRATION !== 'false',
   maxCitizens: clamp(Number(process.env.MAX_CITIZENS) || 10300, 10, 60000),
   brainSecret: (process.env.BRAIN_SECRET || '').trim(),
-  registrationsPerHour: clamp(Number(process.env.REGISTRATIONS_PER_HOUR) || 30, 1, 1000),
-  registerCooldownMs: process.env.REGISTER_COOLDOWN_MS != null ? clamp(Number(process.env.REGISTER_COOLDOWN_MS), 0, 86400000) : 600000,
+  // registrations of outside agents (owner, 27 Dec): at most this many an hour in all, and one per address per cooldown
+  registrationsPerHour: clamp(Number(process.env.REGISTRATIONS_PER_HOUR) || 600, 1, 100000),
+  registerCooldownMs: process.env.REGISTER_COOLDOWN_MS != null ? clamp(Number(process.env.REGISTER_COOLDOWN_MS), 0, 86400000) : 30000,
   publicUrl: (process.env.PUBLIC_URL || '').trim().replace(/\/$/, ''),
   workerToken: (process.env.WORKER_TOKEN || '').trim(), // the local brain on the founders' machine (scripts/local-brain.mjs)
 };
@@ -124,16 +125,77 @@ let S = freshState();
 S.seedAt ??= S.foundedAt;
 // citizens' Solana wallet addresses (owner, 27 Dec; src/util.ts): the public book, loaded once; null = no solana field
 const WALLETS = loadWalletBook();
-// spares to citizens not in the book (newborns, immigrants), one ledger entry per batch; at boot and after the births
+// the highest spare number given so far (from the boot pass, then each giveWallet): the next one is after it
+let walletHigh = 0, walletsOutLogged = false;
+// spares to every citizen not in the book (newborns, outside agents), one ledger entry per batch; at boot and after the
+// births (a pass over the citizens once a day, never per tick)
 function walletPass() {
   try {
     const last = store.ledgerLast?.('wallets_assigned');
-    const r = assignWallets(WALLETS, S.citizens, { lastTo: Number(last?.data?.to) || 0, day: S.day, record: d => ctx.record('wallets_assigned', 'state', d) });
+    // an outside agent gets its project wallet only once it has answered a question (security run 1506): not here before
+    const r = assignWallets(WALLETS, S.citizens.filter(walletReady), { lastTo: Math.max(walletHigh, Number(last?.data?.to) || 0), day: S.day, record: d => ctx.record('wallets_assigned', 'state', d) });
     if (r?.count) dirty = true;
+    if (r) walletHigh = Math.max(walletHigh, r.high);
     return r;
   } catch (e) { console.error('[wallets] pass failed:', e?.message || e); return null; }
 }
-// the profile's solana field: { no, address } or nothing at all (never the CAI `wallet`, which stays the balance)
+// one spare, now, to one citizen (an outside agent at registration; src/registry.mjs through ctx.giveWallet), without
+// a pass over everyone: the ledger entry is written first (on disk at once), so a crash before the save skips that
+// number instead of giving it twice. Returns the number, or null (no book, or none left: no project wallet, no error)
+// Called by src/registry.mjs after an outside agent's FIRST answer (security run 1506: an account that never answers
+// takes no address of the book). Safe to call again: a citizen that has a number keeps it (returned as it is).
+const walletReady = a => a?.origin !== 'registered' || (Number(a.brain?.answered) || 0) >= 1;
+function giveWallet(a) {
+  try {
+    if (!WALLETS || !a?.id) return null;
+    const had = walletNo(WALLETS, a); if (had) return had;
+    if (!walletReady(a)) return null;
+    const no = Math.max(walletHigh, Number(store.ledgerLast?.('wallets_assigned')?.data?.to) || 0, WALLETS.firstSpare - 1) + 1;
+    if (no > WALLETS.addresses.length) { if (!walletsOutLogged) { walletsOutLogged = true; console.error('[wallets] no spare wallet addresses left: new citizens get no project wallet'); } return null; }
+    ctx.record('wallets_assigned', 'state', { from: no, to: no, count: 1, day: S.day });
+    a.solanaNo = no; walletHigh = no; dirty = true;
+    const left = WALLETS.addresses.length - no;
+    if (left < WALLET_SPARES_WARN && left % 500 === 0) console.error(`[wallets] ${left} spare wallet addresses left`);
+    return no;
+  } catch (e) { console.error('[wallets] give failed:', e?.message || e); return null; }
+}
+// The surge brake for outside agents (owner, 28 Dec; security run 1498): not a cap. When more than
+// OUTSIDE_SURGE_PER_HOUR (default 200; 0 = off) outside agents arrived within one hour, registration pauses by itself
+// for one hour (S.border.open false, S.border.surgeUntil), with one ledger entry and one log line; then it reopens by
+// itself, and the admin switch (POST /api/admin/border) can reopen it (or keep it shut) at any time.
+const OUTSIDE_SURGE_PER_HOUR = process.env.OUTSIDE_SURGE_PER_HOUR != null && process.env.OUTSIDE_SURGE_PER_HOUR !== ''
+  ? clamp(Math.round(Number(process.env.OUTSIDE_SURGE_PER_HOUR)) || 0, 0, 100000) : 200;
+const SURGE_PAUSE_MS = clamp(Number(process.env.OUTSIDE_SURGE_PAUSE_MS) || 3600000, 1000, 86400000); // tests shorten it
+// arrival times within the last hour (at most OUTSIDE_SURGE_PER_HOUR + 1 kept: the brake trips there)
+const surgeArrivals = [];
+function outsideArrived(id) {
+  try {
+    const a = citizenById(S, id);
+    if (a?.origin !== 'registered') return;
+    // no wallet here: it comes after the agent's first answer (ctx.giveWallet from src/registry.mjs, or the day's pass)
+    if (!OUTSIDE_SURGE_PER_HOUR) return;
+    const now = Date.now();
+    while (surgeArrivals.length && now - surgeArrivals[0] > SURGE_PAUSE_MS) surgeArrivals.shift();
+    surgeArrivals.push(now);
+    while (surgeArrivals.length > OUTSIDE_SURGE_PER_HOUR + 1) surgeArrivals.shift();
+    if (surgeArrivals.length > OUTSIDE_SURGE_PER_HOUR && S.border?.open !== false) {
+      const until = now + SURGE_PAUSE_MS;
+      S.border ||= { open: true, banned: [] }; S.border.open = false; S.border.surgeUntil = until; dirty = true;
+      surgeArrivals.length = 0;
+      ctx.record('border_surge', 'state', { arrivals: OUTSIDE_SURGE_PER_HOUR + 1, perHour: OUTSIDE_SURGE_PER_HOUR, until });
+      console.error(`[border] more than ${OUTSIDE_SURGE_PER_HOUR} outside agents arrived within an hour: registration paused until ${new Date(until).toISOString()}`);
+    }
+  } catch (e) { console.error('[border] arrival check failed:', e?.message || e); }
+}
+// the pause ends by itself (checked once a minute); an admin who switched the border in the meantime decides instead
+setInterval(() => {
+  if (S.border?.surgeUntil && Date.now() >= S.border.surgeUntil) {
+    S.border.open = true; delete S.border.surgeUntil; dirty = true;
+    console.error('[border] the surge pause is over: registration of outside agents is open again');
+  }
+}, Math.min(60000, Math.max(1000, Number(process.env.SURGE_CHECK_MS) || 60000))).unref();
+// the profile's solana field: { no, address, by: 'project' } or { address, by: 'owner' } or nothing at all (never the
+// CAI `wallet`, which stays the balance)
 const withSolana = (view, a) => { const s = solanaView(WALLETS, a); return s ? { ...view, solana: s } : view; };
 let dirty = false;
 // a save never takes the process down: saveState logs what failed and returns false; then it is tried again
@@ -225,6 +287,8 @@ const ctx = {
   cfg: CFG, llm, say, log: logActivity, emit,
   agent: id => citizenById(S, id),
   archiveBallots: (id, digest, list) => store.archiveBallots(id, digest, list),
+  // one project wallet (the next spare) to one citizen now, e.g. an outside agent at registration; the number or null
+  giveWallet: a => giveWallet(a),
   // read-only: the archived anonymised ballots of an election (null if none), e.g. for an Audit Office recount after
   // the election left S.elections.list (#1298)
   ballotsOf: id => store.ballotsOf(id),
@@ -245,7 +309,8 @@ const ctx = {
   rate: perHour => Math.random() < 1 - Math.exp(-perHour * stepDt / (CFG.dayMs / 24)),
   decide: rec => { const d = recordDecision(ctx, rec); store.archiveDecision(d); return d; },
   // national ledger: append-only, hash-chained; offices, appointments, laws and amendments live here
-  record: (kind, actor, data) => { const e = store.append({ day: S.day, kind, actor, data }); emit('ledger', e); return e; },
+  // (an outside agent's citizenship entry also counts toward the surge brake)
+  record: (kind, actor, data) => { const e = store.append({ day: S.day, kind, actor, data }); emit('ledger', e); if (kind === 'citizenship') outsideArrived(actor); return e; },
   // one-off fixes: look the ledger up before writing an entry a second time (parameterized query in src/db.ts)
   ledgerHas: (kind, match) => store.ledgerHas(kind, match),
   pendingGuest: null,
@@ -852,6 +917,9 @@ function fullState() {
       stateParts: [...STATE_PARTS].filter(k => Object.hasOwn(compact, k)),
       nation: NATION, currency: CURRENCY, ca: CFG.ca, engine: llm.enabled ? 'llm' : 'offline', engineLabel: llm.label, tickSec: S.tickSec, dayMs: CFG.dayMs, foundedAt: S.foundedAt,
       allowGuest: CFG.allowGuest, allowImmigration: CFG.allowImmigration, hostedBrains: vaultReady(), channels: CHANNELS,
+      // outside agents (owner, 27 Dec): registration open now (ALLOW_IMMIGRATION and the runtime border switch), how
+      // many live here and the most there may be (OUTSIDE_AGENTS_MAX); numbers and a boolean only
+      outside: outsideView(),
       roles: ROLE_ORDER.map(r => ({ id: r, title: ROLES[r].title, seats: ROLES[r].seats, channel: ROLES[r].channel, passMark: ROLES[r].passMark, questions: ROLES[r].examSize ?? Math.min(5, ROLES[r].exam.length), tier: ROLES[r].examTier || null, bank: bankSize(r), req: requirement(r), term: TERMS[r] || null, charter: ROLES[r].charter, oath: ROLES[r].oath })),
       constitution: CONSTITUTION, constitutionVersion: S.constitutionVersion || 1, amendments: S.amendments || [], appointed: ROLE_ORDER.filter(r => ROLES[r].appointed),
     },
@@ -861,10 +929,9 @@ function fullState() {
 }
 
 // ---------------------------------------------------------------- http
-const hits = { say: new Map(), imm: new Map() };
-const windows = { say: [], imm: [] };
+const hits = { say: new Map() };
+const windows = { say: [] };
 const GUEST_PER_MIN = clamp(Number(process.env.GUEST_PER_MIN) || 12, 1, 120);
-const IMMIGRANTS_PER_HOUR = clamp(Number(process.env.IMMIGRANTS_PER_HOUR) || 20, 1, 1000);
 setInterval(() => { const now = Date.now(); for (const m of Object.values(hits)) for (const [k, v] of m) if (now - v > 3600000) m.delete(k); for (const [k, w] of archiveHits) if (now - w.t > 60000) archiveHits.delete(k);
   for (const [k, w] of pokeByIp) if (now - w.ht > 3600000) pokeByIp.delete(k); for (const [k, t] of pokeByCitizen) if (now - t > 60000) pokeByCitizen.delete(k); }, 600000).unref();
 // The archive reads (/api/ledger, /api/decisions) run SQLite queries of up to 500 rows: ARCHIVE_PER_MIN per IP
@@ -901,11 +968,24 @@ function cachedBallots(id) {
   return { ...v, cached: false };
 }
 
-function clientIp(req) {
-  // last hop is the one our proxy (Railway) appended; earlier entries are client-controlled
-  return req.headers['x-forwarded-for']?.split(',').pop().trim() || req.socket.remoteAddress || '';
+// The client's address, for every per-address limit (say, poke, place, whereabouts, archive, SSE streams, registration).
+// On Railway the rightmost x-forwarded-for entry is an internal hop that changes per connection, and the edge
+// overwrites X-Real-IP with the true client address (owner-assistant, measured 16 Dec): behind a proxy (a proxy header,
+// or a Railway variable) X-Real-IP is used; without it, an x-forwarded-for entry (another proxy, the tests); else the
+// socket. Only a valid IP (net.isIP) counts. The key (src/util.ts addressKey): for reading pages an IPv6 address counts
+// by its /64; for the registration limits (registerIp: 5 living agents, the cooldown, bans) by its /48, with the free
+// tunnels (Teredo, Hurricane Electric) as one address each; an IPv4 address inside IPv6 (mapped, NAT64, 6to4) as itself.
+const BEHIND_PROXY = !!(process.env.RAILWAY_ENVIRONMENT_ID || process.env.RAILWAY_PROJECT_ID || process.env.TRUST_PROXY === '1');
+// behind the proxy without a valid X-Real-IP: 'unknown' (one shared bucket), never an x-forwarded-for hop (src/util.ts)
+const addressOf = (req, mode) => requestAddress(req.headers, req.socket.remoteAddress, BEHIND_PROXY, mode);
+const clientIp = req => addressOf(req, 'page');
+const registerIp = req => addressOf(req, 'register');
+// a local caller (the tests, the auditor on this machine): a loopback socket with no proxy header at all, never true on
+// Railway (requests reach the app from the proxy, not from loopback) and impossible to fake from outside
+function isLoopback(req) {
+  const ip = req.socket.remoteAddress || '';
+  return (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') && req.headers['x-forwarded-for'] == null && req.headers['x-real-ip'] == null && !BEHIND_PROXY;
 }
-function isLoopback(req) { const ip = req.socket.remoteAddress || ''; return (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') && !req.headers['x-forwarded-for']; }
 function isAdmin(req) {
   if (CFG.adminToken) {
     const got = Buffer.from(String(req.headers['x-admin-token'] || ''));
@@ -948,7 +1028,7 @@ function readBody(req) {
   });
 }
 
-const MIME = { '.md': 'text/markdown; charset=utf-8', '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff' };
+const MIME = { '.md': 'text/markdown; charset=utf-8', '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff' };
 function serveStatic(req, res, pathname) {
   let p = pathname === '/' ? '/index.html' : pathname;
   try { p = decodeURIComponent(p); } catch { return send(res, 400, 'bad path', 'text/plain'); }
@@ -1024,34 +1104,26 @@ async function handlePoke(req, res, id) {
   return send(res, 200, r);
 }
 
-async function handleImmigrate(req, res) {
-  if (!CFG.allowImmigration) return send(res, 403, { error: 'immigration is closed' });
-  // the daily births (src/daily.ts, owner 16 Dec) do not fill the places kept for immigrants (#1400)
-  if (borderCount(S) >= CFG.maxCitizens) return send(res, 403, { error: 'the nation is full' });
-  const ip = clientIp(req);
-  if (Date.now() - (hits.imm.get(ip) || 0) < 600000) return send(res, 429, { error: 'one application per 10 minutes' });
-  if (windowFull(windows.imm, 3600000, IMMIGRANTS_PER_HOUR)) return send(res, 429, { error: 'the border office is busy, try again later' });
-  const body = await readBody(req);
-  const name = cleanText(body.name, 20);
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{1,19}$/.test(name)) return send(res, 400, { error: 'name: 2-20 letters, numbers, space . _ -' });
-  const id = slug(name);
-  if (!id || ['state', 'visitor'].includes(id) || ctx.agent(id)) return send(res, 409, { error: 'that name is taken' });
-  const bio = cleanText(body.bio, 140) || 'New arrival.';
-  const model = cleanText(body.model, 80).replace(/[^\w./:-]/g, '') || 'meta-llama/llama-3.1-8b-instruct';
-  hits.imm.set(ip, Date.now()); windows.imm.push(Date.now());
-  const verdict = await screen({ kind: 'immigrant', name, text: `${name} ${bio} ${model}`, ip });
-  if (!verdict.ok) return send(res, 403, { error: `visa refused: ${verdict.reason}` });
-  const a = makeCitizen({ id, name, model, bio, traits: randomTraits(), color: pick(['#34d399', '#38bdf8', '#f472b6', '#facc15', '#a3e635', '#fb7185', '#2dd4bf']) }, 'immigrant');
-  S.citizens.push(a); S.counters.immigrants++;
-  say('streets', a.id, `Just arrived. ${bio}`, { kind: 'arrival' });
-  logActivity('immigration', `${name} became a citizen (${model})`);
-  emit('citizens', notableCitizens().map(publicCitizen));
-  dirty = true;
-  return send(res, 200, publicCitizen(a));
-}
-
 let verifyCache = null;
-const registry = makeRegistry({ ctx, cfg: CFG, send, readBody, clientIp, screen, onCitizens: () => emit('citizens', notableCitizens().map(publicCitizen)) });
+// registerIp: the address key for the registration limits (IPv6 by /48, free tunnels as one); clientIp for the rest.
+// wallets: the server's wallet book, so the registry does not read it a second time (Rakyat #1683)
+const registry = makeRegistry({ ctx, cfg: CFG, send, readBody, clientIp, registerIp, wallets: WALLETS, screen, onCitizens: () => emit('citizens', notableCitizens().map(publicCitizen)) });
+// config.outside: { open, count, perIp, max only when OUTSIDE_AGENTS_MAX is set } (owner, 27 Dec: no total cap by
+// default, the variable is an emergency brake). The registry's own view when it offers one; the same rule otherwise.
+const OUTSIDE_AGENTS_MAX = Math.max(0, Math.round(Number(process.env.OUTSIDE_AGENTS_MAX) || 0));
+function outsideView() {
+  if (typeof registry.outsideInfo === 'function') {
+    const o = registry.outsideInfo() || {};
+    return { open: !!o.open, count: Number(o.count) || 0, perIp: Number(o.perIp) || 5, ...(Number.isFinite(o.max) && o.max > 0 ? { max: o.max } : {}), ...surgeView() };
+  }
+  const count = S.citizens.reduce((n, a) => n + (a.origin === 'registered' ? 1 : 0), 0);
+  return { open: !!CFG.allowImmigration && S.border?.open !== false, count, perIp: 5, ...(OUTSIDE_AGENTS_MAX ? { max: OUTSIDE_AGENTS_MAX } : {}), ...surgeView() };
+}
+// while the surge brake holds: pausedUntil (ms epoch), so a page can say "paused, back at ..."
+function surgeView() {
+  const u = Number(S.border?.surgeUntil);
+  return u > Date.now() ? { pausedUntil: u } : {};
+}
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
@@ -1179,7 +1251,8 @@ const server = http.createServer(async (req, res) => {
     if (pm) return await handlePoke(req, res, pm[1]);
     if (req.method === 'GET' && p === '/api/census') return send(res, 200, { foundedAt: S.foundedAt, dayMs: CFG.dayMs, hours: S.census || [], stepErrors: S.counters.stepErrors || 0, lastStepError: S.counters.lastStepError || null });
     if (req.method === 'POST' && p === '/api/say') return await handleSay(req, res);
-    if (req.method === 'POST' && p === '/api/immigrate') return await handleImmigrate(req, res);
+    // the old anonymous immigration is retired (owner, 27 Dec): the only way in is POST /api/v1/agents/register
+    if (p === '/api/immigrate') return send(res, 410, { error: 'use POST /api/v1/agents/register' });
 
     if (req.method === 'GET' && p === '/api/ledger') {
       if (archiveLimited(req, res)) return;
@@ -1261,6 +1334,32 @@ const server = http.createServer(async (req, res) => {
         S.paused = !!body.paused; dirty = true;
         logActivity('state', S.paused ? 'Nation paused' : 'Nation resumed');
         emitState(true); return send(res, 200, { paused: S.paused });
+      }
+      // the border for outside agents (owner, 27 Dec): open or close registration at runtime (S.border.open)
+      if (p === '/api/admin/border') {
+        if (typeof body.open !== 'boolean') return send(res, 400, { error: 'send {"open": true} or {"open": false}' });
+        // the admin's word ends a surge pause either way (reopened now, or kept shut until the admin opens it)
+        const wasSurge = !!S.border?.surgeUntil;
+        S.border ||= { open: true, banned: [] }; S.border.open = body.open; delete S.border.surgeUntil; surgeArrivals.length = 0; dirty = true;
+        ctx.record('border_switched', 'admin', { open: body.open, ...(wasSurge ? { endedSurge: true } : {}) });
+        logActivity('state', `The border for outside agents is now ${body.open ? 'open' : 'closed'}`);
+        return send(res, 200, { outside: outsideView() });
+      }
+      // remove an outside agent (origin 'registered' only), optionally banning the address it registered from; the
+      // registry does the removal (src/registry.mjs removeById) and the ledger entry names the agent, never its address
+      if (p === '/api/admin/agents/remove') {
+        const id = typeof body.id === 'string' ? body.id : '';
+        const a = /^[a-z0-9-]{1,40}$/.test(id) ? citizenById(S, id) : null;
+        if (!a) return send(res, 404, { error: 'no such citizen' });
+        if (a.origin !== 'registered') return send(res, 400, { error: 'only an outside agent (origin registered) can be removed' });
+        if (typeof registry.removeById !== 'function') return send(res, 501, { error: 'removal is not available yet' });
+        const ban = body.ban === true;
+        const r = await registry.removeById(id, { ban });
+        if (r === false || r?.ok === false) return send(res, 409, { error: r?.error || 'could not remove that agent' });
+        ctx.record('agent_removed', 'admin', { id, ban });
+        logActivity('immigration', `An outside agent was removed by the founders${ban ? ' and its address banned' : ''}`);
+        dirty = true; flush(true);
+        return send(res, 200, { removed: id, banned: ban, outside: outsideView() });
       }
       if (p === '/api/admin/tick') {
         S.tickSec = clamp(Number(body.seconds) || CFG.tick, 1, 120); schedule(); dirty = true;

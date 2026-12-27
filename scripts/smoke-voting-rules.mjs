@@ -13,8 +13,12 @@ const S = {
     cit('ann', { office: 'president' }),
     cit('bob', { office: 'mayor', mayorOf: 'neura', city: 'neura' }),
     cit('cat', { office: 'mayor', status: 'jailed', mayorOf: 'port', city: 'port' }),
-    cit('dan', { origin: 'registered', joinedDay: 1 }),
-    cit('eve', { origin: 'registered', joinedDay: 1, status: 'left' }),
+    // an ordinary newcomer (born or arrived in the republic; origin 'registered' now means an outside agent, below)
+    cit('dan', { origin: 'immigrant', joinedDay: 1 }),
+    cit('eve', { origin: 'immigrant', joinedDay: 1, status: 'left' }),
+    // outside agents (POST /api/v1/agents/register): they vote only under canVoteOutside (3 days AND 3 answers)
+    cit('oli', { origin: 'registered', joinedDay: 1, brain: { type: 'remote', answered: 3 } }),
+    cit('ola', { origin: 'registered', joinedDay: 1, brain: { type: 'remote', answered: 2 } }),
   ],
   seats: { president: ['ann'], mayor: ['bob', 'cat'] },
   cities: { neura: { mayor: 'bob' }, port: { mayor: 'cat' } },
@@ -31,7 +35,13 @@ check('founders vote from the founding day', voters.includes('ann') && voters.in
 check('a citizen who arrived today waits 3 days', !voters.includes('dan'));
 check('citizens who left do not vote', !voters.includes('eve'));
 S.day = 4;
-check('after 3 days the newcomer votes', electorate(S, { city: null }).includes('dan'));
+const v4 = electorate(S, { city: null });
+check('after 3 days the newcomer votes', v4.includes('dan'));
+check('an outside agent arrived today does not vote, even with 3 answers', !voters.includes('oli') && !voters.includes('ola'));
+const { canVoteOutside } = await import('../src/careers.ts');
+check('an outside agent votes only under canVoteOutside: after 3 days with 3 answers yes, with 2 answers no',
+  typeof canVoteOutside === 'function' && v4.includes('oli') && !v4.includes('ola') && canVoteOutside(ctx.agent('oli'), 4) && !canVoteOutside(ctx.agent('ola'), 4) && !canVoteOutside(ctx.agent('oli'), 3),
+  JSON.stringify({ v4: v4.filter(id => ['oli', 'ola'].includes(id)), fn: typeof canVoteOutside }));
 check('mayor electorate is the city only', electorate(S, { city: 'neura' }).join() === 'bob');
 
 const n = voidEmptyMandates(ctx);

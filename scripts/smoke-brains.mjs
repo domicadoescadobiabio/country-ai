@@ -512,6 +512,135 @@ try {
     check('reason: when the local brain is not the one answering, the flag is ignored (one paid call as usual, no reason sent, no extra tokens asked)',
       paidR.text === 'no' && seenArgs.length === 1 && !('reason' in seenArgs[0]) && !seenArgs[0].maxTokens, JSON.stringify({ paidR, args: seenArgs.map(a => Object.keys(a)) }));
   }
+  // owner, 27 Dec: an agent from outside (origin 'registered' or 'immigrant') never costs the founders anything, whatever
+  // its office: its own brain, or the offline rules; never the founders' local brain, never their paid API
+  {
+    _resetLocal(); workerPull(0); // the founders' local brain is online
+    let calls = 0;
+    const paidLlm = { enabled: true, hasClaude: true, hasOR: true, askDetailed: async () => { calls++; return { text: 'paid answer', via: 'claude:claude-opus-5-5', cost: 0.01 }; } };
+    const S9 = { ...qS, foundedAt: Date.now() - 3600000, seats: { president: ['out-pres'], judge: ['out-judge'] } };
+    const octx = { S: S9, cfg: { dailyBudgetUsd: 25, dayMs: 86400000, trainBudgetUsd: 3, trainPerMin: 1e6 }, llm: paidLlm };
+    const pres = { id: 'out-pres', origin: 'registered', office: 'president', model: 'x', status: 'free' };          // a leader seat, no brain
+    const judge = { id: 'out-judge', origin: 'immigrant', office: 'judge', model: 'x', status: 'free' };            // the old door, a leader seat
+    const imm = { id: 'out-imm', origin: 'immigrant', office: null, model: 'x', status: 'free' };                  // a plain citizen
+    const hosted = { id: 'out-host', origin: 'registered', office: 'president', model: 'x', status: 'free', brain: { type: 'hosted', provider: 'openrouter', model: 'x', enc: 'not-a-key', status: 'ok', capPerDay: 300 } };
+    const rP = await think(octx, pres, 'q-out-1', { system: 's', user: 'Decide.', kind: 'decision' });
+    const rJ = await think(octx, judge, 'q-out-2', { system: 's', user: 'Rule.', kind: 'vote', claudeModel: 'claude-opus-5-5' });
+    const rI = await think(octx, imm, 'q-out-3', { system: 's', user: 'Your day?', kind: 'life' });
+    const rF = await think(octx, imm, 'q-out-4', { system: 's', user: 'Your day?', kind: 'life', paid: false });
+    const rH = await think(octx, hosted, 'q-out-5', { system: 's', user: 'Decide.', kind: 'decision' });
+    const queued = workerPull(16).map(j => j.id).filter(id => id.startsWith('q-out-'));
+    check('outside agents never cost the founders: a registered President or an immigrant judge (leader seats, no brain), an immigrant citizen (paid or free), all think offline: no paid call, no local-brain job',
+      [rP, rJ, rI, rF].every(r => r.text == null && r.engine === 'offline' && !r.pending) && calls === 0 && queued.length === 0, JSON.stringify({ engines: [rP, rJ, rI, rF].map(r => r.engine), calls, queued }));
+    check('a hosted outside agent whose key fails thinks offline: no fallback to the founders\' paid API', rH.text == null && /^offline/.test(rH.engine) && calls === 0, JSON.stringify({ rH, calls }));
+    const lessonOut = await teach(octx, { system: 'Teach.', user: 'Question: 2+2?', student: imm });
+    check('teach: no paid teacher for a lesson of an outside agent (student: an immigrant) ', lessonOut === null && calls === 0, JSON.stringify({ lessonOut, calls }));
+
+    // owner, 27 Dec: a hosted agent's BACKUP brain. The providers are stubbed (global fetch, by the bearer key): no network
+    const { initVault, vaultReady, sealKey, publicBrain, MAIN_RETRY_MS, PROVIDERS, hostedStatus, _resetHosted, HOSTED_WAIT_MS } = await import('../src/brains.ts');
+    // owner, 28 Dec: the Join dialog's model suggestions are ids that exist today, never a guess (suggest[0] fills the field)
+    const { CITIZEN_MODELS } = await import('../src/population.mjs');
+    const used = new Set(CITIZEN_MODELS.map(m => m[0]));
+    const sg = Object.fromEntries(Object.entries(PROVIDERS).map(([k, v]) => [k, v.suggest]));
+    check('Join suggestions: Anthropic haiku-5-5, sonnet-5-6, opus-5-6; OpenRouter anthropic/claude-haiku-5.5 first, then at most two models citizens use today; none for OpenAI, xAI, DeepSeek, Gemini',
+      sg.anthropic.join() === 'claude-haiku-5-5,claude-sonnet-5-6,claude-opus-5-6' && sg.openrouter[0] === 'anthropic/claude-haiku-5.5' && sg.openrouter.length <= 3 && sg.openrouter.slice(1).every(m => used.has(m))
+        && ['openai', 'xai', 'deepseek', 'gemini'].every(k => Array.isArray(sg[k]) && sg[k].length === 0), JSON.stringify(sg));
+    const hadVault = vaultReady(); if (!hadVault) initVault('smoke-brains-vault');
+    const realFetch = globalThis.fetch, realNow2 = Date.now; let shift2 = 0; Date.now = () => realNow2() + shift2;
+    const keyMode = { 'k-main': 'ok', 'k-back': 'ok' }; const hits = [];
+    globalThis.fetch = async (url, init) => {
+      const key = String(init?.headers?.authorization || '').replace(/^Bearer /, ''); const body = JSON.parse(init?.body || '{}');
+      hits.push(`${key}:${body.model}`);
+      const m = keyMode[key] || 'bad';
+      if (m === 'ok') return new Response(JSON.stringify({ choices: [{ message: { content: `answer from ${body.model}` } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 });
+      return new Response('{"error":{"message":"no"}}', { status: m === '402' ? 402 : m === '429' ? 429 : 401 });
+    };
+    try {
+      const mk = (capPerDay = 50) => ({ id: 'bk-' + Math.random().toString(36).slice(2, 8), origin: 'registered', office: null, model: 'x', status: 'free',
+        brain: { type: 'hosted', provider: 'openai', model: 'main-m', enc: sealKey('k-main'), keyHint: '…main', status: 'ok', capPerDay, usedToday: 0,
+          backup: { provider: 'deepseek', model: 'back-m', enc: sealKey('k-back'), keyHint: '…back', status: 'ok' } } });
+      // a hosted brain answers in the background (pending first); the caller asks again with the same qid
+      const ask = async (a, n) => {
+        const q = () => think(octx, a, `q-bk-${a.id}-${n}`, { system: 's', user: 'Decide.', kind: 'decision' });
+        let r = await q(); for (let i = 0; i < 400 && r?.pending; i++) { await new Promise(res => setTimeout(res, 5)); r = await q(); }
+        return r;
+      };
+      calls = 0;
+      // 1. the main one answers: the backup is not called
+      const A = mk(); hits.length = 0; const r1 = await ask(A, 1);
+      check('backup brain: while the main one works it answers alone (the backup is not called)',
+        r1.text === 'answer from main-m' && r1.engine === 'openai:main-m' && hits.join() === 'k-main:main-m' && !A.brain.backup.calls, JSON.stringify({ r1, hits }));
+      // 2. the main one is out of credit (402): the backup answers the same question; the main one rests 10 minutes
+      keyMode['k-main'] = '402'; hits.length = 0; const r2 = await ask(A, 2);
+      const restsUntil = A.brain.mainDownUntil;
+      hits.length = 0; const r3 = await ask(A, 3);
+      check('backup brain: the main one out of credit (402) -> the backup answers (engine names it); for the next 10 minutes only the backup is asked',
+        r2.text === 'answer from back-m' && r2.engine === 'deepseek:back-m' && restsUntil > Date.now() + MAIN_RETRY_MS - 5000 && r3.engine === 'deepseek:back-m' && hits.join() === 'k-back:back-m' && A.brain.status === 'ok',
+        JSON.stringify({ r2, r3, hits, restsUntil: restsUntil - Date.now() }));
+      // 3. after 10 minutes the main one is tried first again (topped up: it answers, the rest is over)
+      keyMode['k-main'] = 'ok'; shift2 += MAIN_RETRY_MS + 1000; hits.length = 0; const r4 = await ask(A, 4);
+      check('backup brain: after 10 minutes the main one is tried first again and answers (no longer resting)',
+        r4.engine === 'openai:main-m' && hits.join() === 'k-main:main-m' && A.brain.mainDownUntil == null, JSON.stringify({ r4, hits }));
+      // 4. rate limited (429) is a reason too
+      keyMode['k-main'] = '429'; hits.length = 0; const r5 = await ask(A, 5);
+      check('backup brain: the main one rate limited (429) -> the backup answers', r5.engine === 'deepseek:back-m' && hits.join() === 'k-main:main-m,k-back:back-m', JSON.stringify({ r5, hits }));
+      // 5. both failing: offline rules, never the founders' paid API or local brain
+      const B = mk(); keyMode['k-main'] = '402'; keyMode['k-back'] = '429'; hits.length = 0; const r6 = await ask(B, 1);
+      const q6 = workerPull(16).map(j => j.id).filter(id => id.startsWith('q-bk-'));
+      check('backup brain: both failing -> offline (no answer), never the founders\' paid API or local brain',
+        r6.text == null && r6.engine === 'offline' && calls === 0 && q6.length === 0 && hits.length === 2, JSON.stringify({ r6, calls, q6, hits }));
+      // 6. the main key stops working (401, fatal): the main one is disabled, the backup answers from then on
+      const C = mk(); keyMode['k-main'] = 'bad'; keyMode['k-back'] = 'ok'; hits.length = 0; const r7 = await ask(C, 1); hits.length = 0; shift2 += MAIN_RETRY_MS + 1000; const r8 = await ask(C, 2);
+      check('backup brain: a main key that stops working (401) disables the main one (broken); the backup answers, also later (the main one is not tried again)',
+        r7.engine === 'deepseek:back-m' && C.brain.status === 'broken' && r8.engine === 'deepseek:back-m' && hits.join() === 'k-back:back-m', JSON.stringify({ r7, r8, hits, status: C.brain.status }));
+      // 7. the daily cap counts both: cap 3, main failing -> call 1 = main + backup (2), call 2 = main resting, backup (3), call 3 = nothing
+      const D = mk(3); keyMode['k-main'] = '402'; keyMode['k-back'] = 'ok'; hits.length = 0;
+      const rc = [await ask(D, 1), await ask(D, 2), await ask(D, 3)];
+      check('backup brain: the daily cap counts main and backup calls together (cap 3: two questions answered, the third is offline with no call)',
+        rc[0].engine === 'deepseek:back-m' && rc[1].engine === 'deepseek:back-m' && rc[2].engine === 'offline' && hits.length === 3 && D.brain.usedToday === 3, JSON.stringify({ rc: rc.map(r => r.engine), hits, used: D.brain.usedToday }));
+      // 8. paused pauses both
+      const E = mk(); E.brain.status = 'paused'; hits.length = 0; const r9 = await ask(E, 1);
+      check('backup brain: a paused brain pauses the backup too (no call)', r9.engine === 'offline' && hits.length === 0, JSON.stringify({ r9, hits }));
+      // 9. what anyone may read: the backup's provider, model, status; never a sealed key, and the key hint only for the owner
+      const pubA = publicBrain(A.brain), pubC = publicBrain(C.brain), pubJson = JSON.stringify([pubA, pubC]);
+      check('publicBrain: shows the backup (provider, model, status, calls) and which one answered last; never enc, of either key',
+        pubA.backup?.provider === 'deepseek' && pubA.backup.model === 'back-m' && pubA.backup.status === 'ok' && pubA.answeredBy === 'backup' && pubC.status === 'broken'
+        && !/"enc"|"ct"|"iv"|"tag"/.test(pubJson) && !pubJson.includes(A.brain.enc.ct) && !pubJson.includes(A.brain.backup.enc.ct) && !('backup' in publicBrain({ type: 'hosted', provider: 'openai', model: 'm', enc: A.brain.enc })),
+        pubJson);
+      const own = publicBrain(A.brain, { owner: true });
+      check('keyHint (security run 1506): not in the public view (main or backup), only in the owner\'s view (publicBrain(b, {owner: true}): /api/v1/agents/me)',
+        !pubJson.includes('keyHint') && !pubJson.includes('…main') && !pubJson.includes('…back') && own.keyHint === '…main' && own.backup?.keyHint === '…back' && !JSON.stringify(own).includes(A.brain.enc.ct),
+        JSON.stringify({ pub: pubA, own }));
+      // 10. a hosted brain never stalls the tick: 50 hosted agents whose provider takes 15 s are all told "pending" at once
+      // (the whole round well under 1 s), at most 8 provider calls run together, the rest wait their turn and are answered
+      _resetHosted();
+      const slow = []; let inFlight = 0, peak = 0;
+      globalThis.fetch = (url, init) => { inFlight++; peak = Math.max(peak, inFlight); return new Promise(res => slow.push(() => { inFlight--; res(new Response(JSON.stringify({ choices: [{ message: { content: 'slow answer' } }] }), { status: 200 })); })); };
+      const fifty = Array.from({ length: 50 }, () => mk(50)); keyMode['k-main'] = 'ok';
+      const t0 = performance.now();
+      const round = []; for (const a of fifty) round.push(await think(octx, a, `q-slow-${a.id}`, { system: 's', user: 'Decide.', kind: 'decision' }));
+      const tickMs = performance.now() - t0;
+      const st1 = hostedStatus();
+      check('hosted brains never stall the tick: 50 hosted agents with a provider that takes 15 s -> every one pending, the round takes under 1 s, at most 8 calls run at once',
+        tickMs < 1000 && round.every(r => r.pending === true) && peak === 8 && st1.running === 8 && st1.queued === 42, JSON.stringify({ tickMs: Math.round(tickMs), peak, st1 }));
+      // the provider answers (as it would after 15 s): the next 8 start as each one ends; every agent then has its answer
+      for (let i = 0; i < 100 && (slow.length || hostedStatus().running); i++) { while (slow.length) slow.shift()(); await new Promise(res => setTimeout(res, 5)); }
+      const again = []; for (const a of fifty) again.push(await think(octx, a, `q-slow-${a.id}`, { system: 's', user: 'Decide.', kind: 'decision' }));
+      check('hosted brains: when the calls end, each agent gets its own answer on the next ask (never more than 8 at once on the way)',
+        again.every(r => r.text === 'slow answer' && r.engine === 'openai:main-m') && peak === 8 && hostedStatus().jobs === 0, JSON.stringify({ peak, engines: [...new Set(again.map(r => r.engine))], st: hostedStatus() }));
+      // a job still waiting for its turn at its deadline is dropped (offline), and wait: false never starts a call
+      _resetHosted(); const hang = []; globalThis.fetch = () => new Promise(res => hang.push(res));
+      const nine = Array.from({ length: 9 }, () => mk(50));
+      for (const a of nine) await think(octx, a, `q-late-${a.id}`, { system: 's', user: 'u', kind: 'decision' });
+      shift2 += HOSTED_WAIT_MS + 1000;
+      const late = await think(octx, nine[8], `q-late-${nine[8].id}`, { system: 's', user: 'u', kind: 'decision' });
+      const before = hang.length, noWait = await think(octx, mk(50), 'q-nowait', { system: 's', user: 'u', kind: 'decision', wait: false });
+      check('hosted brains: a question still waiting its turn after its deadline is dropped (offline, no call made); wait: false makes no call',
+        /^offline/.test(late.engine) && late.text == null && hang.length === 8 && noWait.engine === 'offline' && hang.length === before, JSON.stringify({ late, calls: hang.length, noWait }));
+      for (const r of hang) r(new Response('{}', { status: 500 }));
+      await new Promise(res => setTimeout(res, 20)); _resetHosted();
+    } finally { globalThis.fetch = realFetch; Date.now = realNow2; if (!hadVault) initVault(''); }
+  }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 
   const trainRes = []; for (let i = 0; i < 125; i++) trainRes.push(await think(qctx, cit('t' + i), `q-cap-${i}`, { system: 's', user: 'u', kind: 'train' }));

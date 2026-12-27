@@ -1,6 +1,61 @@
 // Small helpers shared by every institution. No dependencies.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import net from 'node:net';
+
+// ---------------------------------------------------------------- a client's address, as a key for per-address limits
+// mode 'page' (reading, poke, say...): an IPv4 address as it is, an IPv6 address by its /64, so neighbours on one
+// provider do not block each other. mode 'register' (the registration limits: 5 living agents, the cooldown, bans;
+// security run 1498): an IPv6 address by its /48 (one person's free tunnel or home allocation), and the free tunnels as
+// ONE address each (Teredo 2001::/32, Hurricane Electric's tunnel broker 2001:470::/32). In both modes an IPv4 address
+// carried inside IPv6 counts as that IPv4 address: IPv4-mapped ::ffff:0:0/96, NAT64 64:ff9b::/96, 6to4 2002::/16.
+// Anything that is not a valid IP (net.isIP) is '' (the caller ignores it).
+function v6Groups(ip: string): number[] | null {
+  let s = ip.toLowerCase();
+  const dotted = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/); // an IPv4 tail (::ffff:1.2.3.4)
+  if (dotted) {
+    if (net.isIP(dotted[2]) !== 4) return null;
+    const o = dotted[2].split('.').map(Number);
+    s = `${dotted[1]}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const parts = s.split('::'); if (parts.length > 2) return null;
+  const l = parts[0] ? parts[0].split(':') : [], r = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  const fill = parts.length === 2 ? 8 - l.length - r.length : 0; if (fill < 0) return null;
+  const g = [...l, ...Array(fill).fill('0'), ...r].map(x => /^[0-9a-f]{1,4}$/.test(x) ? parseInt(x, 16) : NaN);
+  return g.length === 8 && g.every(n => Number.isInteger(n)) ? g : null;
+}
+const v4of = (hi: number, lo: number) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+const hexOf = (g: number[]) => g.map(n => n.toString(16)).join(':');
+// The client's address key for a request. Behind the proxy (Railway, TRUST_PROXY=1) only X-Real-IP counts (the edge
+// sets it to the true client); without a valid one the request is 'unknown', ONE shared bucket, never an
+// x-forwarded-for entry (the rightmost is an internal hop that changes per connection, security run 1506). Not behind
+// a proxy (local runs, the tests): X-Real-IP, else the rightmost valid x-forwarded-for entry, else the socket.
+export function requestAddress(headers: Record<string, any>, remote: unknown, behindProxy: boolean, mode: 'page' | 'register' = 'page'): string {
+  const key = (raw: unknown) => addressKey(raw, mode);
+  if (behindProxy) return key(headers['x-real-ip']) || 'unknown';
+  if (headers['x-forwarded-for'] != null || headers['x-real-ip'] != null) {
+    const real = key(headers['x-real-ip']); if (real) return real;
+    const xff = String(headers['x-forwarded-for'] || '').split(',').map(key).filter(Boolean);
+    if (xff.length) return xff[xff.length - 1];
+  }
+  return key(remote) || 'unknown';
+}
+export function addressKey(raw: unknown, mode: 'page' | 'register' = 'page'): string {
+  const ip = String(raw ?? '').trim().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+  const v = net.isIP(ip);
+  if (v === 4) return ip;
+  if (v !== 6) return '';
+  const g = v6Groups(ip); if (!g) return '';
+  if (g.slice(0, 5).every(n => n === 0) && g[5] === 0xffff) return v4of(g[6], g[7]);              // ::ffff:0:0/96
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every(n => n === 0)) return v4of(g[6], g[7]); // 64:ff9b::/96
+  if (g[0] === 0x2002) return v4of(g[1], g[2]);                                                      // 2002::/16
+  if (mode === 'register') {
+    if (g[0] === 0x2001 && g[1] === 0) return '2001::/32';          // Teredo: anyone, one address
+    if (g[0] === 0x2001 && g[1] === 0x470) return '2001:470::/32';  // Hurricane Electric's free tunnels: one address
+    return `${hexOf(g.slice(0, 3))}::/48`;
+  }
+  return `${hexOf(g.slice(0, 4))}::/64`;
+}
 
 export function loadDotEnv(file: string) {
   try {
@@ -36,22 +91,26 @@ export function pickNotable(S: any, max = 600): any[] {
 // time spent awaiting a model or the network is idle time, when the server still answers requests (Pemerintah #1442:
 // a judge waiting on Claude made `[step] slow` fire while nothing was blocked). The busy time also counts other work
 // done meanwhile (a request served while fn waited), which is small.
-// ---------------------------------------------------------------- citizens' Solana wallet addresses (owner, 27 Dec)
-// Part of a citizen's identity, shown on their profile. db/citizen-wallets.json holds PUBLIC addresses only:
-// { v: 1, owners: [citizen ids], addresses: [base58] }. owners[i] has wallet number i + 1 = addresses[i]; the numbers
-// after the owners are spares, handed out in order to citizens not in the list (the 100 born each day, an immigrant, a
-// registered agent). The private keys are not in this repository and not on the server; nothing here signs, sends or
-// reads the chain.
-// Saved: for an owner nothing (a static lookup); for anyone else one whole number a.solanaNo, set once, never changed (a
-// large-row field, written once; not a HOT_FIELD). A number is never given twice, also after a restart, a crash between
-// the births and the save, or a day rolled over again: the next spare comes after the highest number any citizen holds
-// AND the highest `to` of the ledger's wallets_assigned entries (on disk as soon as it is written).
+// ---------------------------------------------------------------- citizens' Solana wallets (owner, 27 Dec)
+// Every citizen, an outside agent too, has a Solana wallet address on their profile:
+//   - by default a 'project' wallet: an address of the project's book (db/citizen-wallets.json, PUBLIC addresses only:
+//     { v: 1, owners: [citizen ids], addresses: [base58] }). owners[i] has number i + 1; anyone else gets the next spare
+//     (a.solanaNo), set once and never given twice (after a restart, a crash, a day rolled over again: the next spare
+//     is after the highest number any citizen holds and the highest `to` on the ledger's wallets_assigned entries).
+//     A 'project' wallet is run by the project; the project never hands out its private key.
+//   - or the agent's owner gives THEIR OWN public address (a.solanaOwn): then that one is shown; the spare number, once
+//     given, stays reserved for that citizen (so going back to the project's wallet keeps the same one).
+// The private keys of the book are not in this repository and not on the server; nothing here signs, sends or reads the
+// chain. An address given by an owner must be base58 of exactly 32 bytes AND a valid ed25519 point (a public key: a
+// private seed fails about half the time, a 64-byte secret key never decodes to 32 bytes), and not one of the book's.
 const WALLETS_FILE = new URL('../db/citizen-wallets.json', import.meta.url);
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 export const WALLET_SPARES_WARN = 5000;
-export interface WalletBook { owners: Map<string, number>; addresses: string[]; firstSpare: number }
+// the only text shown for an address that is not accepted: never the input itself (it may be a private key)
+export const SOLANA_ADDRESS_ERROR = 'not a valid Solana public address: send the public address (base58, 32 bytes), never a private key or seed phrase';
+export interface WalletBook { owners: Map<string, number>; addresses: string[]; firstSpare: number; addressSet: Set<string> }
 // the book, validated, or null (one log line): a missing or broken file never stops the republic, citizens just show no
-// solana field. CITIZEN_WALLETS_FILE may point elsewhere (tests).
+// project wallet. CITIZEN_WALLETS_FILE may point elsewhere (tests).
 export function loadWalletBook(file: string | URL = process.env.CITIZEN_WALLETS_FILE || WALLETS_FILE): WalletBook | null {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -62,33 +121,68 @@ export function loadWalletBook(file: string | URL = process.env.CITIZEN_WALLETS_
       if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id) || owners.has(id)) throw new Error(`owner ${i + 1} is not a citizen id or is listed twice`);
       owners.set(id, i + 1);
     });
-    const seen = new Set<string>();
+    const addressSet = new Set<string>();
     raw.addresses.forEach((ad: unknown, i: number) => {
-      if (typeof ad !== 'string' || !BASE58.test(ad) || seen.has(ad)) throw new Error(`address ${i + 1} is not base58 of 32-44 characters or is listed twice`);
-      seen.add(ad);
+      if (typeof ad !== 'string' || !BASE58.test(ad) || addressSet.has(ad)) throw new Error(`address ${i + 1} is not base58 of 32-44 characters or is listed twice`);
+      addressSet.add(ad);
     });
-    return { owners, addresses: raw.addresses, firstSpare: raw.owners.length + 1 };
+    return { owners, addresses: raw.addresses, firstSpare: raw.owners.length + 1, addressSet };
   } catch (e) {
     const why = (e as any)?.code === 'ENOENT' ? 'file not found' : String((e as Error)?.message || e).slice(0, 120);
-    console.error(`[wallets] citizen wallet file not used (${why}); citizens show no solana field`);
+    console.error(`[wallets] citizen wallet file not used (${why}); citizens show no project wallet`);
     return null;
   }
 }
-// a citizen's wallet number, or null: an owner by the list, anyone else by their saved spare (a valid one only)
+// base58 -> bytes (leading '1's are leading zero bytes); null when a character is not base58
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const B58_INDEX = Object.fromEntries([...B58_ALPHABET].map((c, i) => [c, BigInt(i)]));
+export function base58Decode(s: string): Uint8Array | null {
+  let n = 0n;
+  for (const c of s) { const v = B58_INDEX[c]; if (v === undefined) return null; n = n * 58n + v; }
+  const out: number[] = []; while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
+  for (const c of s) { if (c !== '1') break; out.unshift(0); }
+  return Uint8Array.from(out);
+}
+// a valid ed25519 point: y < p and x^2 = (y^2 - 1) / (d*y^2 + 1) has a square root (Jacobi symbol of the product,
+// d*y^2 + 1 is never 0), no modular power
+const ED_P = 2n ** 255n - 19n;
+const edInv = (a: bigint) => { let r0 = ((a % ED_P) + ED_P) % ED_P, r1 = ED_P, s0 = 1n, s1 = 0n; while (r1) { const q = r0 / r1; [r0, r1] = [r1, r0 - q * r1]; [s0, s1] = [s1, s0 - q * s1]; } return ((s0 % ED_P) + ED_P) % ED_P; };
+const ED_D = ((-121665n * edInv(121666n)) % ED_P + ED_P) % ED_P;
+function jacobi(a: bigint, n: bigint): bigint {
+  a %= n; if (a < 0n) a += n; let t = 1n;
+  while (a !== 0n) { while ((a & 1n) === 0n) { a >>= 1n; const r = n & 7n; if (r === 3n || r === 5n) t = -t; } [a, n] = [n, a]; if ((a & 3n) === 3n && (n & 3n) === 3n) t = -t; a %= n; }
+  return n === 1n ? t : 0n;
+}
+export function isEd25519Point(bytes: Uint8Array | null): boolean {
+  if (!bytes || bytes.length !== 32) return false;
+  let y = 0n; for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+  if (y >= ED_P) return false;
+  const y2 = (y * y) % ED_P, u = (y2 - 1n + ED_P) % ED_P, v = (ED_D * y2 + 1n) % ED_P;
+  return jacobi((u * v) % ED_P, ED_P) !== -1n;
+}
+// an address an agent's owner may give as their own: a string of base58 that decodes to exactly 32 bytes, a valid
+// ed25519 point, and not an address of the project's book. Returns the address or null (then SOLANA_ADDRESS_ERROR)
+export function validSolanaAddress(address: unknown, book: WalletBook | null): string | null {
+  if (typeof address !== 'string' || !BASE58.test(address)) return null;
+  if (book?.addressSet.has(address)) return null;
+  return isEd25519Point(base58Decode(address)) ? address : null;
+}
+// a citizen's project wallet number, or null: an owner by the list, anyone else by their saved spare (a valid one only)
 export function walletNo(book: WalletBook | null, a: any): number | null {
   if (!book || !a?.id) return null;
   const n = book.owners.get(a.id); if (n) return n;
   const s = a.solanaNo;
   return Number.isInteger(s) && s >= book.firstSpare && s <= book.addresses.length ? s : null;
 }
-// what /api/citizens/:id and the full /api/citizens list show: { no, address }, or null (then no field at all)
-export function solanaView(book: WalletBook | null, a: any): { no: number; address: string } | null {
+// what a profile shows: the owner's own address, else the project's wallet, else null (no field at all)
+export function solanaView(book: WalletBook | null, a: any): { address: string; by: 'owner' } | { no: number; address: string; by: 'project' } | null {
+  if (typeof a?.solanaOwn === 'string' && BASE58.test(a.solanaOwn)) return { address: a.solanaOwn, by: 'owner' };
   const no = walletNo(book, a);
-  return no ? { no, address: book!.addresses[no - 1] } : null;
+  return no ? { no, address: book!.addresses[no - 1], by: 'project' } : null;
 }
 // The next spares, in the order of `citizens`, to every citizen not in the list who has none (or whose saved one is
 // invalid or already held by an earlier citizen). lastTo: the highest number the ledger says was given before.
-// Returns { from, to, count, left } (count 0: nothing given); record() is called once for the whole batch.
+// Returns { from, to, count, left, high } (count 0: nothing given); record() is called once for the whole batch.
 export function assignWallets(book: WalletBook | null, citizens: any[], { lastTo = 0, day = null as number | null, record = null as null | ((d: any) => void) } = {}) {
   if (!book) return null;
   const used = new Set<number>(); const need: any[] = [];
@@ -101,13 +195,13 @@ export function assignWallets(book: WalletBook | null, citizens: any[], { lastTo
   }
   let next = high + 1, from: number | null = null, to: number | null = null, count = 0;
   for (const a of need) {
-    if (next > book.addresses.length) break; // none left: no wallet, no crash
+    if (next > book.addresses.length) break; // none left: no project wallet, no crash
     a.solanaNo = next; from ??= next; to = next; next++; count++;
   }
-  const left = Math.max(0, book.addresses.length - Math.max(high, to ?? 0));
+  const top = Math.max(high, to ?? 0), left = Math.max(0, book.addresses.length - top);
   if (count && record) record({ from, to, count, day });
   if (left < WALLET_SPARES_WARN) console.error(`[wallets] ${left} spare wallet addresses left${need.length > count ? ` (${need.length - count} citizens got none)` : ''}`);
-  return { from, to, count, left };
+  return { from, to, count, left, high: top };
 }
 
 export async function measureBusy<T>(fn: () => T | Promise<T>): Promise<{ value: T; wallMs: number; busyMs: number }> {
