@@ -367,8 +367,10 @@ export function startImpeachmentRule(ctx: Ctx) {
   c.sameGroundsRule = S.day;
   const p = citizenById(S, S.seats.president?.[0]);
   if (p) {
-    if (c.impeachment && c.impeachment.target === p.id) noteJudged(S, p, groundsAt(S, p, c.impeachment.openedDay ?? S.day));
-    for (const e of (S.elections?.list || []) as any[]) if (e.kind === 'impeachment' && e.target === p.id) noteJudged(S, p, groundsAt(S, p, e.openedDay ?? S.day));
+    // (a founders' drill, motion or election, judged nothing real: it is not seeded)
+    const drill = (t: any) => /^founders' drill/.test(String(t || ''));
+    if (c.impeachment && c.impeachment.target === p.id && !drill(c.impeachment.grounds)) noteJudged(S, p, groundsAt(S, p, c.impeachment.openedDay ?? S.day));
+    for (const e of (S.elections?.list || []) as any[]) if (e.kind === 'impeachment' && e.target === p.id && !drill(e.reason)) noteJudged(S, p, groundsAt(S, p, e.openedDay ?? S.day));
   }
   if (ctx.ledgerHas?.('impeachment_rule_changed', { rule: 'same_grounds_once' })) return false;
   ctx.record('impeachment_rule_changed', 'founders', { rule: 'same_grounds_once', needs: 'a failed constitutional check or a failing report card (D or worse) not judged in an earlier motion', endsWith: "the President's term", reason: 'the same grounds came back within hours after a no (elections #104, #106, #107)' });
@@ -382,7 +384,8 @@ async function impeachmentStep(ctx: Ctx, force: string | null = null) {
   if (!c.impeachment) {
     // the same record is judged once per President: only something new may bring a motion (no ledger entry when not)
     if (!force && !(g.real && somethingNew(S, g) && chance(0.5))) return;
-    noteJudged(S, g.p, g);
+    // a founders' drill judges nothing of the President's real record (Security #1639): a later genuine motion stays open
+    if (!force) noteJudged(S, g.p, g);
     c.impeachment = { target: g.p.id, stage: 'council', votes: {}, grounds: force || `${g.failed} failed constitutional checks in 10 days, last report card ${g.grade || '-'}`, openedDay: S.day };
     ctx.say('parliament', 'state', `Impeachment motion against President ${g.p.name}: ${c.impeachment.grounds}. Needs two thirds of the Council (${IMPEACH()} of ${ROLES.council.seats}).`, { kind: 'bill' });
     ctx.record('impeachment_motion', 'council', { target: g.p.id, grounds: c.impeachment.grounds });

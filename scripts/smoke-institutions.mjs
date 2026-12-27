@@ -1089,6 +1089,14 @@ async function sameGroundsChecks(check) {
   const d = world(); court.startImpeachmentRule(d.ctx); await steps(d); end(d);
   await court.founderDrillImpeachment(d.ctx, 'drill');
   check('impeachment: the founders\' drill still opens a motion on a record already judged', !!d.S.court.impeachment && /drill/.test(d.S.court.impeachment.grounds));
+  // Security #1639: a drill on a fresh record judges nothing: a genuine motion on that record can still follow
+  {
+    const f = world(); court.startImpeachmentRule(f.ctx);
+    await court.founderDrillImpeachment(f.ctx, 'drill'); end(f);
+    const boot = world(); boot.S.elections.list.push({ id: 120, kind: 'impeachment', office: 'president', target: 'P', openedDay: 46, stage: 'done', reason: "founders' drill: test", candidates: [], result: { winners: ['no'] } });
+    court.startImpeachmentRule(boot.ctx);
+    check('impeachment: a founders\' drill (and, at first boot, a drill election) does not mark the real record as judged: a genuine motion can still follow', (f.S.court.judged?.checks || []).length === 0 && await steps(f) && await steps(boot));
+  }
   // first boot on production, both timings: a motion still running (#107 in voting), and one already finished
   {
     const run = world(); run.S.court = { impeachment: { target: 'P', stage: 'people', votes: {}, grounds: '2 failed constitutional checks in 10 days, last report card A', openedDay: 46 } };
