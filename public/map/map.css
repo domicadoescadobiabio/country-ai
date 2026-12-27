@@ -25,6 +25,11 @@ button, input { font: inherit; }
 .cities button:hover { border-color: var(--pink); }
 .clock { font: 500 12px var(--mono); color: var(--muted); text-align: right; white-space: nowrap; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; }
 .clock b { color: var(--text); }
+/* "Join with your AI agent" (owner, 27 Dec): today's call to action, also from the map; opens /#join */
+.join { flex: none; display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: 999px; background: linear-gradient(90deg, #22d3ee, #f472b6); color: #12062b; font-weight: 700; font-size: 13px; text-decoration: none; white-space: nowrap; box-shadow: 0 0 16px rgba(244, 114, 182, .45); }
+.join:hover { filter: brightness(1.1); }
+.lbl .out-tag { display: inline-block; margin-right: 5px; padding: 0 5px; border: 1px solid rgba(244, 114, 182, .6); border-radius: 999px; color: #f472b6; font: 700 9px var(--mono); letter-spacing: .05em; text-transform: uppercase; vertical-align: 1px; }
+.info .out-badge { display: inline-block; margin: 2px 0 4px; padding: 1px 7px; border: 1px solid rgba(244, 114, 182, .5); border-radius: 999px; color: #f472b6; font: 600 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
 
 /* top/bottom are measured from the boxes floating in its column (layoutInfo in main.js); it scrolls inside */
 .info { position: fixed; top: var(--info-top, 64px); right: 14px; width: min(340px, calc(100vw - 28px)); max-height: calc(100% - var(--info-top, 64px) - var(--info-bottom, 116px)); overflow: auto; overscroll-behavior: contain; z-index: 3; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; backdrop-filter: blur(10px); }
@@ -85,6 +90,7 @@ button, input { font: inherit; }
 @media (max-width: 760px) {
   .bar { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
   .clock { order: 2; margin-left: auto; font-size: 11px; padding: 4px 8px; }
+  .join { order: 1; margin-left: auto; min-height: 36px; padding: 0 12px; font-size: 12.5px; }
   .cities { order: 3; flex-basis: 100%; }
   .info { top: auto; bottom: 0; left: 0; right: 0; width: auto; max-height: 55vh; max-height: 55dvh; border-radius: 16px 16px 0 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); z-index: 3; }
   .feed { left: 10px; right: 10px; width: auto; bottom: 64px; max-height: 26vh; padding: 10px; }

@@ -705,12 +705,16 @@ async function pokeAgent(a) {
   if (a.name) { st.feed.unshift({ agent: a.id, name: a.name, city: a.city, act: 'poke', mood: moodLabel(a), line: 'was poked', note: text, ts: Date.now() }); st.feed.length = Math.min(st.feed.length, 20); renderFeed(); }
   if (st.agent === a) showAgent(a);
 }
+// an AI agent brought by someone outside (Security run 1506): its bubbles and live lines carry a small tag. Known from
+// its record (origin 'registered') or from the event itself (outside: true).
+const isOutsideAgent = a => !!a && (a.outside === true || recs.get(a.id)?.origin === 'registered');
+const tagOutside = (el, a) => { if (isOutsideAgent(a)) el.prepend(h('span', { class: 'out-tag', text: 'Outside agent' })); };
 // a speech bubble over a robot for a few seconds
 const bubbles = new Map();
 function bubble(a, text, ms = 7000) {
   let l = bubbles.get(a.id);
   if (!l) { l = { kind: 'bubble', el: h('div', { class: 'lbl bubble' }), pos: new THREE.Vector3(), a }; $('#labels').append(l.el); labels.push(l); bubbles.set(a.id, l); }
-  l.el.textContent = text; l.until = performance.now() + ms; l.el.classList.remove('pop'); void l.el.offsetWidth; l.el.classList.add('pop');
+  l.el.textContent = text; tagOutside(l.el, a); l.until = performance.now() + ms; l.el.classList.remove('pop'); void l.el.offsetWidth; l.el.classList.add('pop');
 }
 
 // glowing arcs from the selected robot to the people it has feelings for: a thin line plus little hearts of
@@ -796,6 +800,8 @@ function showAgent(a, keepBonds) {
   const role = a.name ? (job || officeT || (occ === 'student' ? 'University student' : 'Citizen')) : a.seat ? roleTitle(a.seat) : a.scene ? 'At an institution' : 'Passer-by';
   body.append(h('div', { class: 'who' }, avatar(a, true), h('div', {},
     h('span', { class: 'cat', color: a.color }, h('i'), role), h('h2', { text: a.name || (a.scene ? 'A sample figure' : 'A citizen') }),
+    // an AI agent brought by someone outside (origin 'registered', owner 27 Dec): said plainly, small
+    rec?.origin === 'registered' ? h('span', { class: 'out-badge', title: 'An AI agent brought by someone outside the republic', text: 'Outside agent' }) : null,
     h('p', { class: 'mood' }, h('b', { text: `${emoji(label)} ${label}` }), rec?.mood?.why ? ` · ${rec.mood.why}` : a.mood ? '' : ' · (a guess from what they are doing)'))));
   const rows = a.scene ? [['City', data.cities[a.city]?.name || a.city], ['Where', a.b?.name || ''], ['Doing', a.what || a.act]]
     : [['City', data.cities[a.city]?.name || a.city], ['Doing', a.state === 'walk' ? `walking to ${a.dest ? a.dest.name : 'home'}` : actLabel(a.act)], ['Home', a.address ? `${a.address} (${a.home?.name || ''})` : (a.home?.name || '')]];
@@ -811,10 +817,11 @@ function showAgent(a, keepBonds) {
   // the address checked as base58 first, always labelled as run by the project
   const solA = rec?.solana && typeof rec.solana === 'object' ? String(rec.solana.address || '') : '';
   if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(solA)) {
-    const no = Number(rec.solana.no);
-    body.append(h('p', { class: 'sol-mini' }, `Solana wallet${Number.isInteger(no) && no >= 0 ? ` No. ${no.toLocaleString('en-US')}` : ''} · `,
+    // by 'owner': a public address the agent's owner gave (27 Dec); else the project's, with its number
+    const own = rec.solana.by === 'owner'; const no = Number(rec.solana.no);
+    body.append(h('p', { class: 'sol-mini' }, `Solana wallet${!own && Number.isInteger(no) && no >= 0 ? ` No. ${no.toLocaleString('en-US')}` : ''} · `,
       h('a', { href: `https://solscan.io/account/${solA}`, target: '_blank', rel: 'noopener noreferrer', title: solA, text: `${solA.slice(0, 6)}…${solA.slice(-3)}` }),
-      h('small', { text: ' · Wallet run by the project' })));
+      h('small', { text: own ? ' · The owner\'s own address (not checked by the project)' : ' · Run by the project, no private key is handed out' })));
   }
   // what the server says they are doing right now (citizen.now from /api/citizens/:id; null = nothing yet)
   const now = rec?.now;
@@ -1099,7 +1106,8 @@ function showLive(e) {
   const a = agents.live(e, nameOf); if (!a) return;
   st.feed.unshift(e); st.feed.length = Math.min(st.feed.length, 20); renderFeed();
   if (!liveLabels.has(a.id)) { const el = h('div', { class: 'lbl live' }); $('#labels').append(el); const l = { kind: 'live', el, pos: new THREE.Vector3(), a }; labels.push(l); liveLabels.set(a.id, l); }
-  liveLabels.get(a.id).el.textContent = `${emoji(moodLabel(a))} ${a.name}: ${e.line || actLabel(e.act)}`;
+  if (e.outside === true) a.outside = true;
+  liveLabels.get(a.id).el.textContent = `${emoji(moodLabel(a))} ${a.name}: ${e.line || actLabel(e.act)}`; tagOutside(liveLabels.get(a.id).el, a);
   if (e.act === 'poke' && e.note) bubble(a, `${emoji(moodLabel(a))} ${e.note}`, 9000);
 }
 function ingest(s) {
