@@ -99,11 +99,12 @@ async function councilShortlist(ctx: Ctx, f: any, proc: any) {
     });
     if (res.pending) return;
     const j = ctx.llm.json(res.text);
-    let picks = Array.isArray(j?.picks) ? j.picks.map(String).filter(id => ids.includes(id)) : [];
+    // only names still in the republic (an outside agent may leave while the councillor thinks: Security run 1506)
+    let picks = Array.isArray(j?.picks) ? j.picks.map(String).filter(id => ids.includes(id) && ctx.agent(id)) : [];
     picks = [...new Set(picks)].slice(0, 3);
     let reason = cleanText(j?.reason, 300), engine = res.engine;
     if (!picks.length) {
-      picks = pool.map(a => ({ id: a.id, s: fitness(S, a, f.chief) + (Math.random() - 0.5) * 0.06 })).sort((x, y) => y.s - x.s).slice(0, 3).map(x => x.id);
+      picks = pool.filter(a => ctx.agent(a.id)).map(a => ({ id: a.id, s: fitness(S, a, f.chief) + (Math.random() - 0.5) * 0.06 })).sort((x, y) => y.s - x.s).slice(0, 3).map(x => x.id);
       reason = `${next.brain ? '(own model gave no valid answer) ' : ''}Ranked by fitness on the record: ${picks.map(id => `${ctx.agent(id).name} ${fitness(S, ctx.agent(id), f.chief)}`).join(', ')}.`;
       engine = 'offline';
     }
@@ -165,6 +166,8 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
     if (S.day <= proc.deadline) return; // no President yet and the deadline has not passed
     choice = list[0]; how = 'silence'; reason = `The President did not decide by day ${proc.deadline}: under Art. 10 the first name on the Council's list is appointed.`;
   }
+  // someone on the list may have left the republic while the President thought: the list is read again next tick
+  if (list.some(id => { const x = ctx.agent(id); return !x || !free(x) || x.office !== f.force; })) return;
   ctx.decide({
     agentId: pres && how !== 'silence' ? pres.id : 'state', role: pres && how !== 'silence' ? 'president' : 'state', type: choice === 'reject' ? 'reject' : 'appoint', engine,
     title: `${choice === 'reject' ? 'Reject shortlist for' : 'Appoint'} ${role.title}`,
@@ -192,6 +195,7 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
 
 function appointHead(ctx: Ctx, f: any, id: string, how: string, reason: string) {
   const { S } = ctx; const cmd = C(S); const a = ctx.agent(id); const role = ROLES[f.chief];
+  if (!a) return; // gone from the republic: the chain runs again next tick
   S.seats[f.force] = (S.seats[f.force] || []).filter(x => x !== id); // leaves the ranks, frees an officer seat
   a.office = f.chief; S.seats[f.chief] = [id];
   a.rank = 'chief'; a.rankSince = S.day; a.termEnds = S.day + CHIEF_TERM;
@@ -297,6 +301,9 @@ async function appointOfficers(ctx: Ctx, f: any) {
   let choice = j && list.includes(String(j.choice)) ? String(j.choice) : null;
   let reason = choice ? cleanText(j.reason, 300) : null, engine = choice ? res.engine : 'offline';
   if (!choice) { choice = list[0]; reason = `${res.pending ? 'Deadline passed: ' : authority.brain ? '(own model gave no valid answer) ' : ''}first on the Merit Board list (${pickProc.scores[choice]}).`; }
+  // an outside agent may leave the republic while a mind thinks: anyone gone or no longer free, and the list is read
+  // again next tick (the appointing authority too)
+  if (list.some(id => { const x = ctx.agent(id); return !x || !free(x) || x.office; }) || !ctx.agent(authority.id)) return;
   const a = ctx.agent(choice); const q = a.quals[f.force];
   a.office = f.force; (S.seats[f.force] ||= []).push(a.id);
   a.rank = q.score === q.total ? 'officer' : 'recruit'; a.rankSince = S.day;

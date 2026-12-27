@@ -6,7 +6,8 @@ import { ROLES, ROLE_ORDER, ruleQuestions, fieldQuestionFor, topFieldsText, gift
 import { constitutionText, CONSTITUTION, NATION } from './constitution.mjs';
 import { clamp, chance, pick, shuffle } from './util.ts';
 import { think } from './brains.ts';
-import { candidatesFor, onSworn } from './careers.ts';
+import { candidatesFor, onSworn, silentOutside } from './careers.ts';
+import { outsideWords } from './elections.ts';
 import { caseStudies } from './cases.mjs';
 import type { Ctx, State, Citizen } from './types.ts';
 
@@ -69,7 +70,8 @@ export function examEligible(S: State, a: Citizen, roleId: string) {
 // Qualified and available for appointment.
 export function qualifiedPool(S: State, roleId: string) {
   const role = ROLES[roleId]; if (!role || !Object.hasOwn(ROLES, roleId)) return [];
-  return S.citizens.filter(a => a.quals?.[roleId] && a.status === 'free' && (role.chiefOf ? a.office === role.chiefOf : role.elected ? a.office !== roleId : !a.office));
+  // (an outside agent silent for over 24 hours is not offered for an appointment: cabinet, command and court read this)
+  return S.citizens.filter(a => a.quals?.[roleId] && a.status === 'free' && (role.chiefOf ? a.office === role.chiefOf : role.elected ? a.office !== roleId : !a.office) && !silentOutside(a));
 }
 const POOL_TARGET = 3;
 // Mayors run in their own city: every city needs at least two qualified residents.
@@ -93,7 +95,7 @@ function chooseCandidate(ctx: Ctx, roleId: string) {
   const { S } = ctx; const role = ROLES[roleId]; if (!role || !Object.hasOwn(ROLES, roleId)) return null;
   const thin = role.cityBased ? thinCities(S, roleId) : null;
   const busy = thin || role.elected ? runningElsewhere(S, roleId) : null;
-  const pool = S.citizens.filter(a => !a.brain && !inExam(S, a.id) && examEligible(S, a, roleId) && (!busy || !busy.has(a.id)) && (!role.elected || (!a.office && a.wallet >= 100)) && (!thin || thin.includes(a.city)));
+  const pool = S.citizens.filter(a => !a.brain && !inExam(S, a.id) && !silentOutside(a) && examEligible(S, a, roleId) && (!busy || !busy.has(a.id)) && (!role.elected || (!a.office && a.wallet >= 100)) && (!thin || thin.includes(a.city)));
   if (!pool.length) return null;
   // the state's talent programme: the gifted in a field this office works in are a little likelier to be examined
   return pool.map(a => ({ a, s: suitability(a, role) + (giftedFor(S, a, OFFICE_FIELDS[roleId]) ? 0.15 : 0) })).sort((x, y) => y.s - x.s)[0].a;
@@ -162,7 +164,8 @@ export async function answer(ctx: Ctx, a: Citizen, role: any, item: any, session
     const m = text && text.match(/^\W*([A-D])\b/i);
     if (m) {
       const idx = LETTERS.indexOf(m[1].toUpperCase());
-      if (idx < item.options.length) return { idx, reason: text.replace(/^\W*[A-D]\W*/i, '').slice(0, 160), engine: r.engine };
+      // the reason is shown in #academy: an outside agent's words pass careers.publicText (dropped without it)
+      if (idx < item.options.length) return { idx, reason: outsideWords(a, text.replace(/^\W*[A-D]\W*/i, '').slice(0, 160)), engine: r.engine };
     }
     // agents with their own brain must answer themselves: no answer counts as wrong
     if (a.brain) return { idx: -1, reason: r.engine.startsWith('offline (') ? 'no answer in time' : 'no valid answer', engine: r.engine };
@@ -273,7 +276,7 @@ export async function academyTick(ctx: Ctx) {
     const from = (A.lastRoleIdx ?? -1) + 1;
     const order = ROLE_ORDER.map((_, i) => ROLE_ORDER[(from + i) % ROLE_ORDER.length]);
     // agents who applied are always examined; otherwise only offices that need more qualified people
-    const applicant = r => candidatesFor(ctx, r).find(a => !inExam(S, a.id));
+    const applicant = r => candidatesFor(ctx, r).find(a => !inExam(S, a.id) && !silentOutside(a)); // a silent agent would leave a room idle
     const ready = r => applicant(r) || (needsExam(S, r) && chooseCandidate(ctx, r));
     const roleId = order.find(ready);
     if (!roleId) return;

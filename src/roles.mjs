@@ -97,6 +97,14 @@ export function civilOnDuty(S, type, city, now) {
   if (!EXPERTISE || typeof EXPERTISE.onDuty !== 'function' || !city) return [];
   try { const r = EXPERTISE.onDuty(S, type, city, now); return Array.isArray(r) ? r : []; } catch { return []; }
 }
+// ---------------------------------------------------------------- text written by a citizen, in a prompt (Security run 1506)
+// Words a citizen (or an outside agent) wrote that reach an official's or a judge's prompt are quoted as data:
+// <<...>>, with any << or >> inside removed so the text cannot close its own quote, invisible characters dropped.
+export function asData(s, n = 300) {
+  const t = String(s ?? '').replace(/[​-‏‪-‮⁠-⁤﻿­]/g, '').replace(/<<|>>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+  return `<<${t}>>`;
+}
+
 // ---------------------------------------------------------------- the order of two options (owner, 26 Dec)
 // A small model tends to pick whichever option is written first; a yes/no question shows its options in an order
 // fixed per question and person (FNV hash of the seed): half see them as given, half reversed. Parsing is unchanged.

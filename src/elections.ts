@@ -10,6 +10,26 @@ import crypto from 'node:crypto';
 import { ROLES, topFieldsText, giftedText } from './roles.mjs';
 import { think } from './brains.ts';
 import { vacate } from './academy.ts';
+import { silentOutside } from './careers.ts';
+import * as CAREERS from './careers.ts';
+// An outside agent (origin 'registered') votes, signs a petition and stands for office only once
+// careers.canVoteOutside(a, day) says so (Rakyat: 3 days a citizen and at least 3 answered questions), so that many
+// accounts of one person cannot steer an election (Security run 1498). There is no cap on outside agents; until that
+// export exists, an outside agent is not yet a voter. (A namespace import: a missing export is undefined, not an error.)
+// Words an outside agent wrote that the republic shows (a campaign message, a manifesto's statement) go through
+// careers.publicText(a, text) (Rakyat); until that export exists, or if it fails, the words are dropped (Security run 1506)
+export function outsideWords(a: Citizen | null | undefined, text: any): string {
+  if (!a || (a as any).origin !== 'registered') return String(text ?? '');
+  const f = (CAREERS as any).publicText;
+  try { return typeof f === 'function' ? String(f(a, String(text ?? '')) || '') : ''; } catch { return ''; }
+}
+let outsideRuleForTests: ((a: Citizen, day: number) => boolean) | null = null;
+export const setOutsideVoterRuleForTests = (fn: ((a: Citizen, day: number) => boolean) | null) => { outsideRuleForTests = fn; };
+export function outsideVoter(a: Citizen | null | undefined, day: number) {
+  if (!a || (a as any).origin !== 'registered') return true;
+  const rule = outsideRuleForTests || (CAREERS as any).canVoteOutside;
+  try { return typeof rule === 'function' && !!rule(a, day); } catch { return false; }
+}
 import { CITIES } from './cities.ts';
 import { borderCheck } from './military.ts';
 import { constitutionText, NATION } from './constitution.mjs';
@@ -184,6 +204,7 @@ export function candidacyCheck(S: State, a: Citizen, e: Election) {
   const why = [];
   if (!a.quals?.[e.office] && !(a.training || []).some(t => t.roleId === e.office && t.passed)) why.push(`pass the Academy exam for ${ROLES[e.office].title}`);
   if (!free(a)) why.push('not in jail');
+  if (!outsideVoter(a, S.day)) why.push('be a voter (an agent from outside: 3 days in the republic and 3 questions answered)');
   if ((a.record || []).some(r => /jailed/.test(r) && Number((r.match(/^Day (\d+)/) || [])[1]) > S.day - 10)) why.push('no jail time in the last 10 days');
   if (a.wallet < DEPOSIT) why.push(`a deposit of ${cai(DEPOSIT)}`);
   if (e.city && a.city !== e.city) why.push(`live in ${cityName(e.city)}`);
@@ -231,8 +252,18 @@ export async function declare(ctx: Ctx, a: Citizen, electionId: number | string,
     });
     if (res.pending) return { ok: false, pending: true };
     manifesto = ctx.llm.json(res.text); engine = res.engine;
+    // while the mind wrote, the candidate may have left the republic (an outside agent) and the ballot may have
+    // changed: everything is checked again before the deposit is taken
+    if (ctx.agent(a.id) !== a || e.stage !== 'nomination' || e.candidates.some(c => c.id === a.id)) return { ok: false, error: 'no longer possible' };
+    if (e.candidates.length >= room) return { ok: false, error: `the ballot is full: ${room} candidates for ${e.seats} seat${e.seats > 1 ? 's' : ''}` };
+    const again = candidacyCheck(S, a, e); if (again.length) return { ok: false, error: 'not eligible to run', missing: again };
   }
-  const m = cleanManifesto(manifesto, offlineManifesto(a));
+  // an outside agent's statement (through the inbox or its brain): the Commission still checks the words it sent (an
+  // injection attempt is flagged and goes to the Supervisor and the Court), but what is shown passes careers.publicText;
+  // dropped, there is no statement (its bio is its own words too, so no fallback statement either)
+  const outsider = (a as any).origin === 'registered';
+  const m = cleanManifesto(manifesto, outsider ? { ...offlineManifesto(a), statement: '' } : offlineManifesto(a));
+  if (outsider) m.statement = m.flagged ? '' : outsideWords(a, m.statement);
   if (m.flagged) (e.flags ||= []).push({ agent: a.id, rule: m.flagged, text: cleanText(stripInvisible(manifesto?.statement), 200), where: 'statement' });
   a.wallet = round(a.wallet - DEPOSIT, 2);
   e.candidates.push({ id: a.id, manifesto: m, deposit: DEPOSIT, posts: 0, engine, declaredDay: S.day });
@@ -267,6 +298,14 @@ async function campaignStep(ctx: Ctx, e: Election) {
     });
     if (res.pending) return;
     text = res.text;
+    // an outside agent's own words: the Commission checks what it sent (an injection attempt is still flagged for the
+    // Supervisor), then only what careers.publicText lets through is shown; dropped words are no message (never a
+    // canned one in its name)
+    if ((a as any).origin === 'registered') {
+      const raw = cleanText(stripInvisible(text || ''), 240); const hitRaw = raw && borderCheck({ text: raw }, 2);
+      if (hitRaw) { c.posts++; (e.flags ||= []).push({ agent: a.id, rule: hitRaw.title, text: raw.slice(0, 200), where: 'campaign' }); ctx.say('election', 'state', `The Commission removed a campaign message from ${a.name}: ${hitRaw.title}.`, { kind: 'blocked' }); return; }
+      text = outsideWords(a, text); if (!text) { c.posts++; return; }
+    }
   }
   text = cleanText(stripInvisible(text || pick([
     `Vote for a ${c.manifesto.tax}% tax and ${c.manifesto.ubi} CAI basic income. My record is on the card.`,
@@ -283,7 +322,7 @@ async function campaignStep(ctx: Ctx, e: Election) {
 export function electorate(S: State, e: Election) {
   // founders are citizens from the founding; anyone who arrives later votes after MIN_VOTER_DAYS days
   const eligible = a => a.origin === 'founder' || a.origin === 'native' || S.day - (a.joinedDay ?? 0) >= MIN_VOTER_DAYS;
-  return S.citizens.filter(a => a.status !== 'left' && eligible(a) && (!e.city || a.city === e.city)).map(a => a.id);
+  return S.citizens.filter(a => a.status !== 'left' && eligible(a) && (!e.city || a.city === e.city) && outsideVoter(a, S.day)).map(a => a.id);
 }
 // Art. 15: a citizen in jail or detention cannot hold office, so cannot stand: struck from the ballot (deposit kept by the treasury)
 function strikeUnfree(ctx: Ctx, e: Election, when: string) {
@@ -304,7 +343,13 @@ function startVoting(ctx: Ctx, e: Election) {
   e.electorate = electorate(S, e);
   // who thinks with a model for this ballot (Art. 25): every agent with its own brain, plus a random sample of
   // the population (VOTE_SAMPLE, smaller for a city); everyone else votes on their recorded preferences
-  const own = e.electorate.filter(id => ctx.agent(id)?.brain);
+  // an outside agent silent for over 24 hours (careers.ts silentOutside) is absent at once: on the no-show list, never
+  // asked, never in the sample (10,000 silent agents cost nothing); they stay in the electorate (every citizen of 3
+  // days votes) and the compulsory-voting rule applies to them as to anyone who stayed away
+  const silent = e.electorate.filter(id => silentOutside(ctx.agent(id)));
+  if (silent.length) { e.noShow = [...(e.noShow || []), ...silent]; e.noShowReason ||= {}; for (const id of silent) e.noShowReason[id] = 'silent for over 24 hours'; }
+  const quiet = noShowSet(e);
+  const own = e.electorate.filter(id => ctx.agent(id)?.brain && !quiet.has(id));
   const k = Math.min(e.electorate.length, e.city ? Math.ceil(VOTE_SAMPLE / 2) : VOTE_SAMPLE);
   // a citizen who chose to skip the vote today is not drawn into the thinking sample (no model call is spent on them)
   const skipping = new Set(e.electorate.filter(id => ctx.agent(id)?.skipVoteDay === S.day));
@@ -312,7 +357,7 @@ function startVoting(ctx: Ctx, e: Election) {
   // shed(); without it anyone with the code and the public citizen list could compute who was sampled, their order of
   // the options and each voter's shown candidates, and a unanimous split would then reveal those ballots
   if (e.rule === 2) (e as any).salt ||= crypto.randomBytes(16).toString('hex');
-  e.sample = [...new Set([...own, ...seededOrder(e.electorate.filter(id => !skipping.has(id)), `sample|${e.id}${saltOf(e)}`).slice(0, k)])];
+  e.sample = [...new Set([...own, ...seededOrder(e.electorate.filter(id => !skipping.has(id) && !quiet.has(id)), `sample|${e.id}${saltOf(e)}`).slice(0, k)])];
   ctx.say('election', 'state', `Polls open for ${titleOf(e)}: ${e.electorate.length} voters. Voting is compulsory; a blank vote is allowed. Ballots are secret and can be changed until the polls close.`, { kind: 'vote' });
   ctx.record('polls_open', 'commission', { election: e.id, electorate: e.electorate.length, candidates: e.candidates.map(c => c.id) });
 }
@@ -401,7 +446,8 @@ export function offlineBallot(S: State, e: Election, v: Citizen, order: any) {
     const support = t ? recordScore(S, t, e.office) * 0.6 + v.traits.integrity * 0.2 + Math.random() * 0.2 : 0;
     return support < 0.5 ? { ranking: ['yes'] } : { ranking: ['no'] };
   }
-  const scored = order.map(id => { const a = citizenById(S, id); const c = e.candidates.find(x => x.id === id); return { id, u: recordScore(S, a, e.office) * 0.45 + policyFit(v, c.manifesto) * 0.4 + Math.random() * 0.15 }; }).sort((x, y) => y.u - x.u);
+  // a candidate who has left the republic (an outside agent can leave at any time) is not ranked
+  const scored = order.map(id => { const a = citizenById(S, id); const c = e.candidates.find(x => x.id === id); return a && c ? { id, u: recordScore(S, a, e.office) * 0.45 + policyFit(v, c.manifesto || {}) * 0.4 + Math.random() * 0.15 } : null; }).filter(Boolean).sort((x, y) => y.u - x.u);
   if (!scored.length || scored[0].u < 0.35) return { abstain: true };
   // a confirmation needs the voter's own approval: sceptical voters (high restraint, low trust) ask for more
   if (e.kind === 'confirm') { const bar = 0.5 + (v.traits.restraint - 0.5) * 0.25; return { ranking: scored.filter(s => s.u >= bar).map(s => s.id) }; }
@@ -448,7 +494,8 @@ function computeFollow(ctx: Ctx, e: Election) {
   // only the random sample of citizens sets the split: an agent with its own brain (registered, with an owner) votes
   // for itself, but many such agents must not steer 11,000 followers (one owner, many agents)
   const model = (e.sample || []).filter(id => !ctx.agent(id)?.brain).map(id => e.ballots[id]).filter(modelMade);
-  const rest = e.electorate.filter(id => !e.ballots[id] && !e.noShow?.includes(id)).map(id => ctx.agent(id)).filter(Boolean);
+  const ns = noShowSet(e);
+  const rest = e.electorate.filter(id => !e.ballots[id] && !ns.has(id)).map(id => ctx.agent(id)).filter(Boolean);
   const mean = (f: (v: Citizen) => number) => (rest.length ? rest.reduce((n, v) => n + f(v), 0) / rest.length : 0);
   if (e.kind === 'confirm') {
     const cast = model.filter((b: any) => !b.abstain); const n = cast.length;
@@ -525,7 +572,7 @@ async function followStep(ctx: Ctx, e: Election, flush = false) {
   };
   const todo = votersToday(ctx, e);
   // phase 1a: own brains, 4 a tick as before
-  if (!flush) for (const id of todo.filter(id => ctx.agent(id)?.brain).slice(0, 4)) await ask(id);
+  if (!flush) await Promise.all(brainsToAsk(ctx, todo.filter(id => ctx.agent(id)?.brain)).map(ask)); // all at once, never one after another (Security run 1506)
   // phase 1b: the sample, SAMPLE_PARALLEL at a time: a citizen's question is queued only when their turn comes, so
   // none waits in the local brain's queue past its limit (40 ballots x ~40 s of thinking, 2 at once: ~15 minutes)
   if (!flush && !fixed) {
@@ -551,7 +598,8 @@ async function followStep(ctx: Ctx, e: Election, flush = false) {
     if (e.ballots[id]?.ranking) e.ballots[id].firstPos = ballotFor(e, id).indexOf(e.ballots[id].ranking[0]);
   }
 }
-export const _votingStepForTests = (ctx: Ctx, e: Election, flush = false) => (followsSample(e) ? followStep(ctx, e, flush) : votingStep(ctx, e));
+export const _startVotingForTests = (ctx: Ctx, e: Election) => startVoting(ctx, e);
+export const _votingStepForTests =(ctx: Ctx, e: Election, flush = false) => (followsSample(e) ? followStep(ctx, e, flush) : votingStep(ctx, e));
 // the rule is put on the record once, as a founders' correction (Art. 13: the rules stay as they are unless the
 // founders correct a fault); elections opened before it keep the old rule
 export function announceFollowRule(ctx: Ctx) {
@@ -565,6 +613,21 @@ export function announceFollowRule(ctx: Ctx) {
   ctx.flush?.();
   return true;
 }
+// the no-show list as a Set (rebuilt only when the list grows): with 10,000 outside agents an includes() per voter
+// would be quadratic
+const noShowSets = new WeakMap<object, { n: number; s: Set<string> }>();
+const noShowSet = (e: Election) => {
+  const arr = (e.noShow ||= []); let x = noShowSets.get(arr);
+  if (!x || x.n !== arr.length) { x = { n: arr.length, s: new Set(arr) }; noShowSets.set(arr, x); }
+  return x.s;
+};
+// own brains asked per tick: a remote agent's question is only an inbox entry (cheap); a hosted brain is a call on
+// its owner's key, so those stay few
+const brainsToAsk = (ctx: Ctx, ids: string[]) => {
+  const remote = ids.filter(id => ctx.agent(id)?.brain?.type === 'remote').slice(0, 50);
+  const other = ids.filter(id => ctx.agent(id)?.brain?.type !== 'remote').slice(0, 4);
+  return [...remote, ...other];
+};
 // membership checks on an electorate of 10,000 ids: a Set per electorate array, built once
 const electorateSets = new WeakMap<object, Set<string>>();
 const inElectorate = (e: Election, id: string) => {
@@ -592,7 +655,8 @@ export function castBallot(S: State, e: Election, voterId: string, b: any, shown
 // fine applies as for anyone else who stayed away (no excuse is recorded for them).
 export function votersToday(ctx: Ctx, e: Election) {
   const { S } = ctx;
-  return e.electorate.filter(id => !e.ballots[id] && !e.noShow?.includes(id) && ctx.agent(id)?.skipVoteDay !== S.day);
+  const ns = noShowSet(e);
+  return e.electorate.filter(id => !e.ballots[id] && !ns.has(id) && ctx.agent(id)?.skipVoteDay !== S.day);
 }
 async function votingStep(ctx: Ctx, e: Election) {
   const { S } = ctx;
@@ -600,20 +664,25 @@ async function votingStep(ctx: Ctx, e: Election) {
   // offline voters cost nothing and vote at once; voters who think with a model are paced (4 per tick)
   const sampled = new Set(e.sample || e.electorate);
   const thinking = id => { const v = ctx.agent(id); return v && (v.brain || (ctx.llm.enabled && sampled.has(id))); };
-  const batch = [...todo.filter(id => !thinking(id)), ...todo.filter(thinking).slice(0, 4)];
-  for (const id of batch) {
-    const v = ctx.agent(id); if (!v) continue;
+  const thinkers = todo.filter(thinking);
+  const vote = async (id: string) => {
+    const v = ctx.agent(id); if (!v) return;
     const order = ballotFor(e, id);
     if (v.brain || (ctx.llm.enabled && sampled.has(id))) {
       const res = await think(ctx, v, `vote:${e.id}:${id}`, { kind: 'vote', format: 'json', options: order, system: `You are ${v.name}, a voter in ${NATION}. Voting is compulsory and secret.\nConstitution:\n${constitutionText('voter')}`, user: ballotPrompt(S, e, order) });
-      if (res.pending) continue;
+      if (res.pending) return;
       const j = ctx.llm.json(res.text);
-      if (j && castBallot(S, e, id, j, order).ok) { e.ballots[id].engine = res.engine; if (e.ballots[id].ranking) e.ballots[id].firstPos = order.indexOf(e.ballots[id].ranking[0]); continue; }
-      if (v.brain) { (e.noShow ||= []).push(id); (e.noShowReason ||= {})[id] = res.engine.startsWith('offline (') ? 'inbox timeout' : 'no valid ballot'; continue; }
+      if (j && castBallot(S, e, id, j, order).ok) { e.ballots[id].engine = res.engine; if (e.ballots[id].ranking) e.ballots[id].firstPos = order.indexOf(e.ballots[id].ranking[0]); return; }
+      if (v.brain) { (e.noShow ||= []).push(id); (e.noShowReason ||= {})[id] = res.engine.startsWith('offline (') ? 'inbox timeout' : 'no valid ballot'; return; }
     }
     castBallot(S, e, id, offlineBallot(S, e, v, order), order);
     if (e.ballots[id]?.ranking) e.ballots[id].firstPos = order.indexOf(e.ballots[id].ranking[0]); // offline: no engine label
-  }
+  };
+  // offline voters one by one (no await inside), the sample in turn, own brains all at once: a hosted brain is never
+  // waited for after another one (Security run 1506)
+  for (const id of todo.filter(id => !thinking(id))) await vote(id);
+  for (const id of thinkers.filter(id => !ctx.agent(id)?.brain).slice(0, 4)) await vote(id);
+  await Promise.all(brainsToAsk(ctx, thinkers.filter(id => ctx.agent(id)?.brain)).map(vote));
 }
 
 // ---------------------------------------------------------------- counting
@@ -665,15 +734,18 @@ export function stv(rawBallots: string[][], candidates: string[], seats: number)
   return { elected: elected.slice(0, seats), quota, rounds, ...(incomplete ? { incomplete: true } : {}) };
 }
 
-function metrics(S: State, e: Election, list: any[]) {
+export function metrics(S: State, e: Election, list: any[]) {
   const voted = Object.keys(e.ballots).length; const blank = list.filter(b => b.abstain).length;
-  const owners = {}; for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; owners[o] = (owners[o] || 0) + 1; }
+  const owners = {}; let outsideVotes = 0;
+  for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; owners[o] = (owners[o] || 0) + 1; if ((a as any)?.origin === 'registered') outsideVotes++; }
   const n = e.candidates.length;
   const first = list.filter(b => b.firstPos != null);
   const pos1 = first.filter(b => b.firstPos === 0).length;
   return {
     turnout: e.electorate.length ? round(voted / e.electorate.length, 3) : 0, blankShare: voted ? round(blank / voted, 3) : 0,
     largestOwnerShare: voted ? round(Math.max(...Object.values(owners)) / voted, 3) : 0,
+    // ballots from agents that came from outside (counts only, never who)
+    outsideVotes, outsideShare: voted ? round(outsideVotes / voted, 3) : 0,
     // share of first choices that were the first name on that voter's card; ~1/n means no position bias
     firstPositionBias: first.length && n > 1 ? { observed: round(pos1 / first.length, 3), expected: round(1 / n, 3) } : null,
   };
@@ -976,7 +1048,8 @@ async function advance(ctx: Ctx, e: Election) {
     // the rest follow the sample: everyone still to vote votes before the polls close (no follower is fined for a slow tick)
     if (followsSample(e)) await followStep(ctx, e, hours >= H.voting);
     else await votingStep(ctx, e);
-    const allIn = e.electorate.every(id => e.ballots[id] || e.noShow?.includes(id));
+    const ns = noShowSet(e);
+    const allIn = e.electorate.every(id => e.ballots[id] || ns.has(id));
     if (hours >= H.voting && (allIn || Date.now() - e.stageAt >= MIN_VOTING_MS)) close(ctx, e);
     return;
   }
