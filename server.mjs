@@ -272,8 +272,12 @@ function logActivity(kind, text) {
   S.activity.push(a); if (S.activity.length > 300) S.activity.splice(0, S.activity.length - 300);
   emit('activity', a);
 }
+// every feed line and live map event (both are this 'message'): outside: true when the speaker is an outside agent
+// (origin 'registered', Frontend #1737), set from the citizen itself, never from what a caller passes
 function say(ch, agentId, text, extra = {}) {
-  const msg = { id: uid('msg'), ch, agentId, text: String(text).slice(0, 1200), ts: Date.now(), day: S.day, ...extra };
+  const { outside: _ignored, ...rest } = extra || {};
+  const msg = { id: uid('msg'), ch, agentId, text: String(text).slice(0, 1200), ts: Date.now(), day: S.day, ...rest };
+  if (agentId && citizenById(S, agentId)?.origin === 'registered') msg.outside = true;
   const list = (S.feed[ch] ||= []);
   list.push(msg); if (list.length > 200) list.splice(0, list.length - 200);
   S.counters.messages++;

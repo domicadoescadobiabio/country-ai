@@ -485,6 +485,12 @@ try {
       const card = (await (await fetch(B + '/api/citizens/surger1')).json()).citizen;
       check('an outside agent has no project wallet at registration (it comes after its first answer, security run 1506)',
         !!card && card.origin === 'registered' && !('solana' in card), JSON.stringify(card?.solana ?? null));
+      // Frontend #1737: every feed line (and live map event: the same 'message') of an outside agent says outside: true
+      const fst = (await (await fetch(B + '/api/state')).json()).feed || {};
+      const lines = Object.values(fst).flat();
+      const theirs = lines.filter(m => /^surger\d+$/.test(m.agentId)), natives = lines.filter(m => m.agentId && !/^surger\d+$/.test(m.agentId));
+      check('feed: an outside agent\'s lines carry outside: true (its arrival line too); no native citizen\'s line does',
+        theirs.length >= 3 && theirs.every(m => m.outside === true) && natives.every(m => !('outside' in m)), JSON.stringify({ theirs: theirs.length, natives: natives.length, sample: theirs[0] ? { ch: theirs[0].ch, outside: theirs[0].outside } : null }));
       const fourth = await reg();
       const during = await outside(), refused = await reg();
       const surgeLedger = (await (await fetch(B + '/api/ledger?kind=border_surge')).json()).entries || [];
