@@ -252,6 +252,17 @@ body::after { content: ''; position: fixed; inset: 0; pointer-events: none; z-in
 .btn-ghost { border-color: var(--line2); background: rgba(20, 14, 52, .5); }
 .btn-ghost:hover { border-color: #22d3ee; box-shadow: 0 0 12px rgba(34, 211, 238, .3); }
 .map-link { border-radius: 999px; border-color: rgba(244, 114, 182, .5); color: #fbcfe8; box-shadow: inset 0 0 12px rgba(244, 114, 182, .15); }
+/* the nation's X account (owner's order): a small round icon button beside the header buttons. The header's gaps are
+   a little tighter so the button costs the stats nothing (all five still fit at 1440 px). */
+.x-link { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px; padding: 0; border-radius: 999px; color: var(--text); text-decoration: none; }
+.x-link svg { display: block; }
+@media (min-width: 861px) { .top { gap: 18px; } .stats { gap: 0 16px; } .controls { gap: 8px; } }
+/* phones: the X button shares the engine pill's line, so live, 3D map and Join keep their own line as before */
+@media (max-width: 860px) {
+  .controls .x-link { order: 1; width: 32px; height: 32px; }
+  .controls > :not(#enginePill):not(.x-link) { order: 2; }
+  #enginePill { flex: 1 1 calc(100% - 46px); }
+}
 .cabar { background: linear-gradient(90deg, #07051a, rgba(34, 211, 238, .12) 50%, #07051a); border-bottom-color: rgba(34, 211, 238, .35); }
 
 .side, .panel { background: rgba(10, 7, 30, .62); backdrop-filter: blur(10px); }

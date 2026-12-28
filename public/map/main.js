@@ -1174,7 +1174,7 @@ async function drain() {
     const city = await cityFor(m.agentId);
     const poke = m.act === 'poke' || m.kind === 'poke'; const text = String(m.text || '');
     if (city) showLive({ agent: m.agentId, name: nameOf(m.agentId), city, act: poke ? 'poke' : m.act, mood: typeof m.mood === 'string' && MOODS[m.mood] ? m.mood : null,
-      line: poke ? 'grumbles about being poked' : text.split('. "')[0], note: poke ? text.slice(0, 200) : (text.match(/"(.+)"$/) || [])[1] || '', ts: m.ts, engine: m.engine });
+      line: poke ? 'grumbles about being poked' : text.split('. "')[0], note: poke ? text.slice(0, 200) : (text.match(/"(.+)"$/) || [])[1] || '', ts: m.ts, engine: m.engine, outside: m.outside === true }); // #1754
   }
   setTimeout(drain, queue.length > 10 ? 300 : 900);
 }
