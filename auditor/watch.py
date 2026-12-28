@@ -19,7 +19,10 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-SAVE_SLOW_MS = 2000         # a routine state save slower than this is an alarm
+OUTSIDE_PER_HOUR = 150     # outside agents registered in an hour above this is an alarm
+OUTSIDE_PER_DAY = 500      # ... or in a day
+OUTSIDE_SHARE = 0.20       # share of a finished election's ballots cast by outside agents
+SAVE_SLOW_MS = 2000        # a routine state save slower than this is an alarm
 FULL_SAVE_GRACE_S = 3600    # the full save after a day rollover must show within an hour
 TAX_CLIFF_DAYS = 3         # warn this many days before a nation tax rise ends with nothing to follow it
 COURT_SURGE = 2.0          # criminal trials today at least this many times the day before is a sharp rise
@@ -493,6 +496,63 @@ def openrouter_paused(state: dict) -> dict | None:
     return None
 
 
+def outside_agents(state: dict, memo: dict, now: float, border_switch: dict | None = None) -> list[dict]:
+    """Agents registered from outside (`config.outside`, no total cap: 5 per address and a surge brake).
+
+    Alarms when the count grows by more than OUTSIDE_PER_HOUR in an hour or OUTSIDE_PER_DAY in a day, when the
+    surge brake has paused registration (`pausedUntil`), and when registration is closed (`open` false) unless the
+    admin closed it on purpose: the latest ledger `border_switched` entry says `open: false`."""
+    o = (state.get("config") or {}).get("outside")
+    if not isinstance(o, dict):
+        return []
+    count = _num(o.get("count"))
+    out = []
+    if count is not None:
+        hist = memo.setdefault("outside", [])
+        if hist and count < hist[-1][1]:
+            hist.clear()  # the count went down (agents left or a reset): start the windows again
+        hist.append((now, count))
+        hist[:] = [h for h in hist if now - h[0] <= 86400 + 900]
+        for window, limit, label in ((3600, OUTSIDE_PER_HOUR, "an hour"), (86400, OUTSIDE_PER_DAY, "a day")):
+            base = next((h for h in hist if now - h[0] <= window), None)
+            if base and count - base[1] > limit:
+                mins = max(1, int((now - base[0]) / 60))
+                out.append(_alarm(f"security:outside-growth-{'hour' if window == 3600 else 'day'}", "security",
+                                  f"outside agents grew by {count - base[1]:.0f} in {mins} min "
+                                  f"(limit {limit} in {label}); now {count:.0f}"))
+        memo["outsideView"] = {"count": count, "open": o.get("open"), "pausedUntil": o.get("pausedUntil"),
+                               "perIp": o.get("perIp"), "max": o.get("max")}
+    paused = _num(o.get("pausedUntil"))
+    if paused and paused > now * 1000:
+        out.append(_alarm("negara:outside-surge", "negara",
+                          f"outside registration paused by the surge brake until "
+                          f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(paused / 1000))} ({count} registered)"))
+    elif o.get("open") is False and ((border_switch or {}).get("data") or {}).get("open") is False:
+        if "outsideView" in memo:  # a planned closure: no alarm, but the log says why
+            memo["outsideView"]["closedByAdmin"] = {"seq": border_switch.get("seq"), "day": border_switch.get("day")}
+    elif o.get("open") is False:
+        out.append(_alarm("negara:outside-closed", "negara",
+                          f"outside registration is closed (config.outside.open false; {count} registered"
+                          + (f", max {o.get('max')}" if o.get("max") else "") + ")"))
+    return out
+
+
+def outside_votes(state: dict) -> list[dict]:
+    """A finished election where ballots from outside agents are more than OUTSIDE_SHARE of the votes."""
+    out = []
+    for e in state.get("elections") or []:
+        if e.get("stage") not in ("certify", "done"):
+            continue
+        m = (e.get("result") or {}).get("metrics") or {}
+        share = _num(m.get("outsideShare"))
+        if share is not None and share > OUTSIDE_SHARE:
+            out.append(_alarm(f"pemerintah:outside-share:{e.get('id')}", "pemerintah",
+                              f"election #{e.get('id')} ({e.get('title') or e.get('office')}): {100 * share:.1f}% of the "
+                              f"ballots came from outside agents ({m.get('outsideVotes')} votes; limit "
+                              f"{100 * OUTSIDE_SHARE:.0f}%)"))
+    return out
+
+
 def save_health(health: dict | None, memo: dict, now: float) -> list[dict]:
     """`/api/health.save`: a routine save must stay fast, and every day rollover must bring one full save.
 
@@ -567,7 +627,7 @@ def ledger_alarm(dup: dict) -> dict | None:
 # ---------------------------------------------------------------- all together
 def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo: dict, now: float | None = None,
              ubi_entries: list[dict] | None = None, trials_by_day: dict | None = None,
-             policies: list[dict] | None = None) -> dict:
+             policies: list[dict] | None = None, border_switch: dict | None = None) -> dict:
     now = time.time() if now is None else now
     alarms: list[dict] = []
     rep = street_repeats(state)
@@ -584,6 +644,8 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     alarms += school_training(state, memo, now)
     alarms += leader_budget(state, memo)
     alarms += save_health(health, memo, now)
+    alarms += outside_agents(state, memo, now, border_switch)
+    alarms += outside_votes(state)
     memo["mischiefView"], a = mischief(state, trials_by_day)
     if a:
         alarms.append(a)
@@ -604,5 +666,6 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     return {"alarms": alarms, "opened": [k for k in keys if k not in before], "closed": sorted(before - set(keys)),
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
             "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"), "save": memo.get("saveView"),
+            "outside": memo.get("outsideView"),
             "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}

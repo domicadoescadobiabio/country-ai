@@ -130,7 +130,14 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
         policies = src.policies()
     except Exception as exc:
         obs["policiesError"] = str(exc)
-    obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials, policies=policies)
+    try:  # the admin's latest border switch: a planned closure is not an alarm
+        switches = list(src.ledger_kind("border_switched", after=memo.get("switchAfter", 0)))
+        if switches:
+            memo["switchAfter"], memo["borderSwitch"] = switches[-1]["seq"], switches[-1]
+    except Exception as exc:
+        obs["borderSwitchError"] = str(exc)
+    obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials, policies=policies,
+                                  border_switch=memo.get("borderSwitch"))
     try:
         census = src.get("/api/census") or {}
         obs["census"] = (census.get("hours") or [])[-1:] or None

@@ -60,8 +60,9 @@ def cmd_watch(a) -> int:
     by_kind = {k: list(src.ledger_kind(k)) for k in watch.EXPECTED_ONCE}
     ubi = list(src.ledger_kind("ubi"))[-1:]
     trials = watch.criminal_trials_by_day(list(src.ledger_kind("court_case")))
+    switch = (list(src.ledger_kind("border_switched")) or [None])[-1]
     res = watch.evaluate(src.state(), src.health(), by_kind, {}, ubi_entries=ubi, trials_by_day=trials,
-                         policies=src.policies())
+                         policies=src.policies(), border_switch=switch)
     res.pop("opened", None), res.pop("closed", None)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if not res["alarms"] else 2

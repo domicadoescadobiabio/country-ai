@@ -423,6 +423,72 @@ class SaveHealthTest(unittest.TestCase):
         self.assertEqual(out, [])  # new process, counter reset: wait for its own rollover
 
 
+class OutsideAgentsTest(unittest.TestCase):
+    def st(self, count, open_=True, paused=None):
+        o = {"open": open_, "count": count, "perIp": 5}
+        if paused:
+            o["pausedUntil"] = paused
+        return {"config": {"outside": o}}
+
+    def keys(self, out):
+        return sorted(a["key"] for a in out)
+
+    def test_growth_in_an_hour(self):
+        memo = {}
+        watch.outside_agents(self.st(100), memo, 0)
+        self.assertEqual(watch.outside_agents(self.st(240), memo, 1800), [])         # +140: under the limit
+        self.assertEqual(self.keys(watch.outside_agents(self.st(260), memo, 3000)),  # +160 within the hour
+                         ["security:outside-growth-hour"])
+
+    def test_growth_in_a_day_at_an_even_pace(self):
+        memo = {}
+        out = []
+        for h in range(25):  # +25 an hour, never 150 in an hour, but 600 in a day
+            out = watch.outside_agents(self.st(1000 + 25 * h), memo, h * 3600)
+        self.assertEqual(self.keys(out), ["security:outside-growth-day"])
+        self.assertIn("now 1600", out[0]["text"])
+
+    def test_surge_brake_and_closed(self):
+        self.assertEqual(self.keys(watch.outside_agents(self.st(500, open_=False, paused=9_999_999_999_999), {}, 0)),
+                         ["negara:outside-surge"])
+        self.assertEqual(self.keys(watch.outside_agents(self.st(500, open_=False), {}, 0)), ["negara:outside-closed"])
+        self.assertEqual(watch.outside_agents(self.st(500, paused=1000), {}, 5), [])  # a pause already over
+
+    def test_a_closure_by_the_admin_is_not_an_alarm(self):
+        closed = {"seq": 900, "day": 48, "data": {"open": False}}
+        memo = {}
+        self.assertEqual(watch.outside_agents(self.st(500, open_=False), memo, 0, closed), [])
+        self.assertEqual(memo["outsideView"]["closedByAdmin"], {"seq": 900, "day": 48})
+        # the admin reopened it, yet it reads closed: that is not planned, so it alarms
+        reopened = {"seq": 901, "data": {"open": True}}
+        self.assertEqual(self.keys(watch.outside_agents(self.st(500, open_=False), {}, 0, reopened)), ["negara:outside-closed"])
+        # a surge pause still alarms even after an admin closure entry
+        self.assertEqual(self.keys(watch.outside_agents(self.st(500, open_=False, paused=9_999_999_999_999), {}, 0, closed)),
+                         ["negara:outside-surge"])
+
+    def test_quiet_and_missing(self):
+        self.assertEqual(watch.outside_agents(self.st(0), {}, 0), [])
+        self.assertEqual(watch.outside_agents({"config": {}}, {}, 0), [])
+
+    def test_outside_share_of_a_finished_election(self):
+        els = [{"id": 80, "stage": "done", "office": "council", "result": {"metrics": {"outsideShare": 0.214, "outsideVotes": 2300}}},
+               {"id": 81, "stage": "voting", "office": "mayor", "result": {"metrics": {"outsideShare": 0.9}}},
+               {"id": 82, "stage": "certify", "office": "mayor", "result": {"metrics": {"outsideShare": 0.2}}}]
+        out = watch.outside_votes({"elections": els})
+        self.assertEqual([a["key"] for a in out], ["pemerintah:outside-share:80"])
+        self.assertIn("21.4% of the ballots", out[0]["text"])
+
+
+class SourceUrlTest(unittest.TestCase):
+    def test_public_address_and_default(self):
+        from auditor import __main__ as cli
+        from auditor.source import ApiSource
+        self.assertEqual(ApiSource("https://aicountry.live/").base, "https://aicountry.live")
+        self.assertEqual(ApiSource("https://country-ai-production.up.railway.app").base,
+                         "https://country-ai-production.up.railway.app")
+        self.assertTrue(cli.DEFAULT_URL)  # unchanged: COUNTRY_URL or the local server
+
+
 class BuildTest(unittest.TestCase):
     def test_restart_without_deploy(self):
         memo = {}
