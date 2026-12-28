@@ -12,6 +12,70 @@ const person = (id, city = 'neura', extra = {}) => ({ id, name: id[0].toUpperCas
 const republic = citizens => ({ day: 3, foundedAt: Date.now() - 2 * 86400000 - 12 * 3600000, policy: { wage: 100, taxRate: 0.1, ubi: 20 }, cities: { neura: { health: 70, budget: 0 } }, treasury: 0, citizens, seats: {}, elections: { list: [] }, applications: {}, police: { incidents: [] }, feed: {} });
 const context = S => { const said = []; return { S, said, cfg: { dayMs: 86400000 }, hourMs: () => 3600000, say: (c, id, t, x) => said.push({ c, id, t, ...x }), agent: id => S.citizens.find(x => x.id === id), record() {}, log() {}, llm: { json: t => { try { return JSON.parse(t); } catch { return null; } } } }; };
 
+// --probe-confess [n]: ask the REAL local model (llama-server as scripts/local-brain.mjs does: temperature 0.9, JSON,
+// thinking off, the general adapter) the confess moment of n citizens of different traits, three ways: the choice with
+// "tell" first, the same with "not_yet" first, and how much they want to tell (0-100). Owner, 28 Dec: choose the form
+// by data (Qwen leans to the option written first). Not part of the tests (needs the owner's PC).
+if (process.argv.includes('--probe-confess')) {
+  const n = Number(process.argv[process.argv.indexOf('--probe-confess') + 1]) || 60;
+  const url = 'http://127.0.0.1:8091';
+  const { momentPrompt } = await import('../src/daily.ts');
+  try { const h = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) })).json(); if (h.status !== 'ok') throw new Error('not ready'); }
+  catch (e) { console.log(`probe: llama-server not reachable at ${url} (${e.message}); nothing asked`); process.exit(0); }
+  let seed = 28122026; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const jobs = ['Nurse', 'Barista', 'Cashier', 'Mechanic', 'Teacher', 'Farmer', 'Lawyer', 'Chef'];
+  const names = ['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Fay', 'Gus', 'Hal', 'Ivy', 'Jo', 'Kai', 'Lu'];
+  const people = Array.from({ length: n }, (_, i) => {
+    const t = { integrity: +(0.2 + rnd() * 0.75).toFixed(2), wisdom: +(0.2 + rnd() * 0.75).toFixed(2), diligence: +(0.2 + rnd() * 0.75).toFixed(2), restraint: +(0.1 + rnd() * 0.85).toFixed(2) };
+    return person(`p${i}`, 'neura', { name: `${names[i % 12]} P${i}`, traits: t, wallet: Math.round(150 + rnd() * 900), bio: `${jobs[i % 8]} in Neura City.` });
+  });
+  const others = people.map((_, i) => person(`q${i}`, 'neura', { name: `${names[(i + 5) % 12]} Q${i}` }));
+  const S = { ...republic([...people, ...others]), day: 40, academy: { rooms: [] } }; const ctx = context(S);
+  const moOf = (i, form, order) => ({ type: 'confess', to: `q${i}`, name: others[i].name, together: 3 + (i % 4), since: 1 + (i % 5), last: i % 3, form, order });
+  const ask = async (p) => {
+    const r = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(170000),
+      body: JSON.stringify({ model: 'qwen3:8b', stream: false, temperature: 0.9, max_tokens: 400, chat_template_kwargs: { enable_thinking: false }, lora: [{ id: 0, scale: 1 }], response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: `${p.system}\n\nReply with the JSON object only, no other text, no code fence.` }, { role: 'user', content: p.user }] }) });
+    const j = await r.json(); const t = String(j.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '');
+    try { return JSON.parse(t.match(/\{[\s\S]*\}/)[0]); } catch { return null; }
+  };
+  const run = async (form, order) => {
+    const out = new Array(n); let k = 0;
+    await Promise.all(Array.from({ length: 4 }, async () => { while (k < n) { const i = k++; out[i] = await ask(momentPrompt(ctx, people[i], moOf(i, form, order), `probe:${form}:${order}:${i}`)); } }));
+    return out;
+  };
+  const t0 = Date.now();
+  if (process.argv.includes('--want-only')) {
+    // the want form twice for the same citizens: is a citizen's answer their own (the same twice), and what moves it?
+    const w1 = await run('want', null), w2 = await run('want', null);
+    const v1 = w1.map(j => Number(j?.want)), v2 = w2.map(j => Number(j?.want));
+    const ok = v1.map((x, i) => [x, v2[i]]).filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+    const corr = (xs, ys) => { const n2 = xs.length; const mx = xs.reduce((s, x) => s + x, 0) / n2, my = ys.reduce((s, y) => s + y, 0) / n2; let sxy = 0, sxx = 0, syy = 0; for (let i = 0; i < n2; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2; } return +(sxy / Math.sqrt(sxx * syy || 1)).toFixed(2); };
+    const mean = people.map((_, i) => (v1[i] + v2[i]) / 2);
+    const by = f => corr(people.map((a, i) => f(a, i)), mean);
+    console.log(`probe confess (want twice): ${n} citizens, ${Math.round((Date.now() - t0) / 1000)} s`);
+    console.log(`  run 1 vs run 2 (same citizen): r = ${corr(ok.map(p => p[0]), ok.map(p => p[1]))}; both >=70: ${ok.filter(([x, y]) => x >= 70 && y >= 70).length}, one only: ${ok.filter(([x, y]) => (x >= 70) !== (y >= 70)).length}, neither: ${ok.filter(([x, y]) => x < 70 && y < 70).length}`);
+    console.log(`  >=70 run 1 ${v1.filter(x => x >= 70).length}/${n}, run 2 ${v2.filter(x => x >= 70).length}/${n}; >=75 ${v1.filter(x => x >= 75).length}/${v2.filter(x => x >= 75).length}`);
+    console.log(`  what moves the mean want (r): together ${by((a, i) => 3 + (i % 4))}, days of feeling ${by((a, i) => 1 + (i % 5))}, days since last ${by((a, i) => i % 3)}, integrity ${by(a => a.traits.integrity)}, wisdom ${by(a => a.traits.wisdom)}, diligence ${by(a => a.traits.diligence)}, restraint ${by(a => a.traits.restraint)}, wallet ${by(a => a.wallet)}`);
+    process.exit(0);
+  }
+  const tf = await run('choice', 'tell-first'); const nf = await run('choice', 'not-first'); const wn = await run('want', null);
+  const tells = xs => xs.filter(j => String(j?.choice || '').toLowerCase() === 'tell').length;
+  const bad = xs => xs.filter(j => !['tell', 'not_yet'].includes(String(j?.choice || '').toLowerCase())).length;
+  const wants = wn.map(j => Number(j?.want)).filter(Number.isFinite);
+  const both = tf.filter((j, i) => String(j?.choice) === 'tell' && String(nf[i]?.choice) === 'tell').length;
+  const hist = {}; for (const w of wants) { const b = Math.floor(Math.min(100, Math.max(0, w)) / 10) * 10; hist[b] = (hist[b] || 0) + 1; }
+  const meanR = (sel) => { const xs = people.filter((_, i) => sel(i)); return xs.length ? +(xs.reduce((s, a) => s + a.traits.restraint, 0) / xs.length).toFixed(2) : null; };
+  console.log(`probe confess: ${n} citizens, ${Math.round((Date.now() - t0) / 1000)} s`);
+  console.log(`  choice, "tell" written first:    tell ${tells(tf)}/${n} (${Math.round(100 * tells(tf) / n)}%), unclear ${bad(tf)}`);
+  console.log(`  choice, "not_yet" written first: tell ${tells(nf)}/${n} (${Math.round(100 * tells(nf) / n)}%), unclear ${bad(nf)}`);
+  console.log(`  both orders "tell" (the same citizen): ${both}/${n}; mean restraint of those who told with not_yet first ${meanR(i => String(nf[i]?.choice) === 'tell')} vs not ${meanR(i => String(nf[i]?.choice) !== 'tell')}`);
+  console.log(`  want 0-100: answered ${wants.length}/${n}, histogram ${JSON.stringify(hist)}; at >=60 ${wants.filter(w => w >= 60).length}, >=70 ${wants.filter(w => w >= 70).length}, >=80 ${wants.filter(w => w >= 80).length}`);
+  console.log(`  want >=70: mean restraint ${meanR(i => Number(wn[i]?.want) >= 70)} vs below ${meanR(i => !(Number(wn[i]?.want) >= 70))}`);
+  console.log(`  sample notes: ${JSON.stringify([tf[0], nf[0], wn[0], wn[1]])}`);
+  process.exit(0);
+}
+
 try {
   // ---- mood: one place to change it, clamped, with a sensible label
   _resetFeelingsCaches();
@@ -151,6 +215,7 @@ try {
   // ---- romance (owner, 21 Dec): crush -> confession -> yes or no -> couple -> breakup
   await romanceChecks();
   await meetSimulation();
+  await confessMomentChecks();
 } catch (e) { fail++; console.log('  FAIL crashed', e.stack); }
 
 // (23 Dec, note #22) "meet" and a 7-day simulation: 1,000 citizens in 5 cities with the bonds production has (158 of 160
@@ -210,6 +275,136 @@ async function meetSimulation() {
   check('meet simulation: refusals happen too, and every couple is mutual', last.no > 0 && ppl.filter(a => F.partnerOf(S, a)).every(a => F.partnerOf(S, F.partnerOf(S, a)) === a));
 }
 
+// (28 Dec, owner, note #22) a real chance to tell: the confess moment. The rule is confessTarget (no second rule), the
+// answer is the citizen's own (want 0-100, CONFESS_WANT_MIN), everything is checked again when it comes, a "not yet"
+// keeps the day (no moment again for CONFESS_GAP_DAYS), old saved states without the counters are fine, and the other's
+// feelings never reach the prompt.
+async function confessMomentChecks() {
+  const F = await import('../src/feelings.ts');
+  const daily = await import('../src/daily.ts');
+  F._resetFeelingsCaches();
+  const ppl = Array.from({ length: 40 }, (_, i) => person(`cm${i}`, 'neura', { bondsSeeded: true, bonds: [] }));
+  // a saved state from before this kind: daily.moments without "confess" (as in production)
+  const S = { ...republic(ppl), day: 30, academy: { rooms: [] }, police: { incidents: [], deploys: [], nextId: 1, crimes: 0 }, daily: { moments: { temptation: { offered: 4, taken: 1 }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 2, backed: 1, own: 0, notNow: 1 } } } };
+  const ctx = context(S); const R = () => F.romanceStats(S); const M = () => daily._moments(S);
+  // a crush, as the server keeps it: one-sided bond kind 'crush', time together lately, since a few days
+  const crushOn = (a, b, { n = 4, since = 3, last = 1, back = 0.3 } = {}) => {
+    F.bond(S, a, b, 0.75, 'friend'); const bd = a.bonds.find(x => x.id === b.id); bd.kind = 'crush'; bd.n = n; bd.last = S.day - last;
+    a.romance = { ...(a.romance || {}), crush: b.id, crushSince: S.day - since, partner: null, refusedBy: {}, exes: {} };
+    const bb = b.bonds?.find(x => x.id === a.id); if (bb) bb.w = back;
+  };
+  const due = a => { for (let k = 0; k < 40; k++) { a.momentDay = null; const mo = daily._momentFor(ctx, a); if (mo?.type === 'confess') return mo; S.day++; for (const bd of a.bonds) if (bd.kind === 'crush') bd.last = S.day - 1; } return null; };
+  const [ana, ben, cal, dee, eli, fay, gus, hal] = ppl;
+  crushOn(ana, ben);
+  const mo = due(ana);
+  check('confess moment: a citizen with a crush that can be told now meets it (type confess, the crush named, real counts), a citizen without one never', mo && mo.to === ben.id && mo.name === ben.name && mo.together === 4 && !daily._momentFor(ctx, cal), JSON.stringify(mo));
+  // the prompt: server facts, the honest risk, never what the other feels (the same text when the other has a crush too)
+  const p1 = daily.momentPrompt(ctx, ana, mo, 'life:cm0:x');
+  crushOn(ben, ana); const p2 = daily.momentPrompt(ctx, ana, mo, 'life:cm0:x');
+  check('confess moment: the prompt carries the name and real facts, the honest risk, asks how much they want (0-100), and says nothing of what the other feels (identical when the other has a crush too)',
+    p1.user.includes(ben.name) && /spent time together 4 times/.test(p1.user) && /You do not know how/.test(p1.user) && /may say yes or no/.test(p1.user) && /"want":<0-100>/.test(p1.user) && p1.user === p2.user && !/(feels the same|likes you|crush on you|has feelings for you|mutual)/i.test(p1.user) && p1.distill === false, p1.user);
+  check('confess moment: no push toward yes (no "go for it", "be brave", "you should")', !/(go for it|be brave|you should|don't miss|take the chance)/i.test(`${p1.system} ${p1.user}`), p1.user);
+  // offered through the day's start: counted once, the day kept, a private moment (no #life line), the old state is fine
+  const P = daily._dailyPending(); P.clear(); ctx.said.length = 0; ana.momentDay = null;
+  daily._startDay(ctx, ana); const q = [...P.values()].find(p => p.stage === 'moment');
+  check('confess moment: offered once through the day\'s start, the day kept, nothing said in #life; a saved state without the confess counters gets them (older kinds untouched)',
+    q?.moment?.type === 'confess' && M().confess.offered === 1 && ana.romance.confessMomentDay === S.day && !ctx.said.length && M().temptation.offered === 4 && M().appeal.backed === 1, JSON.stringify({ q: q?.moment?.type, m: M() }));
+  // "not yet": counted, a private diary line without the name, and no moment again for CONFESS_GAP_DAYS
+  const ny0 = M().confess.notYet; const made0 = R().confess.made;
+  await daily.answerMoment(ctx, ana, q.moment, { want: 30, note: `I am not ready to tell ${ben.name}` }, 'test');
+  const diaryLast = ana.diary.at(-1);
+  check('confess moment: "not yet" (want under the line): counted, nobody asked, a private diary line without the name, no announcement',
+    M().confess.notYet === ny0 + 1 && R().confess.made === made0 && diaryLast?.act === 'private' && !JSON.stringify(ana.diary).includes(ben.name) && !ctx.said.length, JSON.stringify(ana.diary));
+  ana.momentDay = null; S.day += 1; const again1 = daily._momentFor(ctx, ana); S.day += 1; ana.momentDay = null; const again2 = daily._momentFor(ctx, ana);
+  check('confess moment: after "not yet" no confess moment again within CONFESS_GAP_DAYS (other moments keep their room)', again1?.type !== 'confess' && again2?.type !== 'confess', JSON.stringify([again1?.type, again2?.type]));
+  // telling: through doAct 'confess' (the same counts and fences), the other asked with their own brain, privately
+  crushOn(cal, dee); const mc = due(cal); P.clear(); ctx.said.length = 0;
+  const t0 = M().confess.told; const m0 = R().confess.made; const o0 = R().confess.offered;
+  await daily.answerMoment(ctx, cal, mc, { want: 90, note: 'now' }, 'test');
+  const toOther = [...P.values()].find(p => p.stage === 'romance');
+  check('confess moment: a want at the line tells: through doAct confess (made +1, told +1, romance offered +1), the other is asked with their own brain, no #life line',
+    M().confess.told === t0 + 1 && R().confess.made === m0 + 1 && R().confess.offered === o0 + 1 && toOther?.agent === dee.id && toOther?.from === cal.id && !ctx.said.some(m => m.c === 'life'), JSON.stringify({ told: M().confess.told, made: R().confess.made, to: toOther?.agent }));
+  // checked again when the answer comes: the day's cap reached in between, the crush gone: nothing happens
+  crushOn(eli, fay); const me1 = due(eli); crushOn(gus, hal); const me2 = due(gus);
+  const cap = R().today.confess; R().today.day = S.day; R().today.confess = 99999; const tA = M().confess.told; const mA = R().confess.made;
+  await daily.answerMoment(ctx, eli, me1, { want: 95 }, 'test');
+  R().today.confess = cap; gus.romance.crush = null; await daily.answerMoment(ctx, gus, me2, { want: 95 }, 'test');
+  check('confess moment: checked again when the answer comes (the day\'s cap of 30 reached, or the crush gone): nothing is told, nothing counted as told',
+    M().confess.told === tA && R().confess.made === mA, JSON.stringify({ told: M().confess.told, made: R().confess.made }));
+  // the plafond: with the day's 30 confessions made, no confess moment is offered at all (confessTarget)
+  crushOn(eli, fay); eli.momentDay = null; eli.romance.confessMomentDay = null; R().today.confess = 99999;
+  let none = true; for (let k = 0; k < 6; k++) { S.day++; R().today.day = S.day; R().today.confess = 99999; eli.momentDay = null; for (const bd of eli.bonds) if (bd.kind === 'crush') bd.last = S.day - 1; if (daily._momentFor(ctx, eli)?.type === 'confess') none = false; }
+  check('confess moment: with the day\'s confessions at the cap (ROMANCE_CONFESS_PER_DAY), no confess moment is offered', none);
+  // the private side: the moment never reaches another citizen's prompt
+  R().today.confess = 0;
+  // (dee was told by cal, fay is eli's crush, hal is gus's former one: none of them has a crush of their own)
+  const others = [dee, fay, hal].map(o => F.feelLine(S, o) + daily.dayPrompt(ctx, o).user).join('\n');
+  check('confess moment: nothing of it reaches the prompts of those it is about (no "crush", no "confess", no "more than friends")', !/crush|confess|more than friend|feelings for/i.test(others), others.slice(0, 300));
+  await confessSimulation();
+}
+
+// (28 Dec) 7 days like production day 49: ~240 crushes, 60 new crushes a day; the moment as the real code offers it
+// (confessTarget, the gap, the daily draw, the caps); a citizen tells when their want reaches the line, in the share
+// the probe measured (26%); the other says yes half the time (the earlier simulation's guess; no production figure).
+async function confessSimulation() {
+  const F = await import('../src/feelings.ts');
+  const daily = await import('../src/daily.ts');
+  F._resetFeelingsCaches();
+  let seed = 20261228; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const N = 6000; const ppl = Array.from({ length: N }, (_, i) => person(`cs${i}`, 'neura', { bondsSeeded: true, bonds: [] }));
+  const S = { ...republic(ppl), day: 49, academy: { rooms: [] }, police: { incidents: [], deploys: [], nextId: 1, crimes: 0 } };
+  const ctx = context(S); const R = () => F.romanceStats(S); const M = () => daily._moments(S);
+  const free = () => ppl[Math.floor(rnd() * N)];
+  const newCrush = () => {
+    for (let k = 0; k < 20; k++) {
+      const a = free(), b = free();
+      if (a === b || a.romance?.crush || F.partnerOf(S, a) || F.partnerOf(S, b)) continue;
+      F.bond(S, a, b, 0.75, 'friend'); const bd = a.bonds.find(x => x.id === b.id); bd.kind = 'crush'; bd.n = 3; bd.last = S.day;
+      a.romance = { ...(a.romance || {}), crush: b.id, crushSince: S.day, partner: null, refusedBy: a.romance?.refusedBy || {}, exes: a.romance?.exes || {} };
+      return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < 240; i++) newCrush();
+  // the two-a-minute fence of startConfession: the day's answers come spread over the hours, a minute apart
+  const realNow = Date.now; let clock = realNow();
+  Date.now = () => clock;
+  const days = []; const lastOffer = new Map(); let gapBroken = 0; const offeredIdx = [];
+  try {
+    for (let d = 1; d <= 7; d++) {
+      S.day++; R().today = { day: S.day, crushes: 0, confess: 0 };
+      for (let i = 0; i < 60; i++) newCrush();
+      const P = daily._dailyPending(); P.clear();
+      const before = { offered: M().confess.offered, told: M().confess.told, yes: R().confess.yes, no: R().confess.no };
+      for (const a of ppl) {
+        const bd = a.romance?.crush ? a.bonds.find(x => x.id === a.romance.crush) : null;
+        if (bd && rnd() < 0.8) bd.last = S.day; // they still meet now and then
+        a.momentDay = null;
+        const mo = daily._momentFor(ctx, a); if (mo?.type !== 'confess') continue;
+        daily._startDay(ctx, a); const q = [...P.entries()].find(([, p]) => p.agent === a.id && p.stage === 'moment'); if (!q) continue; P.delete(q[0]);
+        const key = `${a.id}>${a.romance.crush}`; if (lastOffer.has(key) && S.day - lastOffer.get(key) < 3) gapBroken++; lastOffer.set(key, S.day);
+        offeredIdx.push(Number(a.id.slice(2)));
+        clock += 60000;
+        await daily.answerMoment(ctx, a, q[1].moment, { want: rnd() < 0.26 ? 80 + Math.floor(rnd() * 20) : Math.floor(rnd() * 75) }, 'sim');
+        const asked = [...P.entries()].find(([, p]) => p.stage === 'romance' && p.from === a.id);
+        if (asked) { P.delete(asked[0]); F.answerConfession(ctx, ctx.agent(asked[1].agent), a.id, asked[0], JSON.stringify({ answer: rnd() < 0.5 ? 'yes' : 'no' })); }
+      }
+      F.romanceDay(ctx);
+      const crushes = ppl.filter(a => a.romance?.crush).length;
+      days.push({ d, crushes, offered: M().confess.offered - before.offered, told: M().confess.told - before.told, yes: R().confess.yes - before.yes, no: R().confess.no - before.no, couples: R().couples.now });
+    }
+  } finally { Date.now = realNow; }
+  console.log(`  (confess simulation, ${N} citizens, 240 crushes + 60 a day: ${days.map(x => `d${x.d} crushes ${x.crushes} offered ${x.offered} told ${x.told} yes ${x.yes} no ${x.no} couples ${x.couples}`).join(' | ')})`);
+  const told = days.reduce((s, x) => s + x.told, 0), offered = days.reduce((s, x) => s + x.offered, 0);
+  check('confess simulation: confessions really happen now (every day some, under the cap of 30), about the probe\'s share of the moments offered; some yes and some no', days.every(x => x.told > 0 && x.told <= 30) && told / offered > 0.15 && told / offered < 0.4 && days.some(x => x.yes > 0) && days.some(x => x.no > 0), JSON.stringify(days));
+  check('confess simulation: a crush meets its moment at most once per CONFESS_GAP_DAYS', gapBroken === 0, String(gapBroken));
+  // no order wins: the citizens offered come from the whole list, not its start (the mean list position of those
+  // offered is near the middle, ~3,000 of 6,000)
+  const meanIdx = offeredIdx.reduce((s, x) => s + x, 0) / Math.max(1, offeredIdx.length);
+  console.log(`  (confess simulation: mean list position of the citizens offered ${Math.round(meanIdx)} of ${N}; told/offered ${told}/${offered})`);
+  check('confess simulation: who meets the moment does not depend on the order citizens are handled (mean position near the middle)', meanIdx > N * 0.35 && meanIdx < N * 0.65, String(meanIdx));
+}
+
 async function romanceChecks() {
   const F = await import('../src/feelings.ts');
   const daily = await import('../src/daily.ts');
@@ -256,9 +451,9 @@ async function romanceChecks() {
   // a crush fades after 7 days without time together (the checks above moved the clock 160 days)
   check('romance: a crush fades after 7 days apart (counted as faded)', F.confessTarget(RS, ana) === null && !ana.romance.crush && R().crushes.faded >= 1, JSON.stringify(ana.romance));
   makeCrush(ana, ben);
-  // 2. the menu offers confess only with a crush that can be told now
+  // 2. (28 Dec) confess is no longer a daily-menu line: a crush that can be told now meets its own moment (below)
   const menuOf = a => daily.menu(rctx, a).items.map(([id]) => id);
-  check('romance: "confess" is on the menu only for a citizen with a crush, naming them, with "they may say yes or no"', menuOf(ana).includes('confess') && !menuOf(cat).includes('confess') && (daily.menu(rctx, ana).items.find(([id]) => id === 'confess')?.[1] || '') === `confess: tell ${ben.name} you would like to be more than friends (they may say yes or no)`, JSON.stringify(daily.menu(rctx, ana).items.find(([id]) => id === 'confess')));
+  check('romance: "confess" is not on the daily menu any more, also with a crush that can be told now (one chance, in one place: the moment)', F.confessTarget(RS, ana) === ben && !menuOf(ana).includes('confess') && !menuOf(cat).includes('confess'), JSON.stringify(menuOf(ana)));
   // 3. confessing is an act: the other is asked, privately
   F._resetFeelingsCaches(); rctx.said.length = 0;
   const P = daily._dailyPending(); P.clear();
