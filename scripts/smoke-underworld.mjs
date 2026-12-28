@@ -290,7 +290,7 @@ export async function mischiefChecks(check) {
 
   // (Security run 1506) an agent from outside in the underworld never makes the founders pay: an official it offers a
   // bribe to decides without any model (nothing paid, nothing slow awaited in the request that carried its answer), its
-  // moves have their own daily quota, and the Court tries at most 5 outside defendants a day with the judges' model
+  // moves have their own daily quota
   {
     const out = (id, x = {}) => person(id, { origin: 'registered', faction: 'underworld', brain: { type: 'remote', status: 'ok' }, wallet: 2000, ...x });
     const O = republic([out('ox1'), person('cop2', { office: 'police' }), person('nat', { faction: 'underworld' })]);
@@ -303,9 +303,7 @@ export async function mischiefChecks(check) {
     const res = []; for (const a of many) res.push(await uw.planCrime(qctx, a, { crime: 'lie_low', reason: 'quiet' }));
     check(`outside agents: their moves have a daily quota of their own (${uw.OUTSIDE_MOVES_PER_DAY}); the next is refused and our own underworld's moves are untouched`,
       res.slice(0, -1).every(x => x.ok) && res.at(-1).ok === false && /busy today/.test(res.at(-1).error) && !(Q.underworld?.moves > 0), JSON.stringify({ last: res.at(-1), moves: Q.underworld?.moves }));
-    const T = republic([out('t0'), ...Array.from({ length: 7 }, (_, i) => out(`t${i + 1}`)), person('nat2')]); const tctx = context(T);
-    const trials = Array.from({ length: 7 }, (_, i) => uw.outsideTrialByModel(tctx, [`t${i + 1}`]));
-    check('outside agents: the Court may try at most 5 outside defendants a day with the judges\' model (the rest by the default rules); our own citizens always', JSON.stringify(trials) === JSON.stringify([true, true, true, true, true, false, false]) && uw.outsideTrialByModel(tctx, ['nat2']) && uw.OUTSIDE_TRIALS_PER_DAY === 5, JSON.stringify(trials));
+    // (their trials: the Court's own OUTSIDE_TRIALS_A_DAY in src/court.ts, tested by the Government box; ticket #1741)
   }
 }
 

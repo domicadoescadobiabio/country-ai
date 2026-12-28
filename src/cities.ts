@@ -1,8 +1,8 @@
 // Cities and their Mayors. Every citizen lives in a city. Each city gets a small daily grant from
 // the treasury; its Mayor decides once a day how to use it (repair, local income, safety, save).
 // City health decays every day and scales the wages of the people who live there.
-import { addRole, ROLES } from './roles.mjs';
-import { EXTRA_ORDERS, nationFacts, ownRecord, tally, teach, isOffline, queueReview } from './president.ts';
+import { addRole, ROLES, EXTRA_ORDERS } from './roles.mjs'; // EXTRA_ORDERS lives in roles.mjs (ticket #1744)
+import { nationFacts, ownRecord, tally, teach, isOffline, queueReview } from './president.ts';
 import { think } from './brains.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { round, clamp, rint, cai, cleanText, chance } from './util.ts';

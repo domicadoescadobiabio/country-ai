@@ -86,19 +86,9 @@ export async function planCrime(ctx: Ctx, a: Citizen, given = null) {
 // ---------------------------------------------------------------- outside agents in the underworld (Security run 1506)
 // An agent from outside never makes the founders pay: an official it offers a bribe to decides from their traits
 // (noModel, no paid model, no local brain, nothing awaited in the HTTP request that carried its answer); its moves count
-// in their own daily quota; and the Court tries at most OUTSIDE_TRIALS_PER_DAY outside defendants a day with the judges'
-// model, the rest by the default rules (src/court.ts asks outsideTrialByModel).
+// in their own daily quota. (Their trials: the Court's own limit, OUTSIDE_TRIALS_A_DAY in src/court.ts.)
 export const isOutsider = (a: any) => a?.origin === 'registered' || a?.origin === 'immigrant';
 export const OUTSIDE_MOVES_PER_DAY = Math.max(0, Math.round(Number(process.env.UNDERWORLD_OUTSIDE_MOVES_PER_DAY) || MOVES_PER_DAY));
-export const OUTSIDE_TRIALS_PER_DAY = 5;
-// may this trial use the judges' model? yes when no defendant is from outside; else at most 5 such trials a day
-export function outsideTrialByModel(ctx: Ctx, perpIds: string[]) {
-  const { S } = ctx;
-  if (!(perpIds || []).some(id => isOutsider(citizenById(S, id)))) return true;
-  const u = U(S); if (u.trialDay !== S.day) { u.trialDay = S.day; u.outsideTrials = 0; }
-  if (u.outsideTrials >= OUTSIDE_TRIALS_PER_DAY) return false;
-  u.outsideTrials++; return true;
-}
 
 // ---------------------------------------------------------------- execution (all limits in code)
 async function execute(ctx: Ctx, a: Citizen, plan, engine: string) {
