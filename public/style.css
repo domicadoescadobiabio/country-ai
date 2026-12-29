@@ -96,6 +96,14 @@ input, textarea { font: inherit; color: var(--text); }
 .badge.office { color: var(--gold); border-color: var(--gold-d); }
 .badge.ok { color: var(--green); border-color: #14532d; }
 .badge.bad { color: var(--red); border-color: #7f1d1d; }
+/* families and children (bayi-ai) */
+.kid-badge { display: inline-block; margin-left: 8px; vertical-align: 2px; padding: 1px 7px; border: 1px solid rgba(253, 230, 138, .55); border-radius: 999px; color: #fde68a; font: 600 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.fam-row { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.fam-row small { min-width: 64px; color: var(--muted); }
+.note-small { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+.kin-gone { color: var(--muted); font-style: italic; }
+/* made-up data on screen (a self-test on a public address): impossible to miss */
+.test-ribbon { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; padding: 8px 12px; text-align: center; background: repeating-linear-gradient(45deg, #facc15 0 14px, #1a1406 14px 28px); color: #fff; font: 800 13px var(--mono); letter-spacing: .06em; text-shadow: 0 1px 2px #000, 0 0 6px #000; pointer-events: none; }
 .badge.out { color: var(--pink); border-color: rgba(244, 114, 182, .5); text-transform: uppercase; letter-spacing: .04em; }
 .msg-time { color: var(--dim); font-family: var(--mono); font-size: 11px; }
 .msg-text { margin-top: 3px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: #d5dbe6; }

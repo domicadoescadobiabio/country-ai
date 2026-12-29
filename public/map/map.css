@@ -32,6 +32,12 @@ button, input { font: inherit; }
 .x-link { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--text); text-decoration: none; }
 .x-link:hover { border-color: var(--pink); }
 .x-link svg { display: block; }
+/* a family on a card (bayi-ai): each name opens that person */
+.info .kv.fam a.kin { color: var(--text); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+.info .kv.fam a.kin:hover { color: var(--pink); }
+.info .kv.fam .kin-gone { color: var(--muted); font-style: italic; font-weight: 500; }
+/* made-up data on screen (a self-test on a public address): impossible to miss */
+.test-ribbon { position: fixed; left: 0; right: 0; top: 0; z-index: 50; padding: 8px 12px; text-align: center; background: repeating-linear-gradient(45deg, #facc15 0 14px, #1a1406 14px 28px); color: #fff; font: 800 13px var(--mono); letter-spacing: .06em; text-shadow: 0 1px 2px #000, 0 0 6px #000; pointer-events: none; }
 .lbl .out-tag { display: inline-block; margin-right: 5px; padding: 0 5px; border: 1px solid rgba(244, 114, 182, .6); border-radius: 999px; color: #f472b6; font: 700 9px var(--mono); letter-spacing: .05em; text-transform: uppercase; vertical-align: 1px; }
 .info .out-badge { display: inline-block; margin: 2px 0 4px; padding: 1px 7px; border: 1px solid rgba(244, 114, 182, .5); border-radius: 999px; color: #f472b6; font: 600 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
 

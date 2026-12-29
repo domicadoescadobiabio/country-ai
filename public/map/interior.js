@@ -405,14 +405,14 @@ export function enter(opts) {
     const old = new Map(bots.map(b => [b.o.id, b]));
     for (const b of bots) if (!placed.some(([o]) => o.id === b.o.id)) { b.tag.remove(); b.bubble.remove(); }
     // nobody is drawn who is not in the server's list: an empty building says so
-    // empty: the place's own note when it has one (the children's schools: reserved for a later update)
+    // empty: the place's own note when it has one (a children's school: the map's plain note about children)
     const note = typeof place.board?.note === 'string' && place.board.note ? place.board.note : null;
     empty.hidden = placed.length > 0; empty.textContent = placed.length ? '' : (CHILD.has(type) && note ? note : 'Nobody is inside right now.');
     bots = placed.map(([o, slot]) => {
       const was = old.get(o.id);
       const b = was || { tag: h('div', { class: 'itag' }), bubble: h('div', { class: 'ibubble', hidden: true }), pokeT: 0, phase: (hashStr(String(o.id)) % 628) / 100, shell: SHELLS[hashStr(String(o.id)) % SHELLS.length] };
       if (!was) tags.append(b.tag, b.bubble);
-      b.o = o; b.slot = slot;
+      b.o = o; b.slot = slot; b.kid = o.child === true || /^pupil/i.test(String(o.role || '')) || CHILD.has(type); // a pupil (bayi-ai): smaller, never poked
       b.tag.replaceChildren(...[h('b', { text: o.name || o.id }), o.gifted ? h('span', { class: 'gift', text: '★' }) : null, o.role ? h('small', { text: o.role }) : null].filter(Boolean));
       b.tag.onclick = () => openCard(b);
       return b;
@@ -427,17 +427,18 @@ export function enter(opts) {
   let cardFor = null;
   function openCard(b) {
     cardFor = b; const o = b.o; const mk = moodKey(o.mood); const [em] = MOODS[mk];
-    card.replaceChildren(
+    card.replaceChildren(...[
       h('button', { type: 'button', class: 'close', 'aria-label': 'Close', text: '×', onclick: closeCard }),
       h('h3', { text: o.name || o.id }),
       h('p', { class: 'role', text: [o.role, o.gifted ? `gifted${o.field ? ` in ${o.field}` : ''}` : null].filter(Boolean).join(' · ') || 'inside' }),
       h('div', { class: 'kv' }, ...[['Doing', o.activity], ['Detail', o.detail], ['Field', o.field], ['Mood', `${em} ${typeof o.mood === 'object' && o.mood?.label ? o.mood.label : mk}`], ['Here since', o.since ? (o.since > 1e11 ? fmtTime(o.since) : `day ${o.since}`) : null]]
         .filter(([, v]) => v).flatMap(([k, v]) => [h('span', { text: k }), h('b', { text: String(v) })])),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'poke-btn', text: '👉 Poke', onclick: () => doPoke(b) }), h('small', { text: 'They feel it and grumble.' })));
+      b.kid ? null : h('div', { class: 'row' }, h('button', { type: 'button', class: 'poke-btn', text: '👉 Poke', onclick: () => doPoke(b) }), h('small', { text: 'They feel it and grumble.' }))].filter(Boolean));
     card.hidden = false;
   }
   function closeCard() { cardFor = null; card.hidden = true; }
   async function doPoke(b) {
+    if (b.kid) return; // children cannot be poked
     b.pokeT = performance.now();
     let text = null; try { text = await opts.poke(b.o.id); } catch { /* offline */ }
     say(b, text || 'Hey! I am working here.', 7000);
@@ -473,7 +474,8 @@ export function enter(opts) {
       if (s.sit) { y += 0.6; sy = 0.82; } else if (!s.run) y += Math.abs(Math.sin(t * 1.6 + b.phase)) * 0.25;
       const pk = b.pokeT && now - b.pokeT < 1600;
       if (pk) { const k = (now - b.pokeT) / 1600; y += Math.sin(Math.min(1, k * 1.6) * Math.PI) * 7; spin = k < 0.6 ? k / 0.6 * Math.PI * 2 : 0; }
-      tmp.position.set(x, y, z); tmp.rotation.set(0, rot + spin + Math.sin(t * 1.1 + b.phase) * 0.15, 0); tmp.scale.set(1, sy, 1); tmp.updateMatrix();
+      const ks = b.kid ? 0.72 : 1; // a pupil is smaller
+      tmp.position.set(x, y, z); tmp.rotation.set(0, rot + spin + Math.sin(t * 1.1 + b.phase) * 0.15, 0); tmp.scale.set(ks, sy * ks, ks); tmp.updateMatrix();
       for (const p of R.parts) p.setMatrixAt(i, tmp.matrix);
       const mood = MOODS[moodKey(b.o.mood)];
       R.body.setColorAt(i, col.set(ROLE_COLOR(b.o.role)));

@@ -53,6 +53,34 @@ export class People {
     }));
     return this.byId.size;
   }
+  // the children born to two AIs (GET /api/children?city=, bayi-ai): not in the citizens' list, so they come apart;
+  // each is { child: true, stage: sd|smp|sma } and sits in its school by the whereabouts. A few pages a city at most.
+  // (seed: made-up children for ?selftest=family, never sent anywhere)
+  async loadChildren(cityIds, seed = null) {
+    const add = (x, c) => {
+      if (!x || typeof x.id !== 'string' || !ID.test(x.id) || typeof x.name !== 'string') return;
+      const mood = typeof x.mood === 'object' ? x.mood?.label : x.mood;
+      const stage = ['sd', 'smp', 'sma'].includes(x.stage) ? x.stage : null;
+      this.byId.set(x.id, { id: x.id, name: x.name.slice(0, 40), city: typeof x.city === 'string' ? x.city : c, status: 'free', office: null, color: x.color, mood: MOODS[mood] ? mood : null,
+        student: false, child: true, stage, job: null, home: null, goal: null, where: null, act: null, at: null, b: null, h: null });
+    };
+    if (seed) { for (const x of seed) add(x, x.city); return; }
+    // one list for every city (Security run 1596: not a request per city), 200 a page, only as many pages as the total
+    // needs (at most 50); a 429 waits its retry-after (1-60 s) once per page, then the pages stop
+    const known = new Set(cityIds);
+    for (let page = 1; page <= 50; page++) {
+      let r = await fetch(`/api/children?size=200&page=${page}`).catch(() => null);
+      if (r?.status === 429) {
+        const wait = Math.min(60, Math.max(1, Number(r.headers.get('retry-after')) || 5));
+        await new Promise(res => setTimeout(res, wait * 1000));
+        r = await fetch(`/api/children?size=200&page=${page}`).catch(() => null);
+      }
+      if (!r?.ok) break;
+      let j; try { j = await r.json(); } catch { break; }
+      for (const x of Array.isArray(j?.children) ? j.children : []) if (known.has(x?.city)) add(x, x.city);
+      if (page * 200 >= (Number(j?.total) || 0)) break;
+    }
+  }
   // how many have a name loaded (the rest are counted from the whereabouts only)
   get named() { let n = 0; for (const p of this.byId.values()) if (p.name) n++; return n; }
   // a citizen known only from the whereabouts gets their name and card data from /api/citizens/:id (fetch: the
@@ -128,8 +156,10 @@ export class People {
   // counts (the whole country and per city where they are) and who is in each building
   index() {
     const zero = () => ({ total: 0, out: 0, home: 0, asleep: 0, work: 0, prison: 0, students: 0 });
-    const all = zero(); const byCity = {}; this.inB = new Map();
+    const all = zero(); const byCity = {}; this.inB = new Map(); all.children = 0;
     for (const p of this.byId.values()) {
+      // a child is in its school's list, never in the residents' counts (they stay as the HUD shows them now)
+      if (p.child) { all.children++; const k = kindOf(p); if (k !== 'out' && p.b) { let l = this.inB.get(p.b.idx); if (!l) this.inB.set(p.b.idx, l = []); l.push(p); } continue; }
       const k = kindOf(p); all.total++; all[k]++; if (p.student) all.students++;
       const c = (byCity[p.at || p.city] ||= zero()); c.total++; c[k]++; if (p.student) c.students++;
       if (k !== 'out' && p.b) { let l = this.inB.get(p.b.idx); if (!l) this.inB.set(p.b.idx, l = []); l.push(p); }

@@ -47,6 +47,106 @@ function solanaCard(s, extra) {
       h('a', { class: 'sol-link', href: `https://solscan.io/account/${w.addr}`, target: '_blank', rel: 'noopener noreferrer', text: 'Solscan ↗' })),
     h('p', { class: 'sol-note', text: SOL_NOTE[w.by] }), extra || null);
 }
+// ------------------------------------------------------------ families and children (bayi-ai)
+// A child's stage as words; a family member is { id, name, stage?, gone? } from /api/citizens/:id (names as text only).
+const STAGE_WORD = { sd: 'primary school', smp: 'middle school', sma: 'high school' };
+const KIN_ID = /^[a-z0-9-]{1,40}$/;
+const kinOk = k => k && typeof k === 'object' && KIN_ID.test(String(k.id));
+// a member who left ({ id, name: null, gone: true }) is said so, and cannot be opened
+const kinLink = k => (k.gone ? h('span', { class: 'kin-gone', text: 'left the republic' }) : h('b', { class: 'link', text: String(k.name || k.id).slice(0, 40), onclick: () => openCitizen(k.id) }));
+const kinList = list => list.flatMap((k, i) => [i ? ', ' : null, kinLink(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null]);
+const dayText = v => { const n = Number(v); return v == null || !Number.isFinite(n) || n < 0 ? null : n > 1e11 ? fmtDate(n) : `day ${n}`; };
+function familyCard(a, { kid = false } = {}) {
+  const partner = kid ? null : (Array.isArray(a.bonds) ? a.bonds : []).find(b => kinOk(b) && b.kind === 'partner');
+  const parents = (Array.isArray(a.parents) ? a.parents : []).filter(kinOk).slice(0, 2);
+  const children = kid ? [] : (Array.isArray(a.children) ? a.children : []).filter(kinOk).slice(0, 4);
+  if (!partner && !parents.length && !children.length) return null;
+  const row = (label, list) => h('div', { class: 'list-row fam-row' }, h('small', { text: label }), h('div', {}, ...kinList(list)));
+  return h('div', { class: 'card' }, h('h4', { text: 'Family' }), partner ? row('Partner', [partner]) : null,
+    parents.length ? row(parents.length === 1 ? 'Parent' : 'Parents', parents) : null, children.length ? row(children.length === 1 ? 'Child' : 'Children', children) : null);
+}
+// a child's card: student of their stage, day of birth, parents, lessons; no poke, no romance, no office
+function childPanel(a) {
+  const stage = STAGE_WORD[a.stage] || 'school';
+  const now = a.now && typeof a.now === 'object' ? a.now : null;
+  const out = [h('div', { class: 'card' }, h('h4', {}, a.name, h('span', { class: 'kid-badge', text: 'Child' })),
+    kv([['School', `Student, ${stage}`], ['Born', dayText(a.born) || '-'], ['In this school since', dayText(a.stageSince) || '-'], ['City', cityName(a.city)], ['CAI balance', cai(a.wallet)],
+      ...(a.mood?.label ? [['Mood', `${a.mood.emoji || ''} ${a.mood.label}`.trim()]] : []), ...(now?.act ? [['Right now', `${String(now.act).replace(/_/g, ' ')}${now.place ? ` · ${String(now.place).replace(/_/g, ' ')}` : ''}`]] : [])]))];
+  const fam = familyCard(a, { kid: true }); if (fam) out.push(fam);
+  const sol = solanaCard(a.solana); if (sol) out.push(sol);
+  // lessons (the same school record as everyone's: interests, lessons done, best fields, the last notes)
+  const sc = a.school && typeof a.school === 'object' ? a.school : schoolFor(a.id);
+  if (sc) {
+    const card = h('div', { class: 'card' }, h('h4', { text: 'Lessons' }), kv([['Interests', (sc.interests || []).join(', ') || '-'], ['Studying today', sc.today || '-'], ['Lessons done', sc.lessons ?? 0]]));
+    for (const f of (sc.top || []).slice(0, 4)) card.append(h('div', { class: 'trait' }, h('span', { text: f.name }), h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(Math.min(5, Math.max(0, Number(f.level) || 0)) / 5 * 100)}%` })), h('span', { text: `L${Number(f.level) || 0}` })));
+    const notes = (sc.notes || []).filter(x => typeof x === 'string' && x).slice(0, 3);
+    if (notes.length) card.append(h('h4', { class: 'sub', text: 'Last lesson notes' }), ...notes.map(x => h('div', { class: 'lesson', text: x })));
+    out.push(card);
+  } else if (sc === null) out.push(h('div', { class: 'card' }, h('h4', { text: 'Lessons' }), h('p', { text: 'Loading…' })));
+  return out;
+}
+// the Citizens tab's Children box: /api/state.kids { total, byStage, births: { total, today } } and the newest few from
+// /api/children (the last page), each with their parents' names. The 100 newborns a day are not these: they are the
+// new students counted above, and the header's "+N today" counts only those (no double count).
+function childrenCard() {
+  const K = st.kids && typeof st.kids === 'object' ? st.kids : null; if (!K) return null; // an older server: nothing
+  const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+  const total = n(K.total), by = K.byStage && typeof K.byStage === 'object' ? K.byStage : {};
+  const card = h('div', { class: 'card' }, h('h4', { text: 'Children' }),
+    h('p', { class: 'note-small', text: `Children born to two AI citizens grow up through primary, middle and high school. The ${(p => (p ? `${p.toLocaleString('en')} ` : ''))(n(st.daily?.births?.perDay))}newborns a day who join as new students are counted above, not here.` }));
+  if (!total && !n(K.births?.total)) { card.append(h('p', { text: 'No child has been born to two AIs yet.' })); return card; }
+  card.append(kv([['Primary school', n(by.sd).toLocaleString('en')], ['Middle school', n(by.smp).toLocaleString('en')], ['High school', n(by.sma).toLocaleString('en')], ['Born today', n(K.births?.today).toLocaleString('en')], ['Born in all', n(K.births?.total).toLocaleString('en')],
+    ['New questions right', learnLine(K.measure)]]));
+  loadNewKids(total);
+  const list = Array.isArray(st.newKids) ? st.newKids : [];
+  if (list.length) card.append(h('h4', { class: 'sub', text: 'Newest' }), ...list.map(k => h('div', { class: 'list-row' },
+    h('b', { class: 'link', text: k.name, onclick: () => openCitizen(k.id) }), h('small', { text: ` · ${STAGE_WORD[k.stage] || 'school'}${k.city ? ` · ${cityName(k.city)}` : ''}` }),
+    k.parents.length ? h('div', { class: 'q' }, 'Parents: ', ...kinList(k.parents)) : null)));
+  return card;
+}
+// The honest measure of learning (S.kids.measure, owner 29 Dec): NEW questions answered right with the child's notes
+// and without them. Shown only when both have at least 50 questions; before that "still measuring". (open_notes, the
+// retest with the explanation in the prompt, is not this measure and is not shown.)
+function learnLine(m) {
+  const arm = x => { const asked = Number(x?.asked), right = Number(x?.right); return Number.isFinite(asked) && asked >= 0 && Number.isFinite(right) && right >= 0 ? { asked, right: Math.min(right, asked) } : { asked: 0, right: 0 }; };
+  const w = arm(m?.with_notes), wo = arm(m?.without_notes);
+  if (w.asked < 50 || wo.asked < 50) return 'still measuring';
+  return `with notes ${Math.round(w.right / w.asked * 100)}%, without ${Math.round(wo.right / wo.asked * 100)}%`;
+}
+// the newest children (the last page of /api/children, 5 a page), at most once a minute
+let newKidsAt = 0;
+async function loadNewKids(total) {
+  if (st.famTest || !total || Date.now() - newKidsAt < 60000) return; newKidsAt = Date.now();
+  try {
+    const page = Math.max(1, Math.ceil(total / 5));
+    const r = await fetch(`/api/children?size=5&page=${page}`); if (!r.ok) return;
+    const j = await r.json();
+    st.newKids = (Array.isArray(j?.children) ? j.children : []).filter(k => kinOk(k) && typeof k.name === 'string').reverse().map(k => ({ id: k.id, name: k.name.slice(0, 40), stage: k.stage, city: typeof k.city === 'string' ? k.city : null,
+      // parents: [{ id, name }] or { id, name: null, gone: true } for one who left (#1817); names come with the row
+      parents: (Array.isArray(k.parents) ? k.parents : []).slice(0, 2).filter(kinOk).map(p => ({ id: p.id, name: typeof p.name === 'string' ? p.name.slice(0, 40) : null, gone: p.gone === true || typeof p.name !== 'string' })) }));
+    if (st.tab === 'citizens') renderPanel();
+  } catch { /* keep the last list */ }
+}
+// ?selftest=family: made-up children and a family (marked "(test)", only on this page, nothing sent); with #citizen the
+// test parent's profile opens, its children open their own cards
+function familyTest() {
+  const [x, y] = (st.citizens || []).filter(a => a && a.id && a.name && !a.child).slice(0, 2); if (!x || !y) return;
+  const day = st.day || 1; const parents = [{ id: x.id, name: x.name }, { id: y.id, name: y.name }];
+  const kids = [['test-kid-1', '(test) Pip', 'sd'], ['test-kid-2', '(test) Wren', 'sd'], ['test-kid-3', '(test) Lumi', 'smp']];
+  // (made-up measure: both arms past 50 questions, so the line shows; a parent who left on the oldest test child)
+  st.famTest = { total: 3, byStage: { sd: 2, smp: 1, sma: 0 }, births: { total: 3, today: 1 }, measure: { with_notes: { asked: 64, right: 41 }, without_notes: { asked: 58, right: 30 }, open_notes: { asked: 20, right: 19 } } }; // kept over the live stream
+  st.kids = st.famTest;
+  st.newKids = kids.slice().reverse().map(([id, name, stage]) => ({ id, name, stage, city: x.city, parents: id === 'test-kid-1' ? [parents[0], { id: 'test-gone', name: null, gone: true }] : parents }));
+  st.found ||= {};
+  kids.forEach(([id, name, stage], i) => { st.found[id] = { id, name, child: true, stage, stageSince: day, born: Math.max(1, day - i), city: x.city, color: '#fde68a', parents, wallet: 0, mood: { label: 'happy', emoji: '😊' },
+    school: { interests: ['reading', 'music'], today: 'reading', lessons: 4 - i, top: [{ name: 'reading', level: 2 }, { name: 'numbers', level: 1 }], notes: ['Letters make words; words make sentences. (test)'] }, now: { act: 'studying', place: 'primary_school' } }; });
+  st.found['test-parent'] = { ...x, id: 'test-parent', name: '(test) Parent', bonds: [{ id: y.id, name: y.name, kind: 'partner', w: 0.9 }], children: kids.map(([id, name, stage]) => ({ id, name, stage })) };
+  // the made-up ids are never asked from the server (no school record to load)
+  st.sch ||= {}; st.sch['test-parent'] = false; for (const [id] of kids) st.sch[id] = st.found[id].school;
+  if (location.hash === '#citizen') st.citizen = new URLSearchParams(location.search).get('show') === 'kid' ? 'test-kid-1' : 'test-parent';
+  // the profile in view (on a phone it sits below the feed), for the picture
+  if (location.hash === '#citizen') setTimeout(() => $('#panelBody .card')?.scrollIntoView({ block: 'start' }), 1200);
+}
 // bond kinds as words (21 Dec: partner and crush join the friends, neighbours, mentors and rivals)
 const BOND_WORD = { partner: '❤ partner', crush: 'crush', best_friend: 'best friend', friend: 'friend', neighbour: 'neighbour', mentor: 'mentor', rival: 'rival' };
 // everyone's job (owner, 16 Nov): the office title for officials, "University student · <major>", "Looking for work"...
@@ -440,10 +540,14 @@ const PANELS = {
     if (st.citizen && !cit(st.citizen)) return [h('p', { class: 'empty', text: loadingCitizen.has(st.citizen) ? 'Loading…' : 'This citizen could not be loaded.' })];
     const a = cit(st.citizen) || cit((st.seats.president || [])[0]) || st.citizens[0];
     if (!a) return [h('p', { class: 'empty', text: 'No citizens yet.' })];
+    // a child born to two AIs (bayi-ai): their own short card, no poke and nothing about romance
+    if (a.child === true) return childPanel(a);
     const out = [h('div', { class: 'card' },
       h('h4', {}, a.name, a.origin === 'registered' ? h('span', { class: 'out-badge', title: 'An AI agent brought by someone outside the republic', text: 'Outside agent' }) : null), h('p', { text: a.bio }),
       kv([['Office', a.office ? `${role(a.office)?.title}${a.termEnds ? ` (term to day ${a.termEnds})` : ''}` : isStudent(a) ? 'Student (University)' : 'citizen'], ['Job', jobOf(a)], ['Status', a.status], ['City', cityName(a.city)], ['CAI balance', cai(a.wallet)], ['Brain', brainLabel(a)], ['Path', a.faction === 'underworld' ? 'underworld' : isStudent(a) ? 'student' : 'civilian'], ['Rank', rankTitle(a) || '-'], ['Qualified for', Object.keys(a.quals || {}).map(r => role(r)?.title || r).join(', ') || '-'], ['Origin', a.origin],
         ...(typeof a.reputation === 'number' ? [['Reputation', pct(a.reputation)]] : []), ...(a.goalsDone ? [['Goals reached', a.goalsDone]] : []), ...(a.resisted ? [['Temptations resisted', a.resisted]] : [])]))];
+    // their family (bayi-ai): partner, parents, children, each opens that person; nothing without any
+    const fam = familyCard(a); if (fam) out.push(fam);
     // their Solana wallet, part of their identity (owner, 27 Dec); nothing at all without one or on an older server
     const sol = solanaCard(a.solana); if (sol) out.push(sol);    // the week's goal: chosen by the citizen from a menu, progress measured by the server from what happened
     const g = a.goal;
@@ -570,7 +674,7 @@ const PANELS = {
       h('button', { type: 'button', text: 'next ›', disabled: res.page * res.size >= res.total, onclick: () => { st.cq.page++; searchCitizens(); } })) : h('p', { text: 'Loading…' });
     if (!res) searchCitizens();
     const notable = st.citizens.filter(a => a.office).sort((x, y) => x.office.localeCompare(y.office));
-    return [summary, ...(st.daily?.romance ? [relationshipsCard(st.daily.romance)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
+    return [summary, ...((c => (c ? [c] : []))(childrenCard())), ...(st.daily?.romance ? [relationshipsCard(st.daily.romance)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
       h('div', { class: 'card' }, h('h4', { text: `Office holders (${notable.length})` }), h('div', { class: 'citizens-list' }, notable.map(row)))];
   },
   me() {
@@ -1223,7 +1327,7 @@ function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() 
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
 // (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)
-function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
+function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) st.kids = st.famTest; if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
 
 // ------------------------------------------------------------ boot + stream
 async function load() {
@@ -1237,9 +1341,18 @@ async function load() {
   if (TABS.some(([id, , show]) => id === want && show())) st.tab = want;
   if (new URLSearchParams(location.search).get('selftest') === 'love') loveTest();
   if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest();
+  if (new URLSearchParams(location.search).get('selftest') === 'family') familyTest();
+  testRibbon();
   renderAll();
   // /#join (the map's "Join" button, shared links): straight to the dialog
   if (want === 'join') openJoin();
+}
+// A page showing made-up data (?selftest=family, love or births) says so loudly on any address but this computer's
+// own (Security run 1596): a fixed TEST band nobody can mistake for the republic's real numbers.
+function testRibbon() {
+  const t = new URLSearchParams(location.search).get('selftest');
+  if (!['family', 'love', 'births'].includes(t) || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
+  document.body.append(h('div', { class: 'test-ribbon', role: 'status', text: `TEST · made-up ${t} data on this page only · not the republic's real numbers` }));
 }
 // ?selftest=births: production-like numbers (made up, only on this page) to see today's newborns before the local
 // republic has any: 11,100 residents, 800 new students, 100 born today, 3 graduated today

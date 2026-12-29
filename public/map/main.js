@@ -8,7 +8,7 @@ import { OutputPass } from '../vendor/three/OutputPass.js';
 import { generateCountry, hash, PITCH } from './gen.js?v=2';
 import { buildWorld, buildLife, pick, night, clock, buildCoverage, COVERAGE } from './world.js?v=2';
 import { Agents, moodOf } from './agents.js?v=2';
-import { People, HOUSING, kindOf } from './people.js?v=2';
+import { People, HOUSING, kindOf } from './people.js?v=4';
 import { Scenes, SCENE_COLOR } from './scenes.js';
 import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR, bondOrder } from './catalog.js?v=2';
 import { setClock, fmtTime, hourOf, clockDetail } from '../clock.js'; // every time on the map is the republic's (ET)
@@ -281,7 +281,11 @@ function showBuilding(b) {
 // A home cannot be entered, but it says who lives there and what they are doing; any other building lists who is
 // inside now. 50 names a page, a name filter, rendered only when the card opens.
 const CHILD_SCHOOLS = new Set(['primary_school', 'middle_school', 'high_school']);
-const CHILD_NOTE = "Reserved for the republic's children (coming in a later update).";
+// children born to two AIs (bayi-ai): their stage as words, and the school's note while it is empty
+const STAGE_WORD = { sd: 'primary school', smp: 'middle school', sma: 'high school' };
+const kidsTotal = () => { const n = Number(st.state?.kids?.total); return Number.isFinite(n) && n > 0 ? n : (people?.counts?.children || 0); };
+const childNote = () => (kidsTotal() ? 'No children in this school right now.' : 'No child has been born to two AIs yet.');
+const isKid = x => !!x && (x.child === true);
 const statusOf = p => {
   const k = kindOf(p); const home = p.h?.address || p.h?.b?.name || 'their home';
   if (k === 'asleep') return `Asleep at home in ${home}`;
@@ -295,11 +299,11 @@ const statusOf = p => {
 const shortStatus = (p, b) => { const k = kindOf(p); return k === 'asleep' ? 'asleep' : k === 'home' ? 'at home' : k === 'out' ? 'outside' : p.b === b ? (p.act ? actLabel(p.act) : 'here') : `out at ${p.b?.name || p.where}`; };
 // the title of a person's office (officials), for their job line
 const personOffice = p => (p?.office ? roleTitle(p.office) : null);
-const jobText = p => jobLine(p, personOffice(p)) || 'Citizen';
+const jobText = p => (isKid(p) ? `Student, ${STAGE_WORD[p.stage] || 'school'}` : jobLine(p, personOffice(p)) || 'Citizen');
 function peopleSection(b) {
   const box = h('div', { class: 'people' });
-  // the schools for children stand empty: every citizen is an adult for now
-  if (CHILD_SCHOOLS.has(b.type)) { box.append(h('h4', { text: 'Inside now: 0' }), h('p', { class: 'note', text: CHILD_NOTE })); return box; }
+  // a children's school: the real children the whereabouts put here, or empty (as before) while there are none
+  if (CHILD_SCHOOLS.has(b.type) && !(people?.inB.get(b.idx) || []).length) { box.append(h('h4', { text: 'Inside now: 0' }), h('p', { class: 'note', text: childNote() })); return box; }
   const housing = HOUSING.has(b.type) || b.type === 'police_housing' || b.type === 'military_housing';
   const list = housing ? people.residents(b) : (people.inB.get(b.idx) || []).slice();
   const ORDER = { asleep: 0, home: 1, work: 2, prison: 2, out: 3 };
@@ -338,6 +342,7 @@ async function goPerson(p) {
   if (!a) {
     a = agents.ensure(p.id, p.name, p.at || p.city); if (!a) { mapToast('The map is full right now'); return; }
     a.ghost = true; // a stand-in at the building, removed when the card closes
+    if (p.child) { a.child = true; a.scale = 0.68; } // a child's robot is smaller
   }
   const at = kindOf(p) === 'home' || kindOf(p) === 'asleep' ? (p.h || b) : b;
   a.x = at.x; a.z = at.z; a.state = 'stay'; a.dest = b; a.wait = 1e9; a.act = p.act || kindOf(p); if (p.mood) a.mood = p.mood;
@@ -364,8 +369,12 @@ async function loadPeople() {
   const nq = new URLSearchParams(location.search); const nm = nq.get('names');
   try { await people.load(ids, { firstPageOnly: nm === 'first' || (mobile && nm !== 'all'), size: nq.get('namepage') || 2000 }); } catch { /* keep what came */ }
   if (!people.byId.size) { people = null; return false; }
+  // the children born to two AIs (bayi-ai), apart from the citizens; ?selftest=family: made-up ones, only on this page
+  const famTest = nq.get('selftest') === 'family';
+  try { await people.loadChildren(ids, famTest ? familySeed() : null); } catch { /* none, or an older server */ }
   let ok = 0;
   for (const c of ids) { try { const v = await whereabouts(c); if (v) { people.apply(c, v); ok++; } } catch { /* this city stays an estimate */ } }
+  if (famTest) for (const p of people.byId.values()) if (p.child && p.id.startsWith('test-kid')) { p.where = { sd: 'primary_school', smp: 'middle_school', sma: 'high_school' }[p.stage]; p.act = 'studying'; p.at = p.city; p.seen = true; p.b = people.placeOf(p); }
   people.estimate(night0()); people.real = ok > 0; people.index();
   syncRobots(); renderPeopleHud(); cityButtons(); refreshOpenCard();
   // one city every 60 s, in turn, while the page is visible (and never inside a 429 wait)
@@ -403,7 +412,8 @@ function syncRobots(moved = []) {
   const movedFrom = new Map(moved.map(p => [p.id, p.from]));
   for (const [p] of want) {
     if (agents.list.length >= ROBOT_CAP) break;
-    const a = agents.add({ id: p.id, name: p.name, city: p.at || p.city, home: people.homeOf(p)?.b, x: 0, z: 0, state: 'stay', wait: Math.random() * 4, act: p.act || 'talk', color: ACT_COLOR.talk, scale: 1, mood: p.mood || undefined, street: true, person: true });
+    // a child's robot is smaller (bayi-ai)
+    const a = agents.add({ id: p.id, name: p.name, city: p.at || p.city, home: people.homeOf(p)?.b, x: 0, z: 0, state: 'stay', wait: Math.random() * 4, act: p.act || 'talk', color: ACT_COLOR.talk, scale: p.child ? 0.68 : 1, mood: p.mood || undefined, street: true, person: true, child: !!p.child });
     if (!a) break;
     const from = movedFrom.get(p.id) || people.homeOf(p); if (from) { a.x = from.x; a.z = from.z; }
   }
@@ -519,6 +529,14 @@ async function placeFor(type, b) {
         const q = o && typeof o.id === 'string' ? [people?.byId.get(o.id), citizen(o.id)].find(x => x?.job) : null; if (!q) continue;
         if (!o.role || o.role === 'Citizen' || o.role === q.job.title) o.role = jobText(q);
       }
+      // a children's school (bayi-ai, #1814): the server lists the pupils (role 'pupil'); each is a child (smaller, no
+      // poke) with its stage in words, and an empty school says so plainly
+      if (p && CHILD_SCHOOLS.has(type)) {
+        const stageWord = STAGE_WORD[{ primary_school: 'sd', middle_school: 'smp', high_school: 'sma' }[type]];
+        for (const o of Array.isArray(p.occupants) ? p.occupants : []) if (o && o.role === 'pupil') { o.child = true; o.role = `Pupil, ${stageWord}`; }
+        if (p.board && typeof p.board === 'object' && p.board.night === false) { p.board = { ...p.board }; delete p.board.night; } // the board never says "night: false"
+        if (!(p.occupants || []).length) p.board = { ...(p.board || {}), note: childNote() };
+      }
       const empty = !(p.occupants || []).length && !p.more && !p.count && Object.keys(p.board || {}).every(k => k === 'note');
       if (!empty || Number.isFinite(p.count)) return p; // a counted building is the truth even when nobody is in it
     }
@@ -596,7 +614,7 @@ function localPlace(type, b) {
       const pf = s.cabinet?.portfolios?.finance; if (pf) add(pf, 'Minister of Finance', 'checks the treasury');
       const p = s.policy || {}; Object.assign(board, { treasury: Math.round(s.treasury || 0), taxRate: `${Math.round((p.taxRate || 0) * 100)}%`, ubi: p.ubi, wage: p.wage, ubiPaid: Math.round(s.econ?.ubiPaid || 0) }); break;
     }
-    case 'primary_school': case 'middle_school': case 'high_school': board.note = CHILD_NOTE; break; // empty until there are children
+    case 'primary_school': case 'middle_school': case 'high_school': board.note = childNote(); break; // (an older server: the pupils come from /api/place)
     case 'university': case 'library': {
       const sc = s.school || {};
       for (const f of sc.gifted?.byField || []) if (f.top?.id) add(f.top.id, 'Top student', `studies ${f.name}`, { field: f.name, gifted: true });
@@ -619,7 +637,7 @@ async function enterBuilding(b, push = true) {
   if (entering || inside || !INSIDE.has(b.type)) return; entering = true;
   const box = $('#enter'); $('#enterTitle').textContent = `Entering ${b.name}`; box.hidden = false; enterStep(8, 'Opening the doors…');
   try {
-    insideMod ||= await import('./interior.js?v=8'); enterStep(40, 'Reading who is inside…');
+    insideMod ||= await import('./interior.js?v=10'); enterStep(40, 'Reading who is inside…');
     const place = await placeFor(b.type, b); enterStep(75, 'Furnishing the room…');
     await new Promise(r => setTimeout(r, 30));
     renderer.setAnimationLoop(null); controls.enabled = false; // the map pauses where it is (and ignores drags)
@@ -683,7 +701,27 @@ function avatar(a, big) {
 // When nothing has come from the server yet (or it is busy), the robot still reacts: a short local grumble.
 const LOCAL_GRUMBLES = ['Hey! Who did that?!', 'Ouch. Rude, giant.', 'I felt that, you know.', 'Beep… stop poking me!', 'I am trying to have a day here.', 'Not now, I am thinking.', 'Again?! Seriously?', 'My visor is fogging up. Thanks.'];
 const pokeCool = new Map();
+// a child's day of birth: a republic day number, or a timestamp
+const bornText = v => { const n = Number(v); return v == null || !Number.isFinite(n) || n < 0 ? null : n > 1e11 ? new Date(n).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : `day ${n}`; };
+// a family on a card (bayi-ai): partner (from the bonds), parents and children of the record; each opens that person
+function openKin(id) {
+  const o = agents.byId.get(id); if (o && (o.vs > 0 || o.state === 'walk')) { flyTo(o.x, o.z, 260, 900); showAgent(o); return; }
+  const p = people?.byId.get(id); if (p) goPerson(p); else mapToast('Not on the map right now');
+}
+function familyBlock(rec, kid) {
+  if (!rec || typeof rec !== 'object') return null;
+  const ok = k => k && typeof k === 'object' && /^[a-z0-9-]{1,40}$/.test(String(k.id));
+  const partner = kid ? null : (Array.isArray(rec.bonds) ? rec.bonds : []).find(b => ok(b) && b.kind === 'partner');
+  const parents = (Array.isArray(rec.parents) ? rec.parents : []).filter(ok).slice(0, 2);
+  const kids = kid ? [] : (Array.isArray(rec.children) ? rec.children : []).filter(ok).slice(0, 4);
+  if (!partner && !parents.length && !kids.length) return null;
+  const link = k => (k.gone ? h('span', { class: 'kin-gone', text: 'left the republic' }) : h('a', { class: 'kin', href: '#', onclick: e => { e.preventDefault(); openKin(k.id); }, text: String(k.name || pretty(k.id)).slice(0, 40) }));
+  const row = (label, list) => [h('span', { text: label }), h('b', {}, ...list.flatMap((k, i) => [i ? ', ' : null, link(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null]))];
+  return [h('h4', { text: 'Family' }), h('div', { class: 'kv fam' }, ...(partner ? row('Partner', [partner]) : []), ...(parents.length ? row(parents.length === 1 ? 'Parent' : 'Parents', parents) : []), ...(kids.length ? row(kids.length === 1 ? 'Child' : 'Children', kids) : []))];
+}
 async function pokeAgent(a) {
+  // children cannot be poked (bayi-ai, F8)
+  if (a?.child === true || isKid(recs.get(a?.id)) || isKid(people?.byId.get(a?.id))) return;
   const now = performance.now();
   if (pokeCool.get(a.id) > now) return; pokeCool.set(a.id, now + 1200);
   agents.poke(a, now);
@@ -797,7 +835,9 @@ function showAgent(a, keepBonds) {
   const pp0 = people?.byId.get(a.id); const jsrc = isReal(a) ? [rec, citizen(a.id), pp0].find(x => x?.job) || rec || citizen(a.id) || pp0 : null;
   const officeT = a.seat ? roleTitle(a.seat) : personOffice(jsrc);
   const job = jsrc ? jobLine(jsrc, officeT) || (occ === 'student' ? 'University student' : null) : null;
-  const role = a.name ? (job || officeT || (occ === 'student' ? 'University student' : 'Citizen')) : a.seat ? roleTitle(a.seat) : a.scene ? 'At an institution' : 'Passer-by';
+  // a child (bayi-ai): a pupil of their stage's school; no poke and nothing about romance on their card
+  const kid = isReal(a) && (a.child === true || isKid(rec) || isKid(pp0)); const kidStage = rec?.stage || pp0?.stage;
+  const role = kid ? `Student, ${STAGE_WORD[kidStage] || 'school'}` : a.name ? (job || officeT || (occ === 'student' ? 'University student' : 'Citizen')) : a.seat ? roleTitle(a.seat) : a.scene ? 'At an institution' : 'Passer-by';
   body.append(h('div', { class: 'who' }, avatar(a, true), h('div', {},
     h('span', { class: 'cat', color: a.color }, h('i'), role), h('h2', { text: a.name || (a.scene ? 'A sample figure' : 'A citizen') }),
     // an AI agent brought by someone outside (origin 'registered', owner 27 Dec): said plainly, small
@@ -808,11 +848,14 @@ function showAgent(a, keepBonds) {
   // where the whereabouts put them, for someone who is not out walking: "At home in …", "Inside …"
   const pp = people?.byId.get(a.id);
   if (pp && !a.scene && a.state !== 'walk' && !a.street) { const s = statusOf(pp); if (s) rows.splice(1, 1, ['Now', s]); }
-  if (job) rows.splice(1, 0, ['Job', job]);
-  const pk = rec?.pokes?.n ?? a.pokesToday; if (pk) rows.push(['Poked today', `${pk}×`]);
+  if (job && !kid) rows.splice(1, 0, ['Job', job]);
+  if (kid) { const bt = bornText(rec?.born); if (bt) rows.splice(1, 0, ['Born', bt]); }
+  const pk = kid ? 0 : rec?.pokes?.n ?? a.pokesToday; if (pk) rows.push(['Poked today', `${pk}×`]);
   const info = isReal(a) ? (rec || citizen(a.id)) : null; // goal and reputation from the citizen record
   if (typeof info?.reputation === 'number') rows.push(['Reputation', `${Math.round(info.reputation * 100)}%`]);
   body.append(h('div', { class: 'kv' }, rows.flatMap(([k, v]) => [h('span', { text: k }), h('b', { text: v })])));
+  // their family (bayi-ai): partner, parents, children, each opens their card
+  const fam = isReal(a) ? familyBlock(rec, kid) : null; if (fam) body.append(...fam);
   // their Solana wallet, small (owner, 27 Dec): from the record this card already reads, never a request of its own;
   // the address checked as base58 first, always labelled as run by the project
   const solA = rec?.solana && typeof rec.solana === 'object' ? String(rec.solana.address || '') : '';
@@ -855,9 +898,9 @@ function showAgent(a, keepBonds) {
     h('p', { class: 'quote', text: `${asp.text}${Number(asp.need) ? ` (${Number(asp.supporters) || 0} of ${Number(asp.need)} supporters, ${String(asp.status || '').replace(/_/g, ' ')})` : ''}` }));
   const idea = (Array.isArray(rec?.ideas) ? rec.ideas : []).filter(x => x?.title).at(-1);
   if (idea) body.append(h('h4', { text: `Latest idea${idea.day != null ? ` · day ${idea.day}` : ''}` }), h('p', { class: 'quote', text: `${idea.title}${idea.status && idea.status !== 'unknown' ? ` (${String(idea.status).replace(/_/g, ' ')})` : ''}` }));
-  body.append(h('div', { class: 'poke' }, h('button', { type: 'button', class: 'poke-btn', onclick: () => pokeAgent(a) }, '👉 Poke'),
+  if (!kid) body.append(h('div', { class: 'poke' }, h('button', { type: 'button', class: 'poke-btn', onclick: () => pokeAgent(a) }, '👉 Poke'),
     h('small', { text: 'You can only poke. They feel it and grumble, and that is all a human can do here.' })));
-  if (isReal(a)) {
+  if (isReal(a) && !kid) {
     const bonds = Array.isArray(rec?.bonds) ? rec.bonds : null;
     body.append(h('h4', { text: 'Feelings for others' }));
     if (!bonds) body.append(h('p', { class: 'note', text: rec === undefined || rec === null ? 'Reading their heart…' : 'No close bonds yet.' }));
@@ -986,6 +1029,27 @@ function routesTest() {
     follow();
   }
   return out.textContent;
+}
+// ?selftest=family[&show=kid|parent]: made-up children (marked "(test)", only on this page, nothing sent) in the
+// schools of the first city, to see a school's list, a child's card (no poke, no romance) and a parent's Family row.
+// Without show: the primary school's card with its pupils.
+function familySeed() {
+  const named = [...people.byId.values()].filter(p => p.name && !p.child).slice(0, 2); if (named.length < 2) return [];
+  const [x, y] = named; const city = x.city;
+  st.famTest = { x, y, kids: [['test-kid-1', '(test) Pip', 'sd'], ['test-kid-2', '(test) Wren', 'sd'], ['test-kid-3', '(test) Lumi', 'smp']] };
+  return st.famTest.kids.map(([id, name, stage]) => ({ id, name, stage, city, color: '#fde68a', mood: 'happy' }));
+}
+async function familyTest(tries = 0) {
+  const T = st.famTest; const kid = people?.byId.get('test-kid-1');
+  if (!T || !kid?.b) { if (tries < 30) setTimeout(() => familyTest(tries + 1), 500); return; }
+  const parents = [{ id: T.x.id, name: T.x.name }, { id: T.y.id, name: T.y.name }];
+  for (const [id, name, stage] of T.kids) recs.set(id, { id, name, child: true, stage, born: 3, stageSince: 3, city: kid.city, parents: id === 'test-kid-1' ? [parents[0], { id: 'test-gone', name: null, gone: true }] : parents, mood: { label: 'happy', why: 'learning to read (test)' }, wallet: 0 });
+  const px = (await fetchCitizen(T.x.id)) || { id: T.x.id, name: T.x.name };
+  recs.set(T.x.id, { ...px, bonds: [{ id: T.y.id, name: T.y.name, kind: 'partner', w: 0.9, mood: 'loved' }], children: T.kids.map(([id, name, stage]) => ({ id, name, stage })) });
+  const show = new URLSearchParams(location.search).get('show');
+  if (show === 'kid') { await goPerson(kid); return; }
+  if (show === 'parent') { await goPerson(people.byId.get(T.x.id) || T.x); return; }
+  flyTo(kid.b.x, kid.b.z, 300, 600); st.selected = kid.b; showBuilding(kid.b);
 }
 // ?selftest=love: one citizen's card with a partner (listed last, to see it come first), a friend and a crush, made up
 // and marked as a test; their arcs show the partner's warm pink and the crush's softer one
@@ -1364,8 +1428,11 @@ async function boot() {
   const inType = qs.get('in');
   if (inType && INSIDE.has(inType)) {
     const ic = Object.hasOwn(data.cities, qs.get('city') || '') ? qs.get('city') : null; const pf = qs.get('portfolio');
+    // (a children's school: the server fills the first building of its type in the city first, 30 a building, so the
+    // link opens that one: byType's order is the server's key order, see placeKey)
+    const first = CHILD_SCHOOLS.has(inType) ? (data.cities[ic || Object.keys(data.cities)[0]]?.byType?.[inType] || [])[0] : null;
     const pool = data.buildings.filter(x => x.type === inType && (!ic || x.city === ic));
-    const ib = pool.find(x => !pf || x.extra?.portfolio === pf) || pool[0];
+    const ib = first || pool.find(x => !pf || x.extra?.portfolio === pf) || pool[0];
     if (ib) { controls.target.set(ib.x, 0, ib.z); camera.position.set(ib.x + 160, 190, ib.z + 200); setTimeout(() => enterBuilding(ib, false), 50); }
   }
   if (qs.get('selftest') === 'interior') setTimeout(selfTest, 100);
@@ -1375,6 +1442,10 @@ async function boot() {
   if (qs.get('selftest') === 'places') placesTest();
   if (qs.get('selftest') === 'routes') setTimeout(routesTest, 1500); // after the robots have started walking
   if (qs.get('selftest') === 'love') setTimeout(loveTest, 1500);
+  if (qs.get('selftest') === 'family') setTimeout(familyTest, 1500);
+  // made-up data on screen (family, love, births) says so loudly on any address but this computer's (Security run 1596)
+  if (['family', 'love', 'births'].includes(qs.get('selftest')) && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
+    document.body.append(h('div', { class: 'test-ribbon', role: 'status', text: `TEST · made-up ${qs.get('selftest')} data on this page only · not the republic's real numbers` }));
   $('#lyShadows').checked = false; setShadows(false);
   $('#lyShadows').addEventListener('change', e => setShadows(e.target.checked));
   $('#lyAgents').addEventListener('change', e => { agents.visible = e.target.checked; });
