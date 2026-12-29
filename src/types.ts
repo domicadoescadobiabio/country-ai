@@ -274,7 +274,7 @@ export interface State {
   secrets?: { draw: string };
   /** kreatif (contract): what citizens make themselves (src/makers.ts, the People box); at most 300 records, made and
    *  gathering are never dropped. Public through GET /api/makers (made, gathering) and profiles (founded, joined) */
-  makers?: { seq: number; list: Maker[]; stats: { ideas: number; self: number; city: number; merged: number; made: number; joined: number; lapsed: number; closed: number; offered: number }; recent: string[];
+  makers?: { seq: number; list: Maker[]; stats: { ideas: number; self: number; city: number; merged: number; made: number; joined: number; visits?: number; lapsed: number; closed: number; offered: number }; recent: string[];
     /** private (Rakyat #1903, #1937): the topics' counts and today's counters (byCity, outside, byOwner); never published */
     topics?: any; today?: any };
   /** the border for outside agents (src/registry.mjs, server.mjs). PRIVATE except open (config.outside): the salt, the

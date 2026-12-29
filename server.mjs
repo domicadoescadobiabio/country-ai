@@ -101,7 +101,7 @@ const CHANNELS = BASE_CHANNELS.concat(INSTITUTIONS.flatMap(i => i.channels || []
 // ---------------------------------------------------------------- state
 // kreatif (contract): S.makers = { seq, list: [made-N records, at most 300], stats, recent: [keywords] }; empty for a
 // state saved before it existed. Kept by the People box (src/makers.ts); the server only stores and shows it.
-function freshMakers() { return { seq: 0, list: [], stats: { ideas: 0, self: 0, city: 0, merged: 0, made: 0, joined: 0, lapsed: 0, closed: 0, offered: 0 }, recent: [] }; }
+function freshMakers() { return { seq: 0, list: [], stats: { ideas: 0, self: 0, city: 0, merged: 0, made: 0, joined: 0, visits: 0, lapsed: 0, closed: 0, offered: 0 }, recent: [] }; }
 function freshState() {
   const s = {
     v: 1, tick: 0, day: 1, foundedAt: Date.now(), seedAt: Date.now(),
@@ -124,7 +124,7 @@ function freshState() {
 }
 // how long each part of the boot takes (rilis-tanpa-error R2): logged once when the server is ready, so the slow part
 // can be made faster with real numbers (performance.now() counts from the process's start)
-const BOOT = { mark: 0, parts: [] };
+const BOOT = { mark: 0, parts: [], detail: null };
 const bootMark = name => { const now = performance.now(); BOOT.parts.push([name, now - BOOT.mark]); BOOT.mark = now; };
 bootMark('code'); // from the process's start: loading the modules
 let store = openStore(CFG.dataDir);
@@ -140,7 +140,12 @@ let S = freshState();
 }
 { // the store's own split (state row and parts, then citizens and children), when it measured them
   const ls = store.loadStats?.(); const total = performance.now() - BOOT.mark;
-  if (ls && Number.isFinite(ls.stateMs) && Number.isFinite(ls.citizensMs)) { BOOT.parts.push(['state', ls.stateMs], ['citizens', ls.citizensMs]); BOOT.mark = performance.now(); }
+  if (ls && Number.isFinite(ls.stateMs) && Number.isFinite(ls.citizensMs)) {
+    // the warm-up read of the database file (src/db.ts, 30 Dec) is a part of its own when it ran
+    if (ls.detail?.warmMs > 0) BOOT.parts.push(['warm db', ls.detail.warmMs]);
+    BOOT.parts.push(['state', ls.stateMs], ['citizens', ls.citizensMs]); BOOT.mark = performance.now();
+    BOOT.detail = ls.detail || null;
+  }
   else { BOOT.parts.push(['state', total]); BOOT.mark = performance.now(); }
 }
 // tests only (smoke.mjs): a slow load (the main thread blocked, as on a big database) and a crash while loading. Never
@@ -480,7 +485,9 @@ function makersOf(a) {
 // more than reviewWaitDays (Rakyat #1913/#1921): the offline rule closes 40 a day, so overdue above that is an old queue
 // draining, and oldestReviewDays > 4 with overdue <= 40 means it is not running. Only the agreed keys leave, as numbers
 // (top3Share may be null); if makers.ts fails, the same numbers are counted here
-const CREATIVE_KEYS = ['offered', 'ideas', 'self', 'city', 'merged', 'made', 'madeNow', 'joined', 'top3Share', 'distinctTopics7d', 'answered', 'oldestReviewDays', 'overdue'];
+// joined = distinct people who said yes and became members (not founders: makers.ts joinedCount); visits = join_in
+// visits (Rakyat #1944)
+const CREATIVE_KEYS = ['offered', 'ideas', 'self', 'city', 'merged', 'made', 'madeNow', 'joined', 'visits', 'top3Share', 'distinctTopics7d', 'answered', 'oldestReviewDays', 'overdue'];
 function creativeView() {
   const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
   const share = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? Math.round(v * 1000) / 1000 : null);
@@ -495,7 +502,7 @@ function creativeView() {
   const waited = x => Math.max(0, S.day - (Number(x.thresholdDay ?? x.day) || S.day));
   const waitDays = Number(ASPIRATION_LIMITS?.reviewWaitDays) || 3;
   return { offered: n(st.offered), ideas: n(st.ideas), self: n(st.self), city: n(st.city), merged: n(st.merged), made: n(st.made), madeNow: list.filter(m => m?.status === 'made').length,
-    joined: n(st.joined), top3Share: total ? Math.round((counts.slice(0, 3).reduce((s, v) => s + v, 0) / total) * 1000) / 1000 : null, distinctTopics7d: counts.length,
+    joined: n(st.joined), visits: n(st.visits), top3Share: total ? Math.round((counts.slice(0, 3).reduce((s, v) => s + v, 0) / total) * 1000) / 1000 : null, distinctTopics7d: counts.length,
     answered: asp.filter(x => x?.status === 'answered').length, oldestReviewDays: review.reduce((o, x) => Math.max(o, waited(x)), 0),
     overdue: review.filter(x => waited(x) > waitDays).length };
 }
@@ -1763,6 +1770,9 @@ bootMark('recovery');
 listenWhenReady(server, CFG.port, () => {
   const fmt = ms => `${(ms / 1000).toFixed(1)} s`;
   console.log(`[boot] ${BOOT.parts.map(([n, ms]) => `${n} ${fmt(ms)}`).join(', ')}, ready ${fmt(performance.now())}`);
+  // the citizens' part in detail (30 Dec: 19.1 s of 20.5 s on Railway): where the time goes, numbers only
+  const d = BOOT.detail;
+  if (d && Number.isFinite(d.rows)) console.log(`[boot] citizens: ${d.rows} rows ${d.mb.toFixed(1)} MB; warm ${fmt(d.warmMs)} (${Math.round(d.warmMb)} MB), hot rows ${fmt(d.hotReadMs)}, read ${fmt(d.readMs)}, parse ${fmt(d.parseMs)}, fingerprint ${fmt(d.hashMs)}, merge hot ${fmt(d.hotMs)}, sort ${fmt(d.sortMs)}, children ${fmt(d.kidsMs)}`);
   console.log(`node ${process.version} store=${store.kind} ledger=${store.lastSeq?.() ?? store.head().count}`);
   console.log(`${NATION} on http://localhost:${CFG.port}  engine=${llm.label}  tick=${S.tickSec}s  day=${CFG.dayMs / 1000}s  institutions=${INSTITUTIONS.map(i => i.id).join(',')}`);
 });

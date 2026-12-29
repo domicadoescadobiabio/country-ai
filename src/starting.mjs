@@ -10,7 +10,8 @@
 //   - anything else (assets) -> 503 text.
 // The hand-over (listenWhenReady): on Linux both bind with reusePort, so the main server listens first and the worker
 // closes after it (no moment without a listener); elsewhere (Windows) the worker closes first and the main server
-// listens, trying again every 20 ms for up to 5 s. If the worker fails, the main server just listens as before. The
+// listens as soon as the worker's listening socket is closed, trying again every 5 ms for up to 5 s (a gap of a few ms is
+// possible there: production runs on Linux, where there is none). If the worker fails, the main server just listens as before. The
 // worker is unref'd: if the main thread crashes while loading, the process exits (nothing keeps it falsely alive).
 // STARTING_PAGE=off turns it off.
 import { isMainThread, parentPort, Worker } from 'node:worker_threads';
@@ -86,8 +87,11 @@ if (!isMainThread && parentPort) {
   srv.listen(REUSE ? { port, reusePort: true } : { port }, () => parentPort.postMessage({ listening: true }));
   parentPort.on('message', m => {
     // stop accepting at once; an answer being written finishes (they are tiny), anything still open after 0.5 s is cut
+    // 'unbound' as soon as the listening socket is closed (the close callbacks run in this same turn of the loop), not
+    // when the last answer is done (up to 0.5 s later): the main server listens at once (Rakyat #1943, the Windows path)
     if (m?.close) {
       srv.close(() => { parentPort.postMessage({ closed: true }); setImmediate(() => process.exit(0)); });
+      setImmediate(() => parentPort.postMessage({ unbound: true }));
       srv.closeIdleConnections?.();
       setTimeout(() => srv.closeAllConnections?.(), 500).unref();
     }
@@ -104,7 +108,7 @@ export function startStartingPage() {
     state = 'starting';
     worker.unref(); // never keeps the process alive: a crash while loading ends it
     // 'closed': the port is free now, the main server may listen at once (no need to wait for the thread to end)
-    worker.on('message', m => { if (m?.listening) state = 'listening'; else if (m?.error) state = 'failed'; else if (m?.closed) { state = 'closed'; for (const w of waiters.splice(0)) w(); } });
+    worker.on('message', m => { if (m?.listening) state = 'listening'; else if (m?.error) state = 'failed'; else if (m?.unbound || m?.closed) { state = 'closed'; for (const w of waiters.splice(0)) w(); } });
     worker.on('error', () => { state = 'failed'; });
     worker.on('exit', () => { if (state !== 'closed') state = state === 'listening' ? 'closed' : 'failed'; worker = null; for (const w of waiters.splice(0)) w(); });
     return true;
@@ -126,7 +130,7 @@ export function listenWhenReady(server, port, cb) {
     const started = Date.now();
     const attempt = () => {
       const onErr = e => {
-        if (e?.code === 'EADDRINUSE' && Date.now() - started < 5000) return setTimeout(attempt, 20);
+        if (e?.code === 'EADDRINUSE' && Date.now() - started < 5000) return setTimeout(attempt, 5);
         throw e;
       };
       server.once('error', onErr);

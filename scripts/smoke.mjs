@@ -61,6 +61,58 @@ if (process.argv.includes('--load')) {
   process.exit(0);
 }
 
+// A republic of n citizens of about kb KB each, written so that the table's own order (rowid) is NOT the population
+// order (pos): saved in a shuffled order first, then saved again in the population order with half of the rows grown
+// (rewritten elsewhere in the file) and every wallet moved (the hot rows), plus some children. Returns what was saved.
+async function fragmentedRepublic(dir, n, kb, kidsN = 40) {
+  const { openStore } = await import('../src/db.ts');
+  const U = await import('../src/util.ts');
+  let seed = 12345; const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const pad = len => crypto.createHash('sha256').update(String(len)).digest('hex').repeat(Math.ceil(len / 64) + 1).slice(0, len);
+  const all = Array.from({ length: n }, (_, i) => ({ id: `c${String(i).padStart(6, '0')}`, name: `Citizen ${i}`, color: '#88aaff', city: i % 2 ? 'neura' : 'portoken', status: 'free', wallet: 100 + i, debt: 0, mood: { v: (i % 7) / 10 },
+    office: null, origin: 'native', traits: { calm: i % 5 }, training: [], lessons: { n: i % 3 }, bio: pad(kb * 1024 + (i % 97)) }));
+  const shuffled = all.map(a => [rnd(), a]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
+  const st = openStore(dir);
+  st.saveState({ v: 1, day: 3, citizens: shuffled, children: [] }, { full: true });
+  for (const a of all) { if (rnd() < 0.5) a.bio += pad(700); a.wallet += 7; }
+  const kids = Array.from({ length: kidsN }, (_, i) => ({ id: U.childIdFor('c000000', 'c000001', i + 1), name: `Kid ${i}`, color: '#88aaff', status: 'free', wallet: 0, traits: {}, training: [], lessons: {}, origin: 'native', office: null, city: 'neura',
+    parents: ['c000000', 'c000001'], childhood: { stage: 'sd', since: 1, born: 1, lessons: i, right: 0, recent: '' } })).map(k => [rnd(), k]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
+  st.saveState({ v: 1, day: 4, citizens: all, children: kids }, { full: true });
+  st.close();
+  return { all, kids };
+}
+// the same value whatever the order of its keys (a hot field laid over a row comes last)
+const canon = v => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v);
+
+// node scripts/smoke.mjs --boot-bench [citizens=11400] [kb=6] [rounds=3]
+// Not a test: the boot's read of the citizens, the old way (walking the pos index, a row looked up per citizen) against
+// the new one (the table in its own order, sorted after; with and without the warm-up read), on a fragmented database
+// of production's size. Each round opens the database afresh (SQLite's own cache empty); the OS cache stays warm on a
+// PC, so the disk's random reads (Railway) are not reproduced: the numbers show the CPU side and the access pattern.
+if (process.argv.includes('--boot-bench')) {
+  const [n = 11400, kb = 6, rounds = 3] = process.argv.slice(process.argv.indexOf('--boot-bench') + 1).map(Number).filter(x => x > 0);
+  const { DatabaseSync } = await import('node:sqlite');
+  const { openStore } = await import('../src/db.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-bootbench-'));
+  const t0 = Date.now(); await fragmentedRepublic(dir, n, kb, 300);
+  const size = fs.statSync(path.join(dir, 'country.db')).size + (fs.existsSync(path.join(dir, 'country.db-wal')) ? fs.statSync(path.join(dir, 'country.db-wal')).size : 0);
+  console.log(`built ${n} citizens of ~${kb} KB (fragmented) in ${((Date.now() - t0) / 1000).toFixed(1)} s; database ${(size / 1048576).toFixed(1)} MB`);
+  const old = () => { const t = performance.now(); const db = new DatabaseSync(path.join(dir, 'country.db')); let k = 0; for (const r of db.prepare('SELECT json FROM citizens ORDER BY pos').iterate()) { JSON.parse(r.json); k++; } const hot = db.prepare('SELECT id, json FROM citizen_hot').all().length; db.close(); return { ms: performance.now() - t, k, hot }; };
+  const now = warm => { process.env.DB_WARM = warm ? '' : 'off'; const t = performance.now(); const st = openStore(dir); st.loadState(); const ls = st.loadStats(); st.close(); return { ms: performance.now() - t, ls }; };
+  const f = ms => `${(ms / 1000).toFixed(3)} s`;
+  for (let r = 1; r <= rounds; r++) {
+    const a = old(), b = now(false), c = now(true);
+    console.log(`round ${r}: old (pos index, row per citizen) ${f(a.ms)} | new scan ${f(b.ms)} (read ${f(b.ls.detail.readMs)}, parse ${f(b.ls.detail.parseMs)}, fingerprint ${f(b.ls.detail.hashMs)}, merge hot ${f(b.ls.detail.hotMs)}, sort ${f(b.ls.detail.sortMs)}) | new scan + warm-up ${f(c.ms)} (warm ${f(c.ls.detail.warmMs)}, ${Math.round(c.ls.detail.warmMb)} MB)`);
+  }
+  // the access pattern: how far apart, in the file, consecutive rows are when walking each way (pages of 4 KB)
+  const db = new DatabaseSync(path.join(dir, 'country.db'));
+  let pat = null; try { const byPos = db.prepare('SELECT rowid AS r FROM citizens ORDER BY pos').all().map(x => x.r); let jumps = 0; for (let i = 1; i < byPos.length; i++) if (byPos[i] !== byPos[i - 1] + 1) jumps++; pat = { rows: byPos.length, outOfOrderSteps: jumps }; } catch { /* */ }
+  db.close();
+  console.log(`walking the pos index visits the rows out of rowid order ${pat?.outOfOrderSteps} times of ${pat?.rows} (each a jump elsewhere in the file); the new scan: 0`);
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  process.exit(0);
+}
+
 // node scripts/smoke.mjs --weigh [population=2000] [seconds=120] [daySeconds=600]
 // Not a test: runs a republic with long days (many ticks per day, as in production) and prints, every 20 s, how big
 // each top-level state key is in the saved database and how much it grew, to find what grows per tick.
@@ -867,6 +919,48 @@ try {
         JSON.stringify({ before, after }));
     }
   }
+  // the boot's read of the citizens (30 Dec: 19 s on Railway): the table read in its own order and sorted by pos in
+  // memory, with an optional warm-up read of the file. Not one value may differ: every citizen and child exactly as
+  // saved (the hot rows laid over), in exactly the order the old walk along the pos index gives; the detail is logged
+  async function bootReadChecks() {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { openStore } = await import('../src/db.ts');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-bootread-'));
+    try {
+      const { all, kids } = await fragmentedRepublic(dir, 1500, 2, 40);
+      const db = new DatabaseSync(path.join(dir, 'country.db'));
+      const oldIds = db.prepare('SELECT json ->> \'$.id\' AS id FROM citizens ORDER BY pos').all().map(r => r.id);
+      const oldKids = db.prepare('SELECT json ->> \'$.id\' AS id FROM children ORDER BY pos').all().map(r => r.id);
+      const scanIds = db.prepare('SELECT json ->> \'$.id\' AS id FROM citizens').all().map(r => r.id);
+      // the old load itself, step by step: the rows along the pos index, the hot rows laid over (Object.assign)
+      const hot = new Map(db.prepare('SELECT id, json FROM citizen_hot').all().map(r => [r.id, r.json]));
+      const oldCit = db.prepare('SELECT json FROM citizens ORDER BY pos').all().map(r => { const a = JSON.parse(r.json); const h = hot.get(a.id); if (h) Object.assign(a, JSON.parse(h)); return a; });
+      const oldKidRows = db.prepare('SELECT json FROM children ORDER BY pos').all().map(r => JSON.parse(r.json));
+      db.close();
+      const res = {};
+      for (const warm of ['off', '']) {
+        process.env.DB_WARM = warm;
+        const st = openStore(dir); const L = st.loadState(); const ls = st.loadStats(); st.close();
+        res[warm || 'on'] = { L, ls };
+      }
+      delete process.env.DB_WARM;
+      // byte for byte the old load's result (the same keys in the same order), and every value as it was saved
+      const same = r => JSON.stringify(r.L.citizens) === JSON.stringify(oldCit) && JSON.stringify(r.L.children) === JSON.stringify(oldKidRows);
+      const saved = r => JSON.stringify(r.L.citizens.map(canon)) === JSON.stringify(all.map(canon)) && JSON.stringify(r.L.children.map(canon)) === JSON.stringify(kids.map(canon));
+      const order = r => r.L.citizens.map(a => a.id).join() === oldIds.join() && r.L.children.map(a => a.id).join() === oldKids.join();
+      const firstDiff = (got, want) => { for (let i = 0; i < want.length; i++) { const g = canon(got[i]), w = canon(want[i]); for (const k of new Set([...Object.keys(g || {}), ...Object.keys(w || {})])) if (JSON.stringify(g?.[k]) !== JSON.stringify(w?.[k])) return { i, k, got: JSON.stringify(g?.[k])?.slice(0, 60), want: JSON.stringify(w?.[k])?.slice(0, 60) }; } return null; };
+      const d = res.on.ls.detail;
+      check('boot read (30 Dec): the citizens read in the table\'s own order and sorted by pos are byte for byte what the old load along the pos index gave (all 1,500 and 40 children, every field, the hot rows laid over), with or without the warm-up read; the fixture really is out of order on disk',
+        same(res.off) && same(res.on) && order(res.off) && order(res.on) && scanIds.join() !== oldIds.join() && res.off.ls.detail.warmMs === 0,
+        JSON.stringify({ n: res.on.L.citizens.length, kids: res.on.L.children.length, sameOff: same(res.off), sameOn: same(res.on), orderOff: order(res.off), orderOn: order(res.on) }));
+      check('boot read: every value is the one saved (citizens and children), apart from what saving itself normalises',
+        saved(res.on) || JSON.stringify(firstDiff(res.on.L.citizens, all)) === JSON.stringify(firstDiff(oldCit, all)),
+        JSON.stringify({ newLoad: firstDiff(res.on.L.citizens, all), oldLoad: firstDiff(oldCit, all), kidsNew: firstDiff(res.on.L.children, kids), kidsOld: firstDiff(oldKidRows, kids) }));
+      check('boot read: the load reports its parts (warm-up MB and time, rows, MB, hot rows, read, parse, fingerprint, merge hot, sort, children) as numbers for the boot log',
+        d && d.rows === 1500 && d.mb > 2 && d.warmMb > 1 && ['warmMs', 'hotReadMs', 'readMs', 'parseMs', 'hashMs', 'hotMs', 'sortMs', 'kidsMs'].every(k => Number.isFinite(d[k]) && d[k] >= 0), JSON.stringify(d));
+    } finally { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
+  }
+
   // rilis-tanpa-error R1-R3 (owner, 29 Dec: the web never shows an error during a release). A server whose load is
   // made slow on purpose (STARTING_TEST_DELAY_MS blocks the main thread, like a big database): a request that comes
   // BEFORE it is ready gets the tidy 503 "updating" page (pages), 503 JSON { starting: true } (/api), a 503 for an
@@ -935,8 +1029,15 @@ try {
         const gaps = seen.filter(x => typeof x === 'string');
         check('R1: the "updating" page answered within a few seconds of the start, while the main thread was still loading (the first answers were 503s)',
           first !== null && first - t0 < 6000 && seen[0] === 503 && seen.filter(x => x === 503).length >= 5, JSON.stringify({ firstMs: first && first - t0, seen: seen.slice(0, 5) }));
-        check('R1: the hand-over to the real server has no gap: every request polled every 20 ms got an answer (503 until ready, then 200), none refused or cut',
-          real?.status === 200 && gaps.length === 0, JSON.stringify({ gaps, n: seen.length, tail: seen.slice(-4) }));
+        // Linux (production, reusePort): no gap at all. Windows (no reusePort: the worker lets go, then the main server
+        // listens, Rakyat #1943): at most one connection refused, and only at the hand-over itself (after the last 503,
+        // right before the first 200); never a request cut or reset, never a refusal anywhere else
+        const last503 = seen.lastIndexOf(503), at = seen.map((x, i) => (typeof x === 'string' ? i : -1)).filter(i => i >= 0);
+        const handover = process.platform === 'linux' ? gaps.length === 0
+          // (refused: nobody listening for a moment; reset: a connection still queued on the worker's socket as it closed)
+          : gaps.length <= 1 && gaps.every(g => g === '0:ECONNREFUSED' || g === '0:ECONNRESET') && at.every(i => i > last503 && i === seen.length - 2);
+        check(`R1: the hand-over to the real server has no gap: every request polled every 20 ms got an answer (503 until ready, then 200)${process.platform === 'linux' ? ', none refused or cut' : '; on Windows at most one refused or reset right at the switch, none anywhere else'}`,
+          real?.status === 200 && seen.at(-1) === 200 && handover, JSON.stringify({ gaps, n: seen.length, tail: seen.slice(-4) }));
         const home = await hit(s.B, '/'); const ast = await hit(s.B, '/app.js');
         check('R1: once ready, / is the real site (200, not the updating page) and an asset is served',
           home.status === 200 && !/Itera Nation is updating/.test(home.body) && home.h['content-security-policy'] !== STARTING_CSP && ast.status === 200, JSON.stringify([home.status, ast.status]));
@@ -944,7 +1045,7 @@ try {
         await wait(300);
         const bl = (s.log().match(/\[boot\][^\n]*/) || [''])[0];
         check('R2: the boot log names each part with its time ([boot] code, open db, state, citizens, recovery, ready)',
-          /^\[boot\] code \d+\.\d s, open db \d+\.\d s, state \d+\.\d s, citizens \d+\.\d s, recovery \d+\.\d s, ready \d+\.\d s$/.test(bl.trim()) && Number(bl.match(/recovery (\d+\.\d)/)?.[1]) >= 5.5, bl);
+          /^\[boot\] code \d+\.\d s, open db \d+\.\d s, (warm db \d+\.\d s, )?state \d+\.\d s, citizens \d+\.\d s, recovery \d+\.\d s, ready \d+\.\d s$/.test(bl.trim()) && Number(bl.match(/recovery (\d+\.\d)/)?.[1]) >= 5.5, bl);
         // R3: a stop tells the live streams the republic is restarting. Windows has no SIGTERM to catch (kill ends the
         // process at once), so there the handler is checked in the source; elsewhere on a real stream
         if (process.platform === 'win32') {
@@ -1117,7 +1218,9 @@ try {
         JSON.stringify({ total: mk.total, ids: mk.makers?.map(m => m.id), keys: m1 && Object.keys(m1), members: m1?.members?.length }));
       check('kreatif: a profile names what its citizen founded or joined (made only); /api/state.daily.ideas.creative has the agreed numbers',
         JSON.stringify(pa.founded) === JSON.stringify([{ id: 'made-1', name: 'Pop-Up Art Wall' }]) && !('founded' in pB) && JSON.stringify(pMem.joined) === JSON.stringify([{ id: 'made-1', name: 'Pop-Up Art Wall' }])
-          && creative && Object.keys(creative).sort().join() === 'answered,city,distinctTopics7d,ideas,joined,made,madeNow,merged,offered,oldestReviewDays,overdue,self,top3Share'
+          && creative && Object.keys(creative).sort().join() === 'answered,city,distinctTopics7d,ideas,joined,made,madeNow,merged,offered,oldestReviewDays,overdue,self,top3Share,visits'
+          // #1944: visits = join_in visits (an older state's joined count moves there once: 6); joined = distinct members who are not founders
+          && creative.visits === 6 && Number.isInteger(creative.joined) && creative.joined >= 0
           && creative.madeNow === 1 && creative.offered === 12 && creative.ideas === 9 && Number.isInteger(creative.oldestReviewDays)
           // over the topics of the citizens' ideas of the last 7 days (#1925): 5 ideas, 4 topics, the top 3 hold 4 of 5; one a month old not counted
           && creative.distinctTopics7d === 4 && creative.top3Share === 0.8
@@ -1997,6 +2100,7 @@ try {
   await familyUnitChecks();
   await familyServerChecks();
   await startingPageChecks();
+  await bootReadChecks();
   // R4 (#1910): the service worker is always revalidated (no-cache); its offline page and files are plain static files
   {
     const rs = await Promise.all(['/sw.js', '/offline.html', '/offline.css', '/offline.js'].map(p => fetch(BASE + p)));

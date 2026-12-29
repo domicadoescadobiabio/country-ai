@@ -149,7 +149,12 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     decPageType: db.prepare('SELECT json FROM decisions WHERE type = ? AND id > ? ORDER BY id LIMIT ?'),
     decPageAgent: db.prepare('SELECT json FROM decisions WHERE agent = ? AND id > ? ORDER BY id LIMIT ?'),
     decPageBoth: db.prepare('SELECT json FROM decisions WHERE agent = ? AND type = ? AND id > ? ORDER BY id LIMIT ?'),
-    citAll: db.prepare('SELECT json FROM citizens ORDER BY pos'),
+    // the boot's read (30 Dec: 11,400 citizens took 19 s on Railway's disk, 0.1 s on a PC): the table in its own order
+    // (rowid: one pass over its pages), sorted by pos in memory afterwards, instead of walking the pos index and looking
+    // each row up (a random read per citizen). The same rows in the same order (a stable sort keeps pos ties in rowid
+    // order, as the index does); no change to the file
+    citScan: db.prepare('SELECT pos, json FROM citizens'),
+    kidScan: db.prepare('SELECT pos, json FROM children'),
     partAll: db.prepare('SELECT key, json FROM state_parts'),
     // one key of the saved state row, as JSON text (the -> operator always returns JSON); NULL when absent
     rowKey: db.prepare('SELECT json -> ? AS v FROM state WHERE id = 1'),
@@ -165,7 +170,6 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
     citCount: db.prepare('SELECT 1 AS n FROM citizens LIMIT 1'), // any citizen row (see partCount)
     // children (bayi-ai F1): their own table, written whole when changed
-    kidAll: db.prepare('SELECT json FROM children ORDER BY pos'),
     kidPut: db.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
     kidDel: db.prepare('DELETE FROM children WHERE id = ?'),
     ballotsPut: db.prepare('INSERT OR REPLACE INTO election_ballots (election, digest, json) VALUES (?, ?, ?)'),
@@ -218,9 +222,33 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   let citCursor = 0; // where the next routine save's share of citizens starts
   let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
-  // how long the last load took: the state row and its parts, then the citizens and children (the boot log, R2)
-  let loadStats: { stateMs: number; citizensMs: number } | null = null;
+  // how long the last load took: the state row and its parts, then the citizens and children (the boot log, R2), and
+  // the citizens' part in detail (30 Dec): the warm-up read of the file, SQLite reading the rows, JSON.parse, the
+  // fingerprints, laying the hot rows over them, the sort by pos, the children
+  let loadStats: { stateMs: number; citizensMs: number; detail?: Record<string, number> } | null = null;
+  // Warm-up (30 Dec): one sequential read of the database file (and its WAL) before the queries, so the rows the load
+  // then reads in b-tree order come from the OS cache instead of one disk seek each. Only reads; capped by size
+  // (DB_WARM_MAX_MB, default 1024) and time (DB_WARM_MAX_MS, default 8000); DB_WARM=off turns it off
+  const dbFile = path.join(dataDir, 'country.db');
+  function warmFile() {
+    const out = { warmMs: 0, warmMb: 0 };
+    if (String(process.env.DB_WARM || '').toLowerCase() === 'off') return out;
+    const maxBytes = (Number(process.env.DB_WARM_MAX_MB) > 0 ? Number(process.env.DB_WARM_MAX_MB) : 1024) * 1048576;
+    const maxMs = Number(process.env.DB_WARM_MAX_MS) > 0 ? Number(process.env.DB_WARM_MAX_MS) : 8000;
+    const t = performance.now(); const buf = Buffer.allocUnsafe(4 * 1048576); let read = 0;
+    for (const f of [dbFile, dbFile + '-wal']) {
+      let fd = -1;
+      try {
+        if (fs.statSync(f).size > maxBytes) continue;
+        fd = fs.openSync(f, 'r');
+        for (;;) { const n = fs.readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; read += n; if (performance.now() - t > maxMs) break; }
+      } catch { /* missing or unreadable: the load reads it itself */ } finally { if (fd >= 0) try { fs.closeSync(fd); } catch { /* closed */ } }
+    }
+    out.warmMs = performance.now() - t; out.warmMb = read / 1048576;
+    return out;
+  }
   function loadState() {
+    const warm = warmFile();
     const t0 = performance.now();
     const row = q.load.get();
     const parts = q.partCount.get()?.n;
@@ -242,39 +270,60 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       // citizens live in their own table (10,000 of them would make the snapshot huge); older saves kept them inline.
       // One row at a time (no array of 10,000 strings), and only a fingerprint of each is kept
       const t1 = performance.now();
+      const D = { warmMs: warm.warmMs, warmMb: warm.warmMb, rows: 0, mb: 0, hotReadMs: 0, readMs: 0, parseMs: 0, hashMs: 0, hotMs: 0, sortMs: 0, kidsMs: 0 };
       if (!Array.isArray(s.citizens) || q.citCount.get()?.n > 0) {
-        s.citizens = [];
         // the small, often-changing fields live in citizen_hot (23 Dec) and win over the large row; a row saved before
         // the split still holds them itself and is rewritten without them the first time its citizen is checked
+        let t = performance.now();
         const hotRows = new Map<string, string>();
         for (const r of q.hotAll.iterate()) hotRows.set(r.id, r.json);
-        for (const r of q.citAll.iterate()) {
-          const a = JSON.parse(r.json); written.set(a.id, citHash(r.json));
+        D.hotReadMs = performance.now() - t;
+        // the rows in the table's own order (one pass), each parsed at once (no array of 10,000 strings), then sorted
+        // by pos: the same list, in the same order, as the old walk along the pos index
+        const got: [number, any][] = [];
+        const it = q.citScan.iterate();
+        for (;;) {
+          t = performance.now(); const n = it.next(); D.readMs += performance.now() - t;
+          if (n.done) break;
+          const r = n.value; D.rows++; D.mb += r.json.length;
+          t = performance.now(); const a = JSON.parse(r.json); const t2 = performance.now(); D.parseMs += t2 - t;
+          written.set(a.id, citHash(r.json)); const t3 = performance.now(); D.hashMs += t3 - t2;
           const hj = hotRows.get(a.id);
           if (hj) { try { Object.assign(a, JSON.parse(hj)); writtenHot.set(a.id, citHash(hj)); } catch { console.error(`[state] the small row of citizen ${a.id} could not be read; its large row is used`); } }
-          s.citizens.push(a);
+          D.hotMs += performance.now() - t3;
+          got.push([Number(r.pos), a]);
         }
+        t = performance.now();
+        got.sort((x, y) => x[0] - y[0]); // stable: equal pos keep rowid order, as the (pos, rowid) index did
+        s.citizens = got.map(x => x[1]);
+        D.sortMs = performance.now() - t;
+        D.mb /= 1048576;
       }
       // children (bayi-ai F1): their own table. An id that is also a citizen (a move whose save was cut, or a hand
       // edit) is that citizen: the child row is left out now and deleted by the next save (one log line)
       s.children = [];
       {
+        const t = performance.now();
         const citIds = new Set((s.citizens || []).map(a => a?.id));
         let both = 0;
-        for (const r of q.kidAll.iterate()) {
+        const kids: [number, any][] = [];
+        for (const r of q.kidScan.iterate()) {
           let a; try { a = JSON.parse(r.json); } catch { console.error('[state] a child row could not be read; left out'); continue; }
           if (!a?.id) continue;
           writtenKids.set(a.id, citHash(r.json));
           if (citIds.has(a.id)) { both++; continue; }
-          s.children.push(a);
+          kids.push([Number(r.pos), a]);
         }
+        kids.sort((x, y) => x[0] - y[0]);
+        s.children = kids.map(x => x[1]);
         if (both) console.error(`[state] ${both} id(s) were both a child and a citizen: kept as citizens, the child row(s) are removed at the next save`);
+        D.kidsMs = performance.now() - t;
       }
-      loadStats = { stateMs: t1 - t0, citizensMs: performance.now() - t1 };
+      loadStats = { stateMs: t1 - t0, citizensMs: performance.now() - t1, detail: D };
       return s;
     }
     // one-time migration from the old JSON file (or a new republic: nothing to read)
-    loadStats = { stateMs: performance.now() - t0, citizensMs: 0 };
+    loadStats = { stateMs: performance.now() - t0, citizensMs: 0, detail: { warmMs: warm.warmMs, warmMb: warm.warmMb } };
     try {
       const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
       fs.renameSync(jsonFile, jsonFile + '.migrated');
