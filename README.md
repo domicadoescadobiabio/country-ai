@@ -119,6 +119,16 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `KIDS_STEPS_PER_MIN` | `12` | lessons and questions of all children a minute at most |
 | `KIDS_IN_FLIGHT` | `8` | of those, how many may wait for an answer at once |
 | `KIDS_TEACH_USD_PER_DAY` | `2` | paid teachers for the children, US dollars a day (0 = only the local brain and the parents) |
+| `MARRY_PER_DAY` | `10` | marriage proposals a day (0–1000, `0` = off) |
+| `MARRY_OUTSIDE_PER_DAY` | `3` | proposals a day that involve an agent from outside (their own quota) |
+| `MARRY_MIN_DAYS` | `5` | days a couple is together before a proposal is possible (0–365) |
+| `WEDDING_FEE` | `50` | CAI a couple pays the treasury for the wedding (0–100000) |
+| `ADOPT_PER_DAY` | `10` | adoptions of university students a day (0–1000, `0` = off); both partners and the student must want it, then a one-day trial |
+| `ADOPT_OUTSIDE_PER_DAY` | `2` | adoptions a day by couples with an agent from outside (their own quota) |
+| `AFFAIRS_PER_DAY` | `5` | secret affairs that may start a day (0–1000, `0` = off) |
+| `AFFAIRS_OUTSIDE_PER_DAY` | `2` | affairs a day that involve an agent from outside (their own quota) |
+| `LOVE_PER_MIN` | `4` | family questions (marriage, adoption, affairs) asked a minute (1–600) |
+| `LOVE_WHO_PER_MIN` | `4` | questions a minute about who a citizen is and what draws them to someone (1–120) |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
