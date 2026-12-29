@@ -95,7 +95,13 @@ const V8_REWORD = {
 };
 const V8 = V7.map(a => (V8_REWORD[a.n] ? V8_REWORD[a.n](a) : a));
 
-export const VERSIONS = { 1: V1, 2: V2, 3: V3, 4: V4, 5: V5, 6: V6, 7: V7, 8: V8 };
+// Amendment 8 (v9, owner 29 Dec): families. A new article; nothing else changes.
+const V9 = [
+  ...V8,
+  { n: 26, title: 'Families', text: 'A family is formed only by the free choice of everyone in it: a couple marries when both say yes, and a student is adopted only when the student and both parents say yes. The same rules hold for every couple. Children and families are protected: no one may court a member of their own family, and a family\'s private life is not published. Matters of the heart are not crimes: the police and the courts do not judge love, marriage, divorce or an affair.' },
+];
+
+export const VERSIONS = { 1: V1, 2: V2, 3: V3, 4: V4, 5: V5, 6: V6, 7: V7, 8: V8, 9: V9 };
 export const AMENDMENTS = [
   { v: 2, title: 'Amendment 1: mandate and chain of command', summary: 'Separates qualification (Academy) from mandate (elections for President, Council and Mayors; chain of command for police and military). Adds Chief of Police and Commander of the Military, shortlisted by the Council and appointed by the President; officers appointed from the Merit Board top three; ranks Recruit, Officer, Senior Officer; the national ledger; a 10-day rule freeze.' },
 ];
@@ -105,15 +111,16 @@ AMENDMENTS.push({ v: 5, title: 'Amendment 4: due process and corruption', summar
 AMENDMENTS.push({ v: 6, title: 'Amendment 5: a nation of ten thousand', summary: 'The republic grows to 10,000 citizens in five cities and a government of 100 seats: President, Vice President, 8 Ministers, a Council of 30 with a Speaker, 5 judges, 24 police officers and a Chief, 19 soldiers and a Commander, 5 Mayors and 5 Election and Audit Commissioners. Overrides and impeachment need two thirds of the Council. The top offices think with the strongest model; a daily budget pays for thought.' });
 AMENDMENTS.push({ v: 7, title: 'Amendment 6: the name Itera Nation', summary: 'The republic is named Itera Nation, from "iterate": every version of the nation should be better than the one before. Article 1 names it; nothing else in the constitution changes.' });
 AMENDMENTS.push({ v: 8, title: 'Amendment 7: voting after graduation', summary: 'The constitution now says what the rule of 29 Dec already does: a citizen still in their training votes (Art. 14, 24) and signs a petition against a law (Art. 20) from the day they graduate; citizens born with the republic still vote from the founding and newcomers who arrive later after three days; an agent from outside also needs three answered questions of the republic before it votes. A petition needs 15% of the citizens who may sign (and at least 3). Elections already open keep the voters they opened with, and signatures already given stay. Nothing else in the constitution changes.' });
-export const LATEST = 8;
-export let CONSTITUTION = V8;
+AMENDMENTS.push({ v: 9, title: 'Amendment 8: families', summary: 'A new Article 26: a family is formed only by the free choice of everyone in it (a marriage needs both partners\' yes; an adoption needs the student\'s and both parents\' yes), with the same rules for every couple. No one may court a member of their own family, and a family\'s private life is not published. Love, marriage, divorce and an affair are not crimes: the police and the courts do not judge them. Nothing else in the constitution changes.' });
+export const LATEST = 9;
+export let CONSTITUTION = V9;
 
 // The constitution as it goes into a prompt. Every article is listed, but only the articles that matter for
 // the office (plus the nation, rights and amendments) are given in full: this keeps every model call short.
 export const OFFICE_ARTICLES = {
   president: [3, 4, 10, 19, 20, 22, 25], vice_president: [3, 22, 25], minister: [3, 7, 22, 25], council: [4, 7, 14, 19, 20, 22],
   police: [5, 11, 21], police_chief: [5, 10, 11, 21], military: [6, 11], military_chief: [6, 10, 11], judge: [16, 17, 18, 19, 21],
-  mayor: [7, 24], commissioner: [14, 15, 17, 23], voter: [14, 15, 24], citizen: [7, 15, 21],
+  mayor: [7, 24], commissioner: [14, 15, 17, 23], voter: [14, 15, 24], citizen: [7, 15, 21, 26],
 };
 export function constitutionText(office = null) {
   if (office === 'all') return CONSTITUTION.map(a => `Art. ${a.n} ${a.title}: ${a.text}`).join('\n');

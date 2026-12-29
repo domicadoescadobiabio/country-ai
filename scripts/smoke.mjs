@@ -412,7 +412,8 @@ try {
       // voter's id or name anywhere else in the answer (the board, other people's entries) counts too.
       const NON_BALLOT = new Set(['sitting an exam question', 'thinking about the day', 'at school', 'at night school', 'grumbling about a poke']);
       const occ = dc.occupants || [];
-      const ownReason = o => (o.role !== 'citizen' && o.activity === 'on duty') || (o.role === 'citizen' && NON_BALLOT.has(o.activity));
+      // (Security run 1666: a voter who works there, e.g. { role: 'Data cleaner', activity: 'working' }, is there for their job)
+      const ownReason = o => (o.role !== 'citizen' && (o.activity === 'on duty' || o.activity === 'working')) || (o.role === 'citizen' && NON_BALLOT.has(o.activity));
       const outside = id => JSON.stringify({ board: dc.board, more: dc.more, others: occ.filter(o => o.id !== id) });
       const named = voters.filter(id => occ.some(o => o.id === id && !ownReason(o)) || outside(id).includes(`"${id}"`) || (nameOf(id) && outside(id).includes(`"${nameOf(id)}"`)));
       const explained = voters.filter(id => occ.some(o => o.id === id)).map(id => ({ id, as: occ.filter(o => o.id === id).map(o => `${o.role}: ${o.activity}`) }));
@@ -755,6 +756,236 @@ try {
       try { fs.rmSync(SD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
   }
+  // the family package (nikah-selingkuh P1-P16, adopsi, Security 1-14), Negara's part in src/util.ts: who is family for
+  // ever, the one public view of a romance, the secret draws, love in numbers
+  async function familyUnitChecks() {
+    const U = await import('../src/util.ts');
+    const P = (id, o = {}) => ({ id, name: id, romance: { crush: null, partner: null, refusedBy: {}, exes: {} }, ...o });
+    // blood, adoption, marriage, for ever
+    const mum = P('mum', { children: ['kid', 'kid2'] }), dad = P('dad', { children: ['kid', 'kid2'] });
+    const kid = P('kid', { parents: ['mum', 'dad'] }), kid2 = P('kid2', { parents: ['mum', 'dad'] }), half = P('half', { parents: ['mum', 'other'] });
+    const stu = P('stu', { parents: ['mum', 'dad'], adopt: { by: ['mum', 'dad'], day: 5, stage: 'family' } }); mum.children.push('stu'); dad.children.push('stu');
+    const spouse = P('spouse', { parents: ['inlawpa'], children: ['stepkid'] }), inlawpa = P('inlawpa', { children: ['spouse', 'sib'] }), sib = P('sib', { parents: ['inlawpa'] }), stepkid = P('stepkid', { parents: ['spouse'] });
+    const me = P('me'); me.romance.married = { to: 'spouse', day: 9 }; spouse.romance.married = { to: 'me', day: 9 };
+    const Sx = { citizens: [mum, dad, kid, kid2, half, stu, spouse, inlawpa, sib, stepkid, me], children: [] };
+    const beforeNote = { sib: U.isFamily(me, sib) };
+    U.noteFamilyOfMarriage(Sx, me, spouse); for (const p of [mum, dad]) U.noteFamily(Sx, stu, p); U.noteFamily(Sx, stu, kid); U.noteFamily(Sx, stu, kid2);
+    const married = { pa: U.isFamily(me, inlawpa), step: U.isFamily(me, stepkid), sib: U.isFamily(me, sib), spouse: U.isFamily(me, spouse) };
+    // divorce, and the adopted student leaving: nothing clears familyEver
+    delete me.romance.married; delete spouse.romance.married;
+    stu.parents = []; stu.adopt.stage = 'left'; mum.children = mum.children.filter(x => x !== 'stu'); dad.children = dad.children.filter(x => x !== 'stu');
+    const after = { pa: U.isFamily(me, inlawpa), step: U.isFamily(me, stepkid), sib: U.isFamily(me, sib), adoptMum: U.isFamily(stu, mum), adoptSib: U.isFamily(stu, kid), spouse: U.isFamily(me, spouse) };
+    check('isFamily: parents and children, brothers and sisters (also half), adoptive family, the spouse\'s parents, children and siblings; still family after a divorce and after an adopted student leaves (familyEver); the spouse and strangers are not',
+      U.isFamily(mum, kid) && U.isFamily(kid, dad) && U.isFamily(kid, kid2) && U.isFamily(kid, half) && U.isFamily(stu, kid) && U.isFamily(mum, stu) && !U.isFamily(mum, dad)
+        && married.pa && married.step && married.sib && !married.spouse && !beforeNote.sib && Object.entries(after).every(([k, v]) => (k === 'spouse' ? !v : v)) && !U.isFamily(me, half) && !U.isFamily(me, me),
+      JSON.stringify({ beforeNote, married, after }));
+    // a spouse's sibling who arrives after the wedding (no familyEver yet): family when S is given (Security #1843)
+    const me2 = P('me2'), sp2 = P('sp2', { parents: ['gp2'] }), late = P('late', { parents: ['gp2'] });
+    me2.romance.married = { to: 'sp2', day: 1 }; sp2.romance.married = { to: 'me2', day: 1 };
+    const S2 = { citizens: [me2, sp2, late, P('gp2', { children: ['sp2', 'late'] })], children: [] };
+    check('a spouse\'s brother or sister who arrives after the wedding is family when S is given (both ways); without S only what familyEver and the fields say',
+      U.isFamily(me2, late, S2) && U.isFamily(late, me2, S2) && !U.isFamily(me2, late) && !U.isFamily(me2, sp2, S2));
+    // P5b: the taste reasons (warm, not outgoing)
+    const wr = U.publicRomance(P('wr', { romance: { crush: 'bob', crushWhy: 'warm' } })), og = U.publicRomance(P('og', { romance: { crush: 'bob', crushWhy: 'outgoing' } }));
+    check('taste reasons (P5b): warm replaces outgoing, in love\'s reasons and as a crush\'s why', U.LOVE_SHAPE.reasons.includes('warm') && !U.LOVE_SHAPE.reasons.includes('outgoing') && wr.crushWhy === 'warm' && !('crushWhy' in og), JSON.stringify({ wr, og }));
+    check('noteFamily writes both sides once, and never more than FAMILY_EVER_MAX ids', U.noteFamily(Sx, half, sib) === true && U.noteFamily(Sx, sib, half) === false && half.familyEver.filter(x => x === 'sib').length === 1 && sib.familyEver.includes('half') && U.FAMILY_EVER_MAX === 500);
+    // the one public view of a romance: an allow-list
+    const full = P('full', { romance: { crush: 'bob', crushWhy: 'smart', partner: 'pat', partnerSince: 3, refusedBy: { x: 1 }, exes: { y: 9 }, pending: { qid: 'q', to: 'z', at: 1 }, wronged: 'w',
+      identity: { gender: 'woman', loves: 'anyone', show: false, askedDay: 2 }, taste: ['smart', 'looks'], favColor: '#fff', pastCrushes: ['old'], engaged: { to: 'pat', day: 4 }, married: { to: 'pat', day: 6 },
+      divorcing: { day: 7 }, spark: { id: 'sp', why: 'brave', since: 1 }, affair: { with: 'af', since: 1, meets: 2 }, affairCool: { id: 'co', until: 99 }, trust: 0.4 } });
+    const pub = U.publicRomance(full), keys = Object.keys(pub).sort().join();
+    full.romance.identity.show = true; const shown = U.publicRomance(full);
+    const odd = U.publicRomance(P('odd', { romance: { partner: '../x', crush: 'ok', crushWhy: 'money', married: { to: 'BAD ID', day: 1 } } }));
+    check('publicRomance is the one door of a romance to the public: partner, crush and why, engaged, married; identity only when shown; nothing private (taste, colour, past crushes, divorcing, spark, affair, cooling, trust, refusals, exes, pending, wronged); odd values dropped',
+      keys === 'crush,crushWhy,engaged,married,partner,partnerSince' && JSON.stringify(shown.identity) === JSON.stringify({ gender: 'woman', loves: 'anyone' }) && !/taste|favColor|past|divorc|spark|affair|trust|refused|exes|pending|wronged|askedDay|#fff|"sp"|"af"|"co"/.test(JSON.stringify(shown))
+        && JSON.stringify(odd) === JSON.stringify({ crush: 'ok' }) && U.publicRomance(P('none')) === null, JSON.stringify({ pub, odd }));
+    // the secret draws: the same salt and key give the same number; another salt, another number; [0, 1)
+    const s1 = U.newSecret(), s2 = U.newSecret(); const d = k => U.saltedDraw(s1, k);
+    const many = Array.from({ length: 2000 }, (_, i) => d(`tempt|c${i}|7`)), mean = many.reduce((n, x) => n + x, 0) / many.length;
+    check('the secret draws: fixed by the salt and the key, different with another salt (so the public code and data cannot redo them), spread over [0, 1)',
+      s1.length === 64 && s1 !== s2 && d('tempt|ann|7') === d('tempt|ann|7') && d('tempt|ann|7') !== U.saltedDraw(s2, 'tempt|ann|7') && many.every(x => x >= 0 && x < 1) && Math.abs(mean - 0.5) < 0.05, JSON.stringify({ mean }));
+    // love in numbers: today's counts are not published; the copy taken when the day turns is, under 3 -> null; fixed shape
+    const SL = { day: 10 };
+    const L = U.loveState(SL); L.counts.married = 5; L.counts.divorces = 2; L.counts.reasons.smart = 4; L.counts.junk = 99; L.counts.reasons.secretName = 7;
+    const before = U.publicLove(SL);
+    SL.day = 11; U.loveRoll(SL, 1); L.counts.married = 50; // today's, not yet published
+    const pubL = U.publicLove(SL);
+    check('love in numbers: nothing before the first day turns; then yesterday\'s totals only (today\'s change unseen), national, every number under 3 as null, only the fixed fields',
+      before === null && pubL.day === 10 && pubL.married === 5 && pubL.divorces === null && pubL.reasons.smart === 4 && pubL.reasons.kind === null && pubL.affairs.active === null && !('junk' in pubL) && !('secretName' in pubL.reasons)
+        && Object.keys(pubL).sort().join() === 'adoptions,affairs,day,divorces,forgiven,identityAsked,married,proposals,reasons,tempted', JSON.stringify(pubL));
+    // Rakyat #1870: the day's turn passes the People box's activeAffairs(S); 3 affairs are published, 2 are not
+    const { activeAffairs } = await import('../src/feelings.ts');
+    const withAffairs = n => ({ day: 21, citizens: Array.from({ length: 2 * n }, (_, i) => ({ id: `af${i}`, romance: { affair: { with: `af${i ^ 1}`, since: 1, meets: 1 } } })).concat([{ id: 'calm', romance: {} }]) });
+    const S3 = withAffairs(3), S2a = withAffairs(2);
+    for (const Sx of [S3, S2a]) { U.loveState(Sx); Sx.love.day = 20; U.loveRoll(Sx, Math.floor(Number(activeAffairs(Sx)) || 0)); }
+    const srv = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+    check('affairs.active: the day\'s turn passes the People box\'s weekly activeAffairsPublic(S) (src/feelings.ts) to loveRoll; 3 affairs are published as 3, 2 as null (under 3)',
+      activeAffairs(S3) === 3 && U.publicLove(S3).affairs.active === 3 && U.publicLove(S2a).affairs.active === null && /loveRoll\(S, Math\.floor\(Number\(activeAffairsPublic\(S\)\)/.test(srv),
+      JSON.stringify({ three: U.publicLove(S3).affairs, two: U.publicLove(S2a).affairs }));
+    // Security run 1647: affairs.active and endedQuietly move once a week (a day that is a multiple of 7), with asOfDay;
+    // every other love number stays daily
+    const SW = { day: 20 }; const LW = U.loveState(SW); LW.day = 19;
+    LW.counts.affairs.endedQuietly = 4; LW.counts.married = 3; U.loveRoll(SW, 6);                       // day 20: no weekly copy yet
+    const d20 = U.publicLove(SW);
+    SW.day = 21; LW.counts.married = 4; U.loveRoll(SW, 5);                                                // day 21: the week's copy
+    const d21 = U.publicLove(SW);
+    SW.day = 22; LW.counts.married = 7; LW.counts.affairs.endedQuietly = 9; U.loveRoll(SW, 8);            // day 22: affairs keep the copy
+    const d22 = U.publicLove(SW);
+    SW.day = 28; U.loveRoll(SW, 8); const d28 = U.publicLove(SW);
+    // Security run 1666: trial adoptions (started, ended), temptations and forgiveness move weekly too
+    const SV = { day: 20 }; const LV = U.loveState(SV); LV.day = 19;
+    Object.assign(LV.counts.adoptions, { trials: 6, ended: 3, official: 5 }); Object.assign(LV.counts.tempted, { n: 9, yes: 4, away: 5 }); Object.assign(LV.counts.forgiven, { yes: 3, no: 4 });
+    U.loveRoll(SV, 0); const v20 = U.publicLove(SV);
+    SV.day = 21; U.loveRoll(SV, 0); const v21 = U.publicLove(SV);
+    Object.assign(LV.counts.adoptions, { trials: 8, ended: 7, official: 9 }); Object.assign(LV.counts.tempted, { n: 12 }); Object.assign(LV.counts.forgiven, { yes: 6 });
+    SV.day = 22; U.loveRoll(SV, 0); const v22 = U.publicLove(SV);
+    check('love: trial adoptions (trials, ended), temptations (n, yes, away) and forgiveness (yes, no) move weekly like the affairs (with asOfDay); official adoptions stay daily',
+      v20.adoptions.trials === null && v20.tempted.n === null && v20.forgiven.no === null && v20.adoptions.official === 5 && v20.tempted.asOfDay === null
+        && v21.adoptions.trials === 6 && v21.adoptions.ended === 3 && v21.tempted.n === 9 && v21.tempted.yes === 4 && v21.tempted.away === 5 && v21.forgiven.yes === 3 && v21.forgiven.no === 4 && v21.forgiven.asOfDay === 20
+        && v22.adoptions.trials === 6 && v22.adoptions.ended === 3 && v22.tempted.n === 9 && v22.forgiven.yes === 3 && v22.adoptions.official === 9 && v22.adoptions.asOfDay === 20,
+      JSON.stringify({ v20: [v20.adoptions, v20.tempted], v21: [v21.adoptions, v21.tempted, v21.forgiven], v22: [v22.adoptions, v22.tempted, v22.forgiven] }));
+    check('love: affairs.active and endedQuietly move only on a day that is a multiple of 7 (with affairs.asOfDay), before that they read null; every other number moves daily',
+      d20.affairs.active === null && d20.affairs.asOfDay === null && d20.married === 3
+        && d21.affairs.active === 5 && d21.affairs.endedQuietly === 4 && d21.affairs.asOfDay === 20 && d21.married === 4
+        && d22.affairs.active === 5 && d22.affairs.endedQuietly === 4 && d22.affairs.asOfDay === 20 && d22.married === 7
+        && d28.affairs.active === 8 && d28.affairs.endedQuietly === 9 && d28.affairs.asOfDay === 27,
+      JSON.stringify({ d20: d20.affairs, d21: d21.affairs, d22: d22.affairs, d28: d28.affairs }));
+    // Security run 1647: ledgerHas for the family's entries looks only after this republic's start
+    {
+      const { openStore } = await import('../src/db.ts');
+      const LD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-famledger-'));
+      const st = openStore(LD);
+      st.append({ day: 1, kind: 'adoption', actor: 'state', data: { child: 'old-kid', parents: ['a', 'b'], day: 1 } });
+      const ref = st.append({ day: 2, kind: 'refounded', actor: 'founders', data: { reason: 'smoke' } });
+      const before = { all: st.ledgerHas('adoption', { child: 'old-kid' }), since: st.ledgerHas('adoption', { child: 'old-kid' }, ref.seq) };
+      st.append({ day: 3, kind: 'adoption', actor: 'state', data: { child: 'new-kid', parents: ['c', 'd'], day: 3 } });
+      const after = st.ledgerHas('adoption', { child: 'new-kid' }, ref.seq);
+      st.close(); try { fs.rmSync(LD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+      const srvSrc = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+      check('ledgerHas(kind, match, since): an entry before this republic\'s start (refounded) does not count, one after does; the server scopes adoption, marriage and divorce this way',
+        before.all === true && before.since === false && after === true && /FAMILY_KINDS = new Set\(\['adoption', 'marriage', 'divorce'\]\)/.test(srvSrc) && /FAMILY_KINDS\.has\(kind\) \? republicSince\(\)/.test(srvSrc),
+        JSON.stringify({ before, after }));
+    }
+  }
+  // the family package on a real server: every private field filled with a unique marker (and the secret salt) never
+  // appears in any GET; the public part (married, identity when shown, an official adoption) does; love is yesterday's;
+  // boot recovery replays only this republic's entries, never one dated after today; a reset brings a new salt
+  async function familyServerChecks() {
+    const { openStore } = await import('../src/db.ts');
+    const U = await import('../src/util.ts');
+    const { CITIES } = await import('../src/cities.ts');
+    const FD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-family-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const boot = async () => {
+      const port = await freePort();
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: FD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
+      let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
+      const B = `http://127.0.0.1:${port}`;
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      return { ch, B, log: () => log };
+    };
+    const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
+    let s = await boot();
+    // two outside agents (P13, owner: they may take part in an affair): O1 will be the partner who is betrayed, O2 has an
+    // affair of its own; their own endpoints are read with their keys below
+    const regO = async (name, ip) => { const r = await fetch(s.B + '/api/v1/agents/register', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, body: JSON.stringify({ name, brain: { type: 'remote' } }) }); const j = await r.json().catch(() => ({})); return { id: j.data?.agent?.id, key: j.data?.api_key }; };
+    const O1 = await regO('Outsider One', '198.51.100.71'), O2 = await regO('Outsider Two', '198.51.100.72');
+    await wait(4500); await stop(s.ch);
+    let st = openStore(FD); const L = st.loadState();
+    const [A, B, C, D, E1, E2, F] = L.citizens.slice(2, 9);
+    const salt = L.secrets?.draw;
+    // private markers (every one must stay inside)
+    A.romance = { crush: null, partner: B.id, partnerSince: 2, refusedBy: { 'mkx-refused-01': 1 }, exes: { 'mkx-ex-01': 99 }, wronged: 'mkx-wronged-01',
+      identity: { gender: 'neither', loves: 'anyone', show: false, askedDay: 4242.0001 }, taste: ['mkxtaste01', 'smart'], favColor: 'mkxcolor01', pastCrushes: ['mkx-past-01'],
+      married: { to: B.id, day: 3 }, divorcing: { day: 4242.0002 }, spark: { id: 'mkx-spark-01', why: 'mkxwhy01', since: 4242.0003 }, affair: { with: 'mkx-affair-01', since: 4242.0004, meets: 4242.0005 },
+      affairCool: { id: 'mkx-cool-01', until: 4242.0006 }, trust: 0.42420007 };
+    B.romance = { crush: null, partner: A.id, partnerSince: 2, refusedBy: {}, exes: {}, married: { to: A.id, day: 3 } };
+    A.acts = { help: 4242.0008, talk: 4242.0009, volunteer: 4242.0011, lowHelp: 4242.0012 };
+    A.bonds = [...(A.bonds || []), { id: B.id, w: 0.5, kind: 'partner', since: 2, lowHelp: 4242.0013 }];
+    A.familyEver = ['mkx-family-01'];
+    C.adopt = { by: ['mkx-adopt-a', 'mkx-adopt-b'], day: 4242.0014, stage: 'trial', trialUntil: 4242.0015, again: { day: 4242.0052, yes: 'mkx-again-01' }, lessons: [{ text: 'mkx-lesson-01', day: 4242.0053 }], leaveAsked: 4242.0054 };
+    // Rakyat #1878: the private adoption fields on an adopter and on an official adoptee too
+    A.adoptNoUntil = 4242.0051; A.romance.adoptNext = { day: 4242.0055, note: 'mkx-adoptnext-01' };
+    D.romance = { crush: null, partner: null, refusedBy: {}, exes: {}, identity: { gender: 'woman', loves: 'anyone', show: true, askedDay: 1 } };
+    F.adopt = { by: [A.id, B.id], day: 4, stage: 'family', again: { day: 4242.0056 }, lessons: ['mkx-lesson-02'], leaveAsked: 4242.0057 };
+    // the border's private address hashes (Rakyat #1849): childAddr beside the banned list
+    L.border = { ...(L.border || { open: true, banned: [] }), banned: [...(L.border?.banned || []), 'mkx-banned-hash-01'], childAddr: { 'mkx-child-addr-01': 4242.0041 } };
+    // P13: O1 (outside) is married to P, who has a secret affair with Q; O2 (outside) has its own affair with R
+    const [P, Q, R] = L.citizens.slice(10, 13);
+    const o1 = L.citizens.find(x => x.id === O1.id), o2 = L.citizens.find(x => x.id === O2.id);
+    const rom = o => ({ crush: null, partner: null, refusedBy: {}, exes: {}, ...o });
+    if (o1 && o2) {
+      o1.romance = rom({ partner: P.id, partnerSince: 1, married: { to: P.id, day: 2 } });
+      P.romance = rom({ partner: o1.id, partnerSince: 1, married: { to: o1.id, day: 2 }, spark: { id: Q.id, why: 'mkxwhy-p', since: 4242.0020 }, affair: { with: Q.id, since: 4242.0021, meets: 4242.0022 } });
+      Q.romance = rom({ affair: { with: P.id, since: 4242.0023, meets: 4242.0024 }, affairCool: { id: 'mkx-cool-q', until: 4242.0025 } });
+      o2.romance = rom({ affair: { with: R.id, since: 4242.0031, meets: 4242.0032 }, spark: { id: R.id, why: 'brave', since: 4242.0033 } });
+      R.romance = rom({ affair: { with: o2.id, since: 4242.0034, meets: 4242.0035 } });
+    }
+    L.love = { counts: U.cleanLove({ married: 6, divorces: 2, reasons: { smart: 3 } }), yesterday: { ...U.cleanLove({ married: 5, divorces: 2, reasons: { smart: 3, brave: 1 } }), day: L.day - 1 }, day: L.day };
+    // boot recovery: a child_born before the last `refounded` (another republic's), one dated after today, and a wedding
+    // the state does not show
+    const kOld = U.childIdFor(A.id, B.id, 91), kFuture = U.childIdFor(A.id, B.id, 92);
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: kOld, parents: [A.id, B.id], day: L.day, grant: 0 } });
+    st.append({ day: L.day, kind: 'refounded', actor: 'founders', data: { reason: 'smoke' } });
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: kFuture, parents: [A.id, B.id], day: L.day + 5, grant: 0 } });
+    const [w1, w2] = [E1.id, E2.id].sort();
+    st.append({ day: L.day, kind: 'marriage', actor: 'state', data: { a: w1, b: w2, day: L.day, fee: 0 } });
+    // Security run 1647: an adoption whose student is already family of both parents for ever (adopted, then left) is
+    // not replayed at boot
+    const G = L.citizens[13]; G.familyEver = [A.id, B.id]; delete G.adopt;
+    st.append({ day: L.day, kind: 'adoption', actor: 'state', data: { child: G.id, parents: [A.id, B.id], day: L.day, grant: 0, lineage: null } });
+    st.saveState(L, { full: true }); st.close();
+    s = await boot();
+    try {
+      const get2 = async p => { const r = await fetch(s.B + p); return { status: r.status, text: await r.text() }; };
+      const paths = ['/api/state', '/api/state?parts=love,kids,daily,school,underworld', '/api/map', '/api/health', '/api/citizens?size=200', '/api/citizens?size=200&page=2', '/api/citizens?lite=1&size=2000',
+        ...[A, B, C, D, F, P, Q, R].map(x => `/api/citizens/${x.id}`), ...[O1.id, O2.id].filter(Boolean).map(id => `/api/citizens/${id}`), '/api/children', '/api/v1/providers', '/api/v1/offices', '/api/v1/training', ...CITIES.map(c => `/api/whereabouts?city=${c.id}`), '/api/jobs', '/api/policies', '/api/aspirations', '/api/bench', '/api/news',
+        '/api/census', '/api/ledger?limit=500', '/api/decisions?limit=500', '/api/elections',
+        ...['community_hall', 'cafe', 'university', 'primary_school', 'data_center', 'court', 'city_hall', 'library', 'hospital', 'market'].flatMap(t => [`/api/place/${t}`, `/api/place/${t}?city=${A.city}`])];
+      const got = []; for (const p of paths) got.push([p, await get2(p)]);
+      // the live stream for a moment
+      const sse = await new Promise(resolve => { let buf = ''; const r = http.get(s.B + '/api/stream', res => { res.on('data', c => { buf += c; }); }); setTimeout(() => { r.destroy(); resolve(buf); }, 2500); });
+      const markers = ['mkx', '4242.00', '0.4242', salt];
+      const leaks = [...got.map(([p, r]) => [p, r.text]), ['/api/stream', sse]].flatMap(([p, t]) => markers.filter(m => m && t.includes(m)).map(m => `${p}: ${m.slice(0, 8)}`));
+      const bad = got.filter(([, r]) => r.status !== 200).map(([p, r]) => `${p} ${r.status}`);
+      check('no private field of the family package (identity not shown, taste, colour, past crushes, divorcing, spark, affair, cooling, trust, refusals, exes, wronged, acts, a bond\'s lowHelp, an adoption trial, an adoption\'s again/lessons/leaveAsked, adoptNoUntil, romance.adoptNext, familyEver, the border\'s banned and childAddr hashes) nor the secret salt appears in any GET or the live stream',
+        leaks.length === 0 && bad.length === 0 && typeof salt === 'string' && salt.length === 64, JSON.stringify({ leaks: leaks.slice(0, 8), bad }));
+      // the outside agents' own endpoints (with their keys): O1, betrayed, gets no hint of P's affair (no marker, Q not in
+      // its romance); O2 sees nothing of anyone else's secrets (its own affair may be told to it, nobody else's)
+      const asAgent = async (key, p) => { const r = await fetch(s.B + p, { headers: { authorization: `Bearer ${key}` } }); return { status: r.status, text: await r.text() }; };
+      const agentPaths = ['/api/v1/home', '/api/v1/agents/me', '/api/v1/providers', '/api/v1/offices', '/api/v1/training'];
+      const o1Got = [], o2Got = []; for (const p of agentPaths) { o1Got.push([p, await asAgent(O1.key, p)]); o2Got.push([p, await asAgent(O2.key, p)]); }
+      const others = ['mkx', '4242.000', '4242.001', '4242.002', salt];
+      const o1Leaks = o1Got.flatMap(([p, r]) => [...others, '4242.003'].filter(m => r.text.includes(m)).map(m => `${p}: ${m.slice(0, 8)}`));
+      const o2Leaks = o2Got.flatMap(([p, r]) => others.filter(m => r.text.includes(m)).map(m => `${p}: ${m.slice(0, 8)}`));
+      const o1Me = (() => { try { return JSON.parse(o1Got[1][1].text).data || {}; } catch { return {}; } })();
+      check('outside agents (P13): the betrayed partner (O1) gets no hint of the affair on its home, its own record or any agent endpoint; the agent with an affair (O2) sees nobody else\'s secret; nothing private reaches either',
+        !!O1.key && !!O2.key && o1Got.every(([, r]) => r.status === 200) && o2Got.every(([, r]) => r.status === 200) && o1Leaks.length === 0 && o2Leaks.length === 0 && !JSON.stringify(o1Me.romance || {}).includes(Q.id),
+        JSON.stringify({ o1: o1Leaks.slice(0, 6), o2: o2Leaks.slice(0, 6), status: [...o1Got, ...o2Got].map(([p, r]) => `${p}:${r.status}`).filter(x => !/:200$/.test(x)) }));
+      const pa = JSON.parse(got.find(([p]) => p === `/api/citizens/${A.id}`)[1].text).citizen, pd = JSON.parse(got.find(([p]) => p === `/api/citizens/${D.id}`)[1].text).citizen;
+      const pc = JSON.parse(got.find(([p]) => p === `/api/citizens/${C.id}`)[1].text).citizen, pf = JSON.parse(got.find(([p]) => p === `/api/citizens/${F.id}`)[1].text).citizen;
+      check('the public part shows: married (to whom, by name, since when) and the partner; an identity only when its citizen chose to show it; an official adoption (adopted), never a trial',
+        pa.romance?.married?.to === B.id && pa.romance.married.name === B.name && pa.romance.married.day === 3 && pa.romance.partner === B.id && !('identity' in pa.romance)
+          && JSON.stringify(pd.romance?.identity) === JSON.stringify({ gender: 'woman', loves: 'anyone' }) && pf.adopted === true && !('adopted' in pc) && !('adopt' in pc),
+        JSON.stringify({ a: pa.romance, d: pd.romance, c: Object.keys(pc).filter(k => /adopt/.test(k)), f: pf.adopted }));
+      const love = JSON.parse(got[0][1].text).love;
+      check('/api/state.love is yesterday\'s copy (married 5, not today\'s 6), national, every number under 3 as null',
+        love?.married === 5 && love.divorces === null && love.reasons?.smart === 3 && love.reasons.brave === null && love.day === L.day - 1, JSON.stringify(love));
+      const gv = JSON.parse((await get2(`/api/citizens/${G.id}`)).text).citizen;
+      check('boot recovery skips an adoption whose student is already family of both parents for ever (nothing replayed, nothing counted as missing)',
+        gv && !('adopted' in gv) && !/[1-9]\d* adoption and/.test(s.log()), JSON.stringify({ adopted: gv?.adopted ?? null, log: s.log().split('\n').filter(l => /\[family\]/.test(l)).join(' | ').slice(0, 200) }));
+      const kOldV = await get2(`/api/citizens/${kOld}`), kFutV = await get2(`/api/citizens/${kFuture}`);
+      const e1 = JSON.parse((await get2(`/api/citizens/${E1.id}`)).text).citizen;
+      check('boot recovery replays only this republic\'s entries (none before the last refounded/genesis) and none dated after today; a wedding not in the state is restored by the People box\'s hook, or named in one log line',
+        kOldV.status === 404 && kFutV.status === 404 && (e1?.romance?.married?.to === E2.id || /marriage entr/.test(s.log())), JSON.stringify({ old: kOldV.status, future: kFutV.status, e1: e1?.romance || null, log: s.log().split('\n').filter(l => /family|children/.test(l)).join(' | ').slice(0, 300) }));
+      // a reset is a new republic: a new salt
+      await fetch(s.B + '/api/admin/reset', { method: 'POST', headers: { 'content-type': 'application/json', 'x-admin-token': TOKEN }, body: '{}' });
+      await wait(4500);
+    } finally { await stop(s.ch); }
+    st = openStore(FD); const after = st.loadState(); st.close();
+    check('the secret salt is kept in the saved state and is new after a reset (a new republic)', typeof after.secrets?.draw === 'string' && after.secrets.draw.length === 64 && after.secrets.draw !== salt);
+    try { fs.rmSync(FD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+  }
   // Amendment 7 (v8): applied to an older republic exactly once, also when the process stops after the ledger entry
   // but before the state is saved; only Art. 14, 20 and 24 change; the exam keys agree with the new text
   async function amendmentChecks() {
@@ -766,21 +997,28 @@ try {
     const mkctx = S => ({ S, say: () => { said++; }, decide: () => { decided++; }, save() {}, flush: () => { flushed++; },
       record: (kind, actor, data) => st.append({ day: S.day, kind, actor, data }), ledgerHas: (k, m) => st.ledgerHas(k, m) });
     const old = () => ({ day: 40, constitutionVersion: 7, amendments: [1, 2, 3, 4, 5, 6].map(i => ({ v: i + 1, title: `old ${i}` })) });
+    // (from v7 the republic now takes the amendments still to come: v8, then v9 and any later one, each once)
+    const later = C.LATEST - 7;
     const S1 = old(); C.applyAmendments(mkctx(S1));
     const after1 = { v: S1.constitutionVersion, said, decided, flushed, entries: st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length };
-    // the process stopped after the ledger entry, before the save: the state on disk is still v7
+    // the process stopped after the ledger entries, before the save: the state on disk is still v7
     const S2 = old(); C.applyAmendments(mkctx(S2));
     const after2 = { v: S2.constitutionVersion, said, decided, entries: st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length, listed: S2.amendments.filter(a => a.v === 8).length };
-    // and once saved at v8, nothing more happens
+    // and once saved at the latest version, nothing more happens
     C.applyAmendments(mkctx(S1));
-    check('Amendment 7 on an older republic (v7): applied once (announced, decided, one ledger entry, saved at once); a restart before the save brings v8 without a second entry or announcement; at v8 nothing happens',
-      after1.v === 8 && after1.said === 1 && after1.decided === 1 && after1.flushed === 1 && after1.entries === 1 && after2.v === 8 && after2.said === 1 && after2.decided === 1 && after2.entries === 1 && after2.listed === 1
-        && st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length === 1 && S1.amendments.filter(a => a.v === 8).length === 1, JSON.stringify({ after1, after2 }));
+    check('Amendment 7 on an older republic (v7): applied once (announced, decided, one ledger entry, saved at once); a restart before the save brings the version up without a second entry or announcement; at the latest version nothing happens',
+      after1.v === C.LATEST && after1.said === later && after1.decided === later && after1.flushed === 1 && after1.entries === 1 && after2.v === C.LATEST && after2.said === later && after2.decided === later && after2.entries === 1 && after2.listed === 1
+        && st.page(0, 500, 'amendment').every((e, i, all) => all.filter(x => x.data.version === e.data.version).length === 1) && S1.amendments.filter(a => a.v === 8).length === 1, JSON.stringify({ after1, after2 }));
+    // Amendment 8 (v9, families): a new Article 26 only; every earlier article is word for word as in v8
+    const v9 = C.VERSIONS[9];
+    check('Amendment 8 (v9, families) adds Article 26 only: a family by everyone\'s free choice, the same rules for every couple, no courting within a family, matters of the heart are not crimes; Art. 1-25 unchanged',
+      v9.length === C.VERSIONS[8].length + 1 && v9.slice(0, -1).every((a, i) => JSON.stringify(a) === JSON.stringify(C.VERSIONS[8][i])) && v9.at(-1).n === 26
+        && /free choice of everyone in it/.test(v9.at(-1).text) && /same rules hold for every couple/.test(v9.at(-1).text) && /not crimes/.test(v9.at(-1).text) && C.AMENDMENTS.some(a => a.v === 9 && /Amendment 8/.test(a.title)));
     const v7 = C.VERSIONS[7], v8 = C.VERSIONS[8];
     const changed = v8.filter((a, i) => a.text !== v7[i].text || a.title !== v7[i].title || a.n !== v7[i].n).map(a => a.n);
     const t = n => v8.find(a => a.n === n).text;
     check('Amendment 7 changes only Art. 14, 20 and 24, word for word as approved, and keeps the rest of each article',
-      changed.join() === '14,20,24' && v8.length === v7.length && C.LATEST === 8 && C.CONSTITUTION === v8
+      changed.join() === '14,20,24' && v8.length === v7.length && C.LATEST >= 8 && C.CONSTITUTION === C.VERSIONS[C.LATEST]
         && t(14).includes('Every citizen of at least 3 days who has finished their training may vote, including those in jail; an agent from outside also needs three answered questions of the republic.') && !t(14).includes('Every citizen of at least 3 days may vote')
         && t(20).includes('if at least 15% of the citizens who may sign (and at least 3) sign') && t(24).includes('Citizens born with the republic vote from the founding; citizens born later vote from the day they graduate; citizens who arrive later vote after three days.')
         && t(14).startsWith('The Election Commission runs every election') && t(14).endsWith('There is no automatic renewal.') && t(24).startsWith('The republic has five cities'),
@@ -988,7 +1226,7 @@ try {
   const am8 = ((await get('/api/ledger?kind=amendment&limit=100')).entries || []).filter(e => e.data?.version === 8);
   const art = n => s0.config.constitution.find(a => a.n === n)?.text || '';
   check('Amendment 7 (v8, voting after graduation) is in force in a new republic: Art. 14, 20 and 24 carry the new sentences, one ledger entry',
-    s0.config.constitutionVersion === 8 && /who has finished their training may vote/.test(art(14)) && /15% of the citizens who may sign/.test(art(20)) && /citizens born later vote from the day they graduate/.test(art(24)) && am8.length === 1,
+    s0.config.constitutionVersion >= 9 && s0.config.constitution.some(a => a.n === 26 && /free choice/.test(a.text)) && /who has finished their training may vote/.test(art(14)) && /15% of the citizens who may sign/.test(art(20)) && /citizens born later vote from the day they graduate/.test(art(24)) && am8.length === 1,
     JSON.stringify({ v: s0.config.constitutionVersion, entries: am8.length }));
 
   // --- Academy + President
@@ -1599,6 +1837,8 @@ try {
   await childrenServerChecks();
   await amendmentChecks();
   await schoolSlotsChecks();
+  await familyUnitChecks();
+  await familyServerChecks();
   check('no server errors logged', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 400));
 } catch (e) {
   fail++; console.log('  FAIL crashed', e);

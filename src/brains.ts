@@ -255,15 +255,20 @@ function noteTooLong(kind, tokens, chars) {
 // when and whether the runner has it; never the prompt itself
 // A ballot (kind 'vote') or a reasoned judgement (reason: true) is never listed by who, only counted in `voting`: the
 // sample's split is published, so a name next to "deciding a vote" would tie a citizen to their ballot (Security #1615)
+// (nikah-selingkuh, Security 6) an ALLOW-list of the kinds that may be shown with who is waiting: anything else (the
+// family package's questions: identity, taste, proposals, divorce, temptation, adoption..., and any kind added later)
+// is only counted, like a ballot
+export const LISTED_KINDS = new Set(['exam', 'life', 'train', 'night', 'poke', 'bench', 'question']);
 export function localQueueView(limit = 60) {
-  const out = []; let voting = 0;
+  const out = []; let voting = 0, hidden = 0;
   for (const j of LOCAL.jobs.values()) {
     if (j.answer != null || !j.agent) continue;
     if (j.kind === 'vote' || j.reason) { voting++; continue; }
+    if (!LISTED_KINDS.has(j.kind || 'question')) { hidden++; continue; }
     out.push({ agent: j.agent, kind: j.kind || 'question', since: j.createdAt, leased: !!j.leasedAt });
   }
   out.sort((x, y) => x.since - y.since);
-  return { total: out.length, list: out.slice(0, Math.max(0, limit)), voting };
+  return { total: out.length, list: out.slice(0, Math.max(0, limit)), voting, hidden };
 }
 export function localStatus() { return { online: localOnline(), model: LOCAL.model, queued: [...LOCAL.jobs.values()].filter(j => j.answer == null).length, answered: LOCAL.answered, expired: LOCAL.expired, trainExpired: LOCAL.trainExpired, tooLong: LOCAL.tooLong, ctx: LOCAL_CTX, trainShare: LOCAL_TRAIN_SHARE,
   // jobs: every job held (open + answered and not yet collected); uncollected / abandoned: jobs swept because their
@@ -641,6 +646,9 @@ export function saveExample(ctx, { question, teacher, explanation = '', student 
   const dom = cleanDomain(domain) || cleanDomain(pur.match(/^school:([a-z0-9_]+)/i)?.[1]) || 'general';
   const eng = scrub(teacherEngine, 80);
   const kind = /^claude:/.test(eng) ? 'claude' : /^openrouter:/.test(eng) ? 'openrouter' : 'other';
+  // the family package's private questions never enter the dataset (Security 7): purpose <kind> or behavior:<kind>
+  const purKind = pur.toLowerCase().replace(/^behavior:/, '').split(':')[0];
+  if (PRIVATE_KINDS.has(purKind)) { D.private = (D.private || 0) + 1; return false; }
   // a child's lesson answered by Claude never enters the LoRA set (bayi-ai F10)
   if (/^kid:/i.test(pur) && kind === 'claude') { D.kidClaude = (D.kidClaude || 0) + 1; return false; }
   const id = ctx.trainExample({ day: ctx.S?.day ?? 0, purpose: pur, domain: dom, question: q, teacher: t, explanation: scrub(explanation, 4000), student: scrub(student, 2000), score: sc,
@@ -705,6 +713,10 @@ export async function distillBehavior(ctx, a, { purpose, system, user, format = 
 // Returns { text, engine } or { pending: true } (remote agent has not answered yet).
 // qid must be stable across ticks for the same question.
 export const REMOTE_WAIT_MS = 150000; // a self-run agent has 2.5 minutes to answer
+// the question kinds of the family package (Rakyat's qids: who, propose, marry, divorce, tempt, third, guilt, forgive,
+// adopt, adoptee, adopt2, adoptp, family, leave): private, never distilled or saved, hidden in the data centre's queue
+export const PRIVATE_KINDS = new Set(['who', 'identity', 'taste', 'propose', 'marry', 'divorce', 'tempt', 'third', 'guilt', 'forgive', 'affair',
+  'adopt', 'adoptee', 'adopt2', 'adoptp', 'family', 'leave', 'romance', 'confess']);
 
 // A hosted brain never stalls the tick (security run 1506): the call runs in the background and the caller is told
 // { pending: true } until it is ready, as with the local brain; it asks again with the same qid. At most
@@ -765,6 +777,9 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   // a child (bayi-ai): always the free local brain (or offline), never a paid model, never a behaviour example; its
   // paid help is teach() with purpose kid:<field>, under its own cap
   if (isChild(a)) { paid = false; distill = false; }
+  // the family package's private questions (nikah-selingkuh, Security 7): never a behaviour example, whatever the caller
+  // passed; their answers never reach the dataset (saveExample refuses their purposes too)
+  if (PRIVATE_KINDS.has(kind)) distill = false;
   const b = a.brain;
   // an agent with its own brain is never asked a free-only thought: a hosted brain would bill its owner's API key,
   // and a remote one would get its inbox (ballots, exams) filled with idle questions such as a visitor's poke

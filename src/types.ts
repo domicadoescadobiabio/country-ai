@@ -28,7 +28,15 @@ export interface Answer { q: string; chosen: string; right: string; ok: boolean;
 export interface Qualification { day: number; score: number; total: number; grandfathered?: boolean }
 
 export type BondKind = 'best_friend' | 'friend' | 'crush' | 'neighbour' | 'rival' | 'mentor' | 'partner';
-export interface Bond { id: string; w: number; kind: BondKind | string; since: number; n?: number; last?: number }
+/** lowHelp (private): how often this person helped or talked with me while my mood was below -0.2 ("there for me") */
+export interface Bond { id: string; w: number; kind: BondKind | string; since: number; n?: number; last?: number; lowHelp?: number }
+/** why one AI is drawn to another (nikah-selingkuh P5, P5b): the eight a citizen may pick as their taste, from real data
+ *  (warm replaces outgoing, owner 29 Dec) */
+export type TasteReason = 'smart' | 'gifted' | 'looks' | 'alike' | 'opposite' | 'respected' | 'brave' | 'warm';
+/** a crush's reason: a taste reason, or one that draws everyone (kind: acts.help; there_for_me: bond.lowHelp) */
+export type CrushReason = TasteReason | 'kind' | 'there_for_me';
+export type Gender = 'woman' | 'man' | 'neither' | 'unsaid';
+export type Loves = 'women' | 'men' | 'anyone' | 'unsaid';
 /** a citizen's romance (src/feelings.ts): days are republic days, ids are citizen ids */
 export interface Romance {
   crush: string | null;
@@ -46,6 +54,49 @@ export interface Romance {
   leaveOfferedDay?: number;
   /** the partner who wronged them, when leaving is offered for that reason */
   wronged?: string | null;
+  // ---- marriage, affairs, identity (nikah-selingkuh P1-P16). PUBLIC only through publicRomance (src/util.ts), an
+  // allow-list: partner, crush, crushWhy, engaged, married, and identity when show is true. Everything else here is
+  // private: never in an API, the ledger, a log, the map, a feed or another citizen's prompt.
+  /** chosen by the citizen (once); shown on their own profile only when show is true */
+  identity?: { gender: Gender; loves: Loves; show: boolean; askedDay: number };
+  /** private: the two reasons they picked, and their favourite robot colour (for 'looks') */
+  taste?: TasteReason[];
+  favColor?: string | null;
+  /** public on the one who has the crush (like crush): why */
+  crushWhy?: CrushReason | null;
+  /** private: everyone they had a crush on or who had one on them (at most 16), for the adoption rule A7 */
+  pastCrushes?: string[];
+  /** public */
+  engaged?: { to: string; day: number } | null;
+  married?: { to: string; day: number } | null;
+  /** private until the divorce is done */
+  divorcing?: { day: number } | null;
+  /** private: tempted by someone (never a bond kind, never crush) */
+  spark?: { id: string; why: CrushReason; since: number; askedDay?: number; calmUntil?: number } | null;
+  /** private, on BOTH sides */
+  affair?: { with: string; since: number; meets: number; lastMeet?: number; guiltDay?: number } | null;
+  /** private: no new affair with this one until `until` */
+  affairCool?: { id: string; until: number } | null;
+  /** private: 0..1 trust in the partner */
+  trust?: number;
+  /** private (Rakyat #1878): when this couple may next be asked about adopting */
+  adoptNext?: any;
+}
+/** a student's adoption (adopsi.md A3-A9): trial is private (P11), family is public on the profiles (adopted), left
+ *  keeps the family bar for ever (familyEver) */
+export interface Adoption { by: [string, string]; day: number; stage: 'trial' | 'family' | 'left'; trialUntil?: number; outside?: boolean;
+  /** private (Rakyat #1878): the second ask, the trial's lessons, the "may leave" question asked */
+  again?: any; lessons?: any; leaveAsked?: any }
+/** the love counters (all whole numbers, running totals; affairs.active is the number of affairs at the day's turn) */
+export interface LoveCounts {
+  reasons: Record<CrushReason, number>;
+  proposals: { asked: number; yes: number; notYet: number };
+  married: number; divorces: number;
+  tempted: { n: number; yes: number; away: number };
+  affairs: { active: number; caught: number; confessed: number; endedQuietly: number };
+  forgiven: { yes: number; no: number };
+  adoptions: { asked: number; trials: number; official: number; ended: number; left: number };
+  identityAsked: number;
 }
 export interface Citizen {
   id: string;
@@ -61,6 +112,16 @@ export interface Citizen {
   children?: string[];
   /** 'outside' when a parent was an outside agent (origin 'registered') at the birth (F4); counted in outsideShare later */
   lineage?: 'outside';
+  /** private counters from the release of the family package on (src/daily.ts doAct): helped, talked, volunteered, and
+   *  helped someone whose mood was low */
+  acts?: { help: number; talk: number; volunteer: number; lowHelp: number };
+  /** a student adopted by a couple (stage trial is private; only `adopted: true` for stage family is ever shown) */
+  adopt?: Adoption;
+  /** private (Rakyat #1878): no adoption offer to this one until that day */
+  adoptNoUntil?: number;
+  /** private: ids that are family of this citizen FOR EVER (parents, children, siblings, adoptive and in-law family),
+   *  written two-way by noteFamily and never cleared (after a divorce, a student leaving, a death): isFamily reads it */
+  familyEver?: string[];
   /** a child's school years: stage sd | smp | sma while in S.children; 'uni' once moved to S.citizens (promoteChild) */
   childhood?: { stage: 'sd' | 'smp' | 'sma' | 'uni' | 'adult'; since: number; born: number; lessons?: number; right?: number; recent?: string };
   status: Status;
@@ -193,6 +254,20 @@ export interface State {
   children: Citizen[];
   /** the children's numbers, under 2 KB whatever their count (src/daily.ts keeps them): births, by stage, learning */
   kids?: { v: number; births?: { total: number; day?: number; today?: number }; byStage?: Record<string, number>; measure?: any };
+  /** love in numbers (nikah-selingkuh P12): counts = running totals the People box adds to (LOVE_SHAPE in src/util.ts);
+   *  yesterday = the copy taken when the day turned, the only one published (/api/state.love, under 3 -> null) */
+  love?: { counts: LoveCounts; yesterday: (LoveCounts & { day: number; weeklyAsOf?: number | null; affairsAsOf?: number | null }) | null; day: number;
+    /** the weekly copy (src/util.ts LOVE_WEEKLY: affairs, trial adoptions, temptations, forgiveness), taken on a day
+     *  that is a multiple of 7; affairsWeek is the older form (the two affair numbers only), still read */
+    weekly?: { asOfDay: number; values: Record<string, Record<string, number>> };
+    affairsWeek?: { active: number; endedQuietly: number; asOfDay: number } };
+  /** secret salts for the draws (tempted, caught, guilt, adoption matching, question schedule): made at the founding,
+   *  never in an API, the ledger or a log (Security condition 5). Read through ctx.draw(key) */
+  secrets?: { draw: string };
+  /** the border for outside agents (src/registry.mjs, server.mjs). PRIVATE except open (config.outside): the salt, the
+   *  banned address hashes, the day's registrations per address hash, and childAddr = { <address hash>: day } of the
+   *  last birth or adoption with an outside parent from that address (Rakyat #1849); never in an API, ledger or log */
+  border?: { open: boolean; banned: string[]; salt?: string; surgeUntil?: number; regToday?: { day: number; n: Record<string, number> }; childAddr?: Record<string, number> };
   seats: Record<string, string[]>;
   treasury: number;
   policy: { taxRate: number; ubi: number; wage: number; wageCap: number; finePct?: number; borderLevel?: number };
@@ -255,6 +330,9 @@ export interface Ctx {
   addChild?(a: Citizen): Citizen | null;
   /** move a child to the citizens in one step and save it in one transaction; the citizen, or null */
   promoteChild?(id: string): Citizen | null;
+  /** a draw in [0, 1) fixed by the key and the republic's secret salt (S.secrets.draw): the same key gives the same
+   *  number, and nobody without the salt can compute it (tempted, caught, guilt, adoption matching, schedules) */
+  draw?(key: string): number;
   pendingGuest: unknown;
 }
 

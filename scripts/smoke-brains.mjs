@@ -716,6 +716,28 @@ try {
     const v = localQueueView(60);
     check('ballot privacy at the source: a ballot or a reasoned judgement alone never lists its citizen (only counted in voting); a voter with another job waiting is listed for that job only (kind life)',
       v.voting === 3 && v.list.map(x => x.agent).join() === 'bv2' && v.list[0].kind === 'life' && !v.list.some(x => x.kind === 'vote'), JSON.stringify(v));
+    // the family package (Security 6, 7): its questions are never listed with who waits (an allow-list of kinds: any
+    // new kind is hidden too), never a behaviour example, never a dataset row
+    const { PRIVATE_KINDS, LISTED_KINDS, behaviorWanted } = await import('../src/brains.ts');
+    _resetLocal(); workerPull(0);
+    const fam = ['who', 'propose', 'marry', 'divorce', 'tempt', 'third', 'guilt', 'forgive', 'adopt', 'adoptee', 'adopt2', 'adoptp', 'some_future_kind'];
+    for (const k of fam) await think(qctx, cit(`fp-${k}`), `q-fp-${k}`, { system: 's', user: `A private question (${k}).`, kind: k, distill: 'life' });
+    const fv = localQueueView(60);
+    // distill is forced off: a 'tempt' answered by the local brain, asked with distill 'life', never asks Claude for an example
+    let claudeAsked = 0;
+    const dxctx = { ...qctx, llm: { enabled: true, hasClaude: true, hasOR: false, askDetailed: async () => { claudeAsked++; return { text: '{"act":"rest","why":"x"}', via: 'claude:test', cost: 0 }; } } };
+    const dxCit = cit('fp-dx');
+    const p1 = await think(dxctx, dxCit, 'q-fp-dx', { system: 's', user: 'Private.', kind: 'tempt', distill: 'life', format: 'json' });
+    workerPull(16); workerAnswer('q-fp-dx', '{"distance":10,"talk":80,"secret":5}', 'test');
+    const r1 = await think(dxctx, dxCit, 'q-fp-dx', { system: 's', user: 'Private.', kind: 'tempt', distill: 'life', format: 'json' });
+    await new Promise(res => setTimeout(res, 20));
+    const kept = []; const dctx = { S: { day: 1 }, trainExample: e => { kept.push(e); return kept.length; } };
+    const saved = ['tempt', 'behavior:propose', 'adopt:x', 'forgive'].map(p => saveExample(dctx, { question: `Q ${p}? A) x B) y`, teacher: 'B) y', teacherEngine: 'openrouter:x', purpose: p, answerKey: 'B' }));
+    void behaviorWanted;
+    check('the family package\'s questions: never listed in the data centre\'s queue (only counted; a kind not on the allow-list too), never a behaviour example (distill forced off), never a dataset row (saveExample refuses them)',
+      fv.list.length === 0 && fv.hidden === fam.length && fv.voting === 0 && fam.every(k => k === 'some_future_kind' || PRIVATE_KINDS.has(k)) && !fam.some(k => LISTED_KINDS.has(k)) && saved.every(x => x === false) && kept.length === 0
+        && p1.pending === true && !!r1.text && claudeAsked === 0,
+      JSON.stringify({ hidden: fv.hidden, listed: fv.list.map(x => x.kind), saved, p1, r1, claudeAsked }));
   }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 

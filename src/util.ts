@@ -422,12 +422,152 @@ export function moneyOf(S: any): { supply: number; wallets: number; debt: number
   for (const list of [S?.citizens || [], S?.children || []]) for (const a of list) { wallets += Number(a?.wallet) || 0; debt += Number(a?.debt) || 0; }
   return { supply: (Number(S?.treasury) || 0) + wallets, wallets, debt };
 }
-// Family (F6): parent and child, and brothers and sisters (sharing one parent or two); never a couple, also as adults.
-// Reads the parents/children fields only, so it works for a child, a citizen, and either side.
-export function isFamily(a: any, b: any): boolean {
-  if (!a || !b || a.id === b.id) return false;
+// Family (F6, nikah-selingkuh P2, Security 3): never a couple, a proposal or an affair, also as adults, FOR EVER.
+//  - by blood or adoption: parent and child (either side's parents/children), brothers and sisters (one parent or two
+//    in common: the adoptive parents are written into parents/children like any others);
+//  - by marriage: the spouse's parents and children (step and in-law), read from romance.married;
+//  - for ever: a.familyEver / b.familyEver (noteFamily writes both sides and nothing clears it), so it still holds after
+//    a divorce, a student leaving their adoptive family, or anyone leaving the republic. The spouse is not "family".
+// With S (optional, src/roles.mjs passes it), a spouse's brothers and sisters count too, also those who arrive after the
+// wedding (a newborn sibling, a sibling adopted later; Security #1843); a spouse's later children are already covered
+// by their parents field.
+export function isFamily(a: any, b: any, S: any = null): boolean {
+  if (!a || !b || !a.id || !b.id || a.id === b.id) return false;
+  if (S && spouseSibling(S, a, b)) return true;
   const pa: string[] = Array.isArray(a.parents) ? a.parents : [], pb: string[] = Array.isArray(b.parents) ? b.parents : [];
   if (pa.includes(b.id) || pb.includes(a.id)) return true;
-  if ((Array.isArray(a.children) && a.children.includes(b.id)) || (Array.isArray(b.children) && b.children.includes(a.id))) return true;
-  return pa.some(p => pb.includes(p));
+  const ca: string[] = Array.isArray(a.children) ? a.children : [], cb: string[] = Array.isArray(b.children) ? b.children : [];
+  if (ca.includes(b.id) || cb.includes(a.id)) return true;
+  if (pa.some(p => pb.includes(p))) return true;
+  if ((Array.isArray(a.familyEver) && a.familyEver.includes(b.id)) || (Array.isArray(b.familyEver) && b.familyEver.includes(a.id))) return true;
+  // step and in-law through a marriage now in force
+  const sa = a.romance?.married?.to, sb = b.romance?.married?.to;
+  if (sa && sa !== b.id && (pb.includes(sa) || cb.includes(sa))) return true;
+  if (sb && sb !== a.id && (pa.includes(sb) || ca.includes(sb))) return true;
+  return false;
+}
+// b is a brother or sister of a's spouse now (or the other way round): they share a parent
+function spouseSibling(S: any, a: any, b: any): boolean {
+  for (const [x, y] of [[a, b], [b, a]]) {
+    const sid = x.romance?.married?.to; if (!sid || sid === y.id) continue;
+    const sp = personById(S, sid); if (!sp) continue;
+    const ps: string[] = Array.isArray(sp.parents) ? sp.parents : [], py: string[] = Array.isArray(y.parents) ? y.parents : [];
+    if (ps.some(p => py.includes(p))) return true;
+  }
+  return false;
+}
+// Write a family tie that lasts for ever (both sides; idempotent; at most FAMILY_EVER_MAX ids each, which a family never
+// reaches). Call it at a birth, an adoption becoming official, and a wedding (with each of the spouse's parents,
+// children and siblings): noteFamilyOfMarriage does the wedding's part.
+export const FAMILY_EVER_MAX = 500;
+export function noteFamily(S: any, a: any, b: any): boolean {
+  if (!a?.id || !b?.id || a.id === b.id) return false;
+  let changed = false;
+  for (const [x, y] of [[a, b], [b, a]]) {
+    const list: string[] = Array.isArray(x.familyEver) ? x.familyEver : (x.familyEver = []);
+    if (!list.includes(y.id) && list.length < FAMILY_EVER_MAX) { list.push(y.id); changed = true; }
+  }
+  void S; return changed;
+}
+// at a wedding: each spouse becomes family for ever of the other's parents, children and brothers and sisters
+// (personById: children in S.children too)
+export function noteFamilyOfMarriage(S: any, a: any, b: any): number {
+  let n = 0;
+  const kin = (x: any) => {
+    const ids = new Set<string>([...(Array.isArray(x.parents) ? x.parents : []), ...(Array.isArray(x.children) ? x.children : [])]);
+    for (const p of Array.isArray(x.parents) ? x.parents : []) { const pp = personById(S, p); for (const c of Array.isArray(pp?.children) ? pp.children : []) ids.add(c); }
+    ids.delete(x.id); return [...ids];
+  };
+  for (const [x, y] of [[a, b], [b, a]]) for (const id of kin(y)) { if (id === x.id) continue; const k = personById(S, id); if (k && noteFamily(S, x, k)) n++; }
+  return n;
+}
+
+// ---------------------------------------------------------------- romance as the public may see it (Security 9, 11)
+// The ONE way a citizen's romance reaches an API: an allow-list. Partner and crush (as the bonds already show them),
+// crushWhy, engaged, married; identity only when the citizen chose to show it. Never taste, favColor, pastCrushes,
+// divorcing, spark, affair, affairCool, trust, refusedBy, exes, pending, wronged or any answer.
+const CRUSH_REASONS = new Set(['smart', 'gifted', 'looks', 'alike', 'opposite', 'respected', 'brave', 'warm', 'kind', 'there_for_me']);
+const GENDERS = new Set(['woman', 'man', 'neither', 'unsaid']), LOVES = new Set(['women', 'men', 'anyone', 'unsaid']);
+const plainId = (v: unknown) => (typeof v === 'string' && /^[a-z0-9-]{1,40}$/.test(v) ? v : null);
+const dayOf = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
+export function publicRomance(a: any): Record<string, unknown> | null {
+  const r = a?.romance; if (!r || typeof r !== 'object') return null;
+  const out: Record<string, unknown> = {};
+  const partner = plainId(r.partner); if (partner) { out.partner = partner; if (dayOf(r.partnerSince) != null) out.partnerSince = r.partnerSince; }
+  const crush = plainId(r.crush); if (crush) { out.crush = crush; if (CRUSH_REASONS.has(r.crushWhy)) out.crushWhy = r.crushWhy; }
+  for (const k of ['engaged', 'married']) { const to = plainId(r[k]?.to); if (to) out[k] = { to, day: dayOf(r[k].day) }; }
+  const id = r.identity; if (id && id.show === true && GENDERS.has(id.gender) && LOVES.has(id.loves)) out.identity = { gender: id.gender, loves: id.loves };
+  return Object.keys(out).length ? out : null;
+}
+
+// ---------------------------------------------------------------- the secret salt for draws (Security 5)
+export const newSecret = () => crypto.randomBytes(32).toString('hex');
+// a number in [0, 1) from the salt and the key (HMAC-SHA256): fixed for one salt and key, unknown without the salt
+export function saltedDraw(salt: string, key: string): number {
+  const h = crypto.createHmac('sha256', String(salt || '')).update(String(key)).digest();
+  return h.readUIntBE(0, 6) / 2 ** 48;
+}
+
+// ---------------------------------------------------------------- love in numbers (P12, Security 10)
+// The running totals the People box adds to (S.love.counts), copied when the day turns (S.love.yesterday); only that
+// copy is published, national only, every number under LOVE_MIN replaced by null. Field names are fixed here.
+export const LOVE_MIN = 3;
+export const LOVE_SHAPE = {
+  reasons: ['smart', 'gifted', 'looks', 'alike', 'opposite', 'respected', 'brave', 'warm', 'kind', 'there_for_me'], // P5b: warm, not outgoing
+  proposals: ['asked', 'yes', 'notYet'], tempted: ['n', 'yes', 'away'], affairs: ['active', 'caught', 'confessed', 'endedQuietly'],
+  forgiven: ['yes', 'no'], adoptions: ['asked', 'trials', 'official', 'ended', 'left'],
+} as const;
+const LOVE_FLAT = ['married', 'divorces', 'identityAsked'] as const;
+const whole = (v: unknown) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.floor(Number(v)) : 0);
+export function emptyLove(): any {
+  const c: any = {}; for (const [k, fields] of Object.entries(LOVE_SHAPE)) c[k] = Object.fromEntries(fields.map(f => [f, 0])); for (const k of LOVE_FLAT) c[k] = 0;
+  return c;
+}
+// the counts in their fixed shape (anything else dropped)
+export function cleanLove(c: any): any {
+  const out = emptyLove();
+  for (const [k, fields] of Object.entries(LOVE_SHAPE)) for (const f of fields) out[k][f] = whole(c?.[k]?.[f]);
+  for (const k of LOVE_FLAT) out[k] = whole(c?.[k]);
+  return out;
+}
+export function loveState(S: any) {
+  const L = (S.love && typeof S.love === 'object') ? S.love : (S.love = { counts: emptyLove(), yesterday: null, day: S.day });
+  L.counts = cleanLove(L.counts);
+  return L;
+}
+// once a day (the day's turn): yesterday = the totals so far (with the affairs going on now, counted by the caller).
+// The two affair numbers that could show one secret starting or ending (active, endedQuietly) move only once a week,
+// on a day that is a multiple of 7 (Security run 1647): yesterday carries the week's copy and its day (affairsAsOf);
+// before the first such day they read 0 (published as null)
+// Security run 1666: every number that could point at one private event moves weekly: the affairs (active,
+// endedQuietly), a trial adoption started or ended, the temptations and their outcomes, forgiveness after an affair.
+export const LOVE_AFFAIRS_EVERY = 7;
+export const LOVE_WEEKLY = { affairs: ['active', 'endedQuietly'], adoptions: ['trials', 'ended'], tempted: ['n', 'yes', 'away'], forgiven: ['yes', 'no'] } as const;
+export function loveRoll(S: any, activeAffairs = 0): boolean {
+  const L = loveState(S); if (L.day === S.day && L.yesterday) return false;
+  L.counts.affairs.active = whole(activeAffairs);
+  if (S.day % LOVE_AFFAIRS_EVERY === 0) {
+    const values: any = {}; for (const [g, fields] of Object.entries(LOVE_WEEKLY)) values[g] = Object.fromEntries(fields.map(f => [f, whole(L.counts[g][f])]));
+    L.weekly = { asOfDay: S.day - 1, values };
+  }
+  // an older save kept only the two affair numbers (affairsWeek): read as this week's copy of them
+  const w = L.weekly && typeof L.weekly === 'object' ? L.weekly
+    : L.affairsWeek && typeof L.affairsWeek === 'object' ? { asOfDay: L.affairsWeek.asOfDay, values: { affairs: { active: L.affairsWeek.active, endedQuietly: L.affairsWeek.endedQuietly } } } : null;
+  const y: any = { ...cleanLove(L.counts), day: S.day - 1 };
+  for (const [g, fields] of Object.entries(LOVE_WEEKLY)) for (const f of fields) y[g][f] = whole(w?.values?.[g]?.[f]);
+  y.weeklyAsOf = w && Number.isInteger(w.asOfDay) ? w.asOfDay : null;
+  L.yesterday = y; L.day = S.day;
+  return true;
+}
+// what /api/state.love shows: yesterday's copy, numbers under LOVE_MIN as null; null before the first copy
+export function publicLove(S: any): any {
+  const Y = S?.love?.yesterday; if (!Y) return null;
+  const c = cleanLove(Y), hide = (n: number) => (n >= LOVE_MIN ? n : null);
+  const out: any = { day: whole(Y.day) };
+  for (const [k, fields] of Object.entries(LOVE_SHAPE)) out[k] = Object.fromEntries(fields.map(f => [f, hide(c[k][f])]));
+  for (const k of LOVE_FLAT) out[k] = hide(c[k]);
+  // the day the weekly numbers (LOVE_WEEKLY) are from, on each of their groups; null before the first week's copy
+  const asOf = Number.isInteger(Y.weeklyAsOf) ? Y.weeklyAsOf : Number.isInteger(Y.affairsAsOf) ? Y.affairsAsOf : null;
+  for (const g of Object.keys(LOVE_WEEKLY)) out[g].asOfDay = asOf;
+  return out;
 }

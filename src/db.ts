@@ -186,6 +186,12 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     if (!hasQ.has(n)) hasQ.set(n, db.prepare(`SELECT 1 FROM ledger WHERE kind = ?${' AND json_extract(data, ?) IS ?'.repeat(n)} LIMIT 1`));
     return hasQ.get(n);
   };
+  // the same, only among entries after a ledger position (seq > since): a family entry of THIS republic (Security 1647)
+  const hasSinceQ = new Map<number, any>();
+  const hasSinceStmt = n => {
+    if (!hasSinceQ.has(n)) hasSinceQ.set(n, db.prepare(`SELECT 1 FROM ledger WHERE kind = ? AND seq > ?${' AND json_extract(data, ?) IS ?'.repeat(n)} LIMIT 1`));
+    return hasSinceQ.get(n);
+  };
   // the same match, returning the first such entry (oldest first)
   const findQ = new Map<number, any>();
   const findStmt = n => {
@@ -396,9 +402,12 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       const rows = kind ? q.pageKind.all(String(kind), after, pageSize(limit)) : q.page.all(after, pageSize(limit));
       return rows.map(r => ({ ...r, data: JSON.parse(r.data) }));
     },
-    ledgerHas(kind, match = {}) {
+    // since (optional): only entries with seq > since count
+    ledgerHas(kind, match = {}, since = 0) {
       const pairs = matchPairs(match); if (!pairs) return false;
-      return !!hasStmt(pairs.length).get(...matchArgs(kind, pairs));
+      const args = matchArgs(kind, pairs);
+      const s = Math.max(0, Math.floor(Number(since)) || 0);
+      return s ? !!hasSinceStmt(pairs.length).get(args[0], s, ...args.slice(1)) : !!hasStmt(pairs.length).get(...args);
     },
     // the first entry of a kind with these data fields (same rules as ledgerHas), or null
     ledgerFind(kind, match = {}) {
@@ -478,9 +487,10 @@ function jsonStore(file: string) {
       return { ...row, hash };
     },
     page(after = 0, limit = 100, kind = null) { return ledger.filter(r => r.seq > after && (!kind || r.kind === String(kind))).slice(0, pageSize(limit)); },
-    ledgerHas(kind, match = {}) {
+    ledgerHas(kind, match = {}, since = 0) {
       const pairs = matchPairs(match); if (!pairs) return false;
-      return ledger.some(r => r.kind === String(kind) && pairs.every(([k, v]) => (r.data?.[k] ?? null) === v));
+      const s = Math.max(0, Math.floor(Number(since)) || 0);
+      return ledger.some(r => r.kind === String(kind) && r.seq > s && pairs.every(([k, v]) => (r.data?.[k] ?? null) === v));
     },
     head: () => ({ ...head, count: ledger.length }),
     verify() {

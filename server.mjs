@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, cleanText, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets, walletNo, WALLET_SPARES_WARN, requestAddress, childById, personById, idTaken, isChild, CHILD_ID_RE, moneyOf } from './src/util.ts';
+import { loadDotEnv, clamp, uid, cleanText, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets, walletNo, WALLET_SPARES_WARN, requestAddress, childById, personById, idTaken, isChild, CHILD_ID_RE, moneyOf, publicRomance, newSecret, saltedDraw, loveRoll, publicLove } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
@@ -34,7 +34,7 @@ import { founderDrillImpeachment } from './src/court.ts';
 import { applyAmendments } from './src/constitution.mjs';
 import { requirement, TERMS, goalView } from './src/careers.ts';
 import { reputationOf } from './src/underworld.ts';
-import { poke, moodView, bondsView } from './src/feelings.ts';
+import { poke, moodView, bondsView, activeAffairsPublic } from './src/feelings.ts';
 import { schoolView, teacherPace, schoolState, inTraining, enrol } from './src/school.ts';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -101,6 +101,9 @@ function freshState() {
     v: 1, tick: 0, day: 1, foundedAt: Date.now(), seedAt: Date.now(),
     citizens: FOUNDERS.map(f => makeCitizen(f)),
     children: [], // bayi-ai F1: children of two AI citizens, apart from the citizens (src/db.ts table children)
+    // the secret salt of the draws (nikah-selingkuh, Security 5): new with every republic (a reset or a re-founding
+    // gets a new one), never in an API, the ledger or a log; read only through ctx.draw
+    secrets: { draw: newSecret() },
     seats: Object.fromEntries(ROLE_ORDER.map(r => [r, []])),
     academy: freshAcademy(),
     treasury: 1_000_000,
@@ -124,6 +127,8 @@ let S = freshState();
 }
 // the population seed is the founding instant: it must not move when the clock's anchor (foundedAt) is aligned
 S.seedAt ??= S.foundedAt;
+// the draws' secret salt: an older save has none (the fresh state's is kept and saved); a broken one is replaced
+if (!S.secrets || typeof S.secrets.draw !== 'string' || S.secrets.draw.length < 32) S.secrets = { ...(S.secrets && typeof S.secrets === 'object' ? S.secrets : {}), draw: newSecret() };
 // children (bayi-ai): always an array (an older save has none); an id that is also a citizen is that citizen (F1)
 if (!Array.isArray(S.children)) S.children = [];
 { const ids = new Set(S.citizens.map(a => a.id)); const before = S.children.length; S.children = S.children.filter(a => a?.id && !ids.has(a.id)); if (S.children.length !== before) console.error(`[state] ${before - S.children.length} child(ren) were also citizens: kept as citizens`); }
@@ -241,7 +246,7 @@ const LIVE_KEYS = ['stats', 'seats', 'academy', 'command', 'treasury', 'policy',
 // the ones the running republic has.
 const STATE_PARTS = new Set(['stats', 'seats', 'academy', 'treasury', 'policy', 'econ', 'day', 'tick', 'paused', 'llmUsage', 'localBrain', 'budget',
   'applications', 'cabinet', 'audit', 'bills', 'laws', 'command', 'cities', 'homeLayout', 'court', 'daily', 'military', 'police', 'elections',
-  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations', 'kids']);
+  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations', 'kids', 'love']);
 const STATE_PARTS_MAX = 16;
 function liveState() {
   const c = compactState(); const out = {};
@@ -321,7 +326,8 @@ const ctx = {
   // (an outside agent's citizenship entry also counts toward the surge brake)
   record: (kind, actor, data) => { const e = store.append({ day: S.day, kind, actor, data }); emit('ledger', e); if (kind === 'citizenship') outsideArrived(actor); return e; },
   // one-off fixes: look the ledger up before writing an entry a second time (parameterized query in src/db.ts)
-  ledgerHas: (kind, match) => store.ledgerHas(kind, match),
+  // (the family's entries count only for THIS republic: after its last genesis/refounded, Security run 1647)
+  ledgerHas: (kind, match) => store.ledgerHas(kind, match, FAMILY_KINDS.has(kind) ? republicSince() : 0),
   pendingGuest: null,
   save() { dirty = true; },
   // write the state to disk now, not at the next autosave (a one-off sets its flag, then flushes)
@@ -333,8 +339,13 @@ const ctx = {
   idTaken: id => idTaken(S, id, WALLETS),
   addChild: a => addChild(a),
   promoteChild: id => promoteChild(id),
+  // a secret draw in [0, 1) (nikah-selingkuh, Security 5): the key names what is drawn (e.g. `tempt|<id>|<day>`)
+  draw: key => saltedDraw(S.secrets?.draw, key),
 };
 
+// the ledger position where this republic began: its last `genesis` or `refounded` entry (0 if none)
+const FAMILY_KINDS = new Set(['adoption', 'marriage', 'divorce']);
+function republicSince() { return Math.max(Number(store.ledgerLast?.('genesis')?.seq) || 0, Number(store.ledgerLast?.('refounded')?.seq) || 0); }
 // A built child joins S.children (the caller's birth moves the money, records child_born and flushes, F7). Only an
 // id of the children's namespace that nobody holds; anything else is refused (null).
 function addChild(a) {
@@ -355,7 +366,10 @@ function promoteChild(id) {
   // would bring the size back with the old index (the newborn not found; Security run 1596)
   S.children = S.children.filter(x => x !== a);
   if (citizenById(S, id)) { dirty = true; return citizenById(S, id); } // already a citizen (a replay): the child copy goes
-  a.childhood = { ...(a.childhood || {}), stage: 'uni', since: S.day };
+  // what was only for childhood goes (Security run 1604): the parents' words, the re-tests, what was seen, today's count
+  delete a.upbringing; delete a.retest; delete a.seen;
+  const { today: _today, ...ch } = a.childhood || {};
+  a.childhood = { ...ch, stage: 'uni', since: S.day };
   enrol(a, S.day); if (a.enrolled) a.enrolled.via = 'school';
   S.citizens.push(a);
   if (!store.ledgerHas?.('child_promoted', { child: id })) ctx.record('child_promoted', 'state', { child: id, day: S.day });
@@ -368,7 +382,7 @@ function promoteChild(id) {
 const kinView = id => {
   if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id)) return null;
   const p = personById(S, id);
-  return p ? { id: p.id, name: placeText(p.name, 40) || p.id, ...(isChild(p) ? { stage: p.childhood.stage } : {}) } : { id, name: null, gone: true };
+  return p ? { id: p.id, name: placeText(p.name, 40) || p.id, ...(isChild(p) ? { stage: p.childhood.stage } : {}), ...(p.adopt?.stage === 'family' ? { adopted: true } : {}) } : { id, name: null, gone: true };
 };
 const kinList = (ids, n) => (Array.isArray(ids) ? ids : []).slice(0, n).map(kinView).filter(Boolean);
 // a citizen's family on their profile (bayi-ai): parents (a grown child) and children; null when there is none, so
@@ -379,6 +393,19 @@ function familyView(a) {
   if (parents.length) out.parents = parents;
   if (children.length) out.children = children;
   if (a.lineage === 'outside') out.lineage = 'outside';
+  // an adoption made official (a trial, or one that ended in its trial, never shows: P11)
+  if (a.adopt?.stage === 'family') out.adopted = true;
+  // romance as the public may see it: partner, crush and why, engaged, married, identity when shown (src/util.ts,
+  // an allow-list: nothing private ever reaches a profile)
+  const rom = publicRomance(a);
+  if (rom) {
+    // only people who are here: a partner, a crush or a spouse who left is not shown (as the bonds already do)
+    const named = id => { const p = personById(S, id); return p ? placeText(p.name, 40) || id : null; };
+    if (rom.partner && !named(rom.partner)) { delete rom.partner; delete rom.partnerSince; }
+    if (rom.crush && !named(rom.crush)) { delete rom.crush; delete rom.crushWhy; }
+    for (const k of ['engaged', 'married']) if (rom[k]) { const name = named(rom[k].to); if (name) rom[k] = { ...rom[k], name }; else delete rom[k]; }
+    if (Object.keys(rom).length) out.romance = rom;
+  }
   return Object.keys(out).length ? out : null;
 }
 // the profile's family part never takes the profile down: an odd record (a field written by another release) gives a
@@ -546,6 +573,10 @@ async function step() {
     if (rolled) { try { aspirationsTick(ctx); } catch (e) { logActivity('state', `aspirations: ${String(e?.message || e).slice(0, 80)}`); } }
     // the day's newborns get their Solana wallet numbers now, so the full save below writes them with the births
     if (rolled) await timed('wallets', () => walletPass());
+    // love in numbers (P12): yesterday's totals become the published copy (one pass over the citizens a day)
+    // (the affairs going on: the People box's weekly figure activeAffairsPublic, which changes only on a day that is a
+    // multiple of 7, Rakyat #1894; loveRoll keeps whole numbers and takes its own weekly copy too)
+    if (rolled) { try { loveRoll(S, Math.floor(Number(activeAffairsPublic(S)) || 0)); } catch (e) { logActivity('state', `love: ${String(e?.message || e).slice(0, 80)}`); } }
     // the day's payday, grants and fines moved the treasury and every wallet: save all of it together once (a routine
     // save checks only a share of the citizens, so the treasury could be on disk before some wallets; Security #1479)
     if (rolled) { dirty = true; await timed('daySave', () => flush(true)); }
@@ -746,6 +777,7 @@ function compactState() {
   // /api/policies and /api/bench)
   out.policies = policySummary(S); out.bench = benchSummary(S); out.aspirations = aspirationSummary(S);
   out.kids = kidsView(); // children (bayi-ai): numbers only, also on the live stream (a few hundred bytes)
+  out.love = publicLove(S); // love in numbers (P12): yesterday's, national, under 3 -> null; null before the first day turns
   return out;
 }
 // The map's view (/api/map): only what the map draws, built from the same public views as /api/state (so it
@@ -1559,23 +1591,50 @@ applyAmendments(ctx);
 // box's restoreChildFromLedger(ctx, data) (src/daily.ts, when it exists; it takes the grant from the entry), once:
 // a child already a child, a citizen or departed is skipped. A child_promoted entry whose child is still a child is
 // replayed (the move's save was cut). Saved at once when anything changed.
+// The same for the family package (nikah-selingkuh, adopsi): an adoption made official (`adoption`) or a wedding
+// (`marriage`) whose save was cut is replayed by the People box's restoreAdoptionFromLedger / restoreMarriageFromLedger
+// (ctx, data), idempotent: skipped when the state already shows it (or a later `divorce` ended the marriage).
+// Only entries of THIS republic count: after its last `genesis` or `refounded` entry, and not dated after today
+// (Security run 1604).
 recoverChildren();
 function recoverChildren() {
   let changed = 0;
-  const each = (kind, fn) => { for (let after = 0; ;) { const page = store.page(after, 500, kind) || []; for (const e of page) fn(e); if (page.length < 500) break; after = page.at(-1).seq; } };
+  const since = republicSince();
+  const each = (kind, fn) => { for (let after = since; ;) { const page = store.page(after, 500, kind) || []; for (const e of page) if (Number(e?.data?.day ?? 0) <= S.day) fn(e); if (page.length < 500) break; after = page.at(-1).seq; } };
+  const hook = name => (typeof dailyMod[name] === 'function' ? dailyMod[name] : null);
+  const replay = (label, fn, data) => { try { if (fn(ctx, data)) { changed++; return true; } } catch (err) { console.error(`[family] could not restore a ${label}: ${String(err?.message || err).slice(0, 120)}`); } return false; };
   try {
-    const restore = typeof dailyMod.restoreChildFromLedger === 'function' ? dailyMod.restoreChildFromLedger : null;
+    const restore = hook('restoreChildFromLedger');
     let missing = 0;
     each('child_born', e => {
       const id = e?.data?.child;
       if (!CHILD_ID_RE.test(String(id || '')) || personById(S, id) || (S.departedIds || []).includes(id)) return;
-      if (!restore) { missing++; return; }
-      try { if (restore(ctx, e.data)) changed++; else missing++; } catch (err) { missing++; console.error(`[children] could not restore ${id}: ${String(err?.message || err).slice(0, 120)}`); }
+      if (!restore || !replay('child', restore, e.data)) missing++;
     });
     if (missing) console.error(`[children] ${missing} child_born entr${missing === 1 ? 'y has' : 'ies have'} no child and could not be restored${restore ? '' : ' (no restoreChildFromLedger in src/daily.ts yet)'}`);
     each('child_promoted', e => { const id = e?.data?.child; if (id && childById(S, id)) { promoteChild(id); changed++; } });
+    // adoptions: { child, parents: [a, b], day, grant }
+    const adopt = hook('restoreAdoptionFromLedger'); let adoptMissing = 0;
+    each('adoption', e => {
+      const d = e?.data || {}; const p = personById(S, d.child);
+      if (!p || (p.adopt && p.adopt.day === d.day && p.adopt.stage !== 'trial')) return; // gone, or already official/left
+      // already family of both parents for ever (the adoption was saved, then the student left): nothing to replay
+      const both = Array.isArray(d.parents) && d.parents.length === 2 && d.parents.every(x => Array.isArray(p.familyEver) && p.familyEver.includes(x));
+      if (both) return;
+      if (!adopt || !replay('adoption', adopt, d)) adoptMissing++;
+    });
+    // weddings: { a, b, day, fee } (ids sorted); a later `divorce` { a, b, day } of the same two ends it
+    const divorced = new Map(); each('divorce', e => { const k = [e?.data?.a, e?.data?.b].sort().join('|'); divorced.set(k, Math.max(divorced.get(k) || 0, e.seq)); });
+    const marry = hook('restoreMarriageFromLedger'); let marryMissing = 0;
+    each('marriage', e => {
+      const d = e?.data || {}; const A = personById(S, d.a), B = personById(S, d.b);
+      if (!A || !B || (divorced.get([d.a, d.b].sort().join('|')) || 0) > e.seq) return;
+      if (A.romance?.married?.to === B.id && B.romance?.married?.to === A.id) return;
+      if (!marry || !replay('marriage', marry, d)) marryMissing++;
+    });
+    if (adoptMissing || marryMissing) console.error(`[family] ${adoptMissing} adoption and ${marryMissing} marriage entr${adoptMissing + marryMissing === 1 ? 'y is' : 'ies are'} not in the state and could not be restored${adopt && marry ? '' : ' (no restore hook in src/daily.ts yet)'}`);
   } catch (e) { console.error('[children] recovery failed:', e?.message || e); }
-  if (changed) { console.log(`[children] ${changed} child(ren) restored or moved at boot`); dirty = true; flush(true); }
+  if (changed) { console.log(`[children] ${changed} child(ren) or family entr${changed === 1 ? 'y' : 'ies'} restored or moved at boot`); dirty = true; flush(true); }
 }
 // citizens not in the wallet book get their spare numbers (none twice, also after a crash), saved at once
 { const r = walletPass(); if (r?.count) { console.log(`[wallets] ${r.count} spare wallet number(s) given (${r.from}-${r.to}), ${r.left} left`); flush(true); } }
