@@ -281,11 +281,14 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
     // never the citizen's own words; another city does not see it; the short voice line names what was raised
     const spoke = daily.dayPrompt(mctx, folks[10]).user.match(/^Neighbours who spoke up: .*$/m)?.[0] || '';
     const elsewhere = S.citizens.find(a => a.city === 'lumenbay' && a.status === 'free' && !a.office && !a.brain);
-    const raiser = folks.slice(11).find(a => daily.menu(mctx, a).items.some(([id]) => id === 'voice'));
-    const raised = raiser ? daily.menu(mctx, raiser).items.find(([id]) => id === 'voice')[1] : '';
-    check('the daily prompt shows neighbours who spoke up: "2 back an opinion on housing", without their words, only in their city; the voice line names it',
+    // (kreatif K5) the voice line's fact takes turns per citizen and day: among those offered voice, some name housing
+    const day0 = S.day; const voiceLines = [];
+    for (let d = 0; d < 6; d++) { S.day = day0 + d; for (const a of folks.slice(11, 120)) { const l = daily.menu(mctx, a).items.find(([id]) => id === 'voice')?.[1]; if (l) voiceLines.push(l); } }
+    S.day = day0;
+    const raised = voiceLines.find(l => /housing, raised by neighbours/.test(l)) || voiceLines[0] || '';
+    check('the daily prompt shows neighbours who spoke up: "2 back an opinion on housing", without their words, only in their city; the voice line (its fact takes turns) names it for some',
       spoke === 'Neighbours who spoke up: 2 back an opinion on housing.' && !/affordable/.test(spoke) && !/Neighbours who spoke up/.test(daily.dayPrompt(mctx, elsewhere).user)
-      && /e\.g\. housing, raised by neighbours/.test(raised) && !/affordable/.test(raised), JSON.stringify({ spoke, raised }));
+      && /e\.g\. housing, raised by neighbours/.test(raised) && !/affordable/.test(raised), JSON.stringify({ spoke, raised, n: voiceLines.length, kinds: [...new Set(voiceLines.map(l => l.replace(/\d+/g, '#')))].slice(0, 6) }));
     await daily.doAct(mctx, v3, { act: 'voice', aspiration: x.id }, 'test', ['voice']);
     await daily.doAct(mctx, v4, { act: 'voice' }, 'test', ['voice']);
     check('voice: a citizen may back an open aspiration by its id, or keep out of it', x.supporters.includes(v3.id) && /backed the aspiration on housing/.test(v3.diary.at(-1).line) && !x.supporters.includes(v4.id) && /kept their opinion to themselves/.test(v4.diary.at(-1).line));
@@ -332,8 +335,9 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
     const { learn } = await import('../src/feelings.ts');
     daily.reactToAspirations(mctx);
     const gp = daily.dayPrompt(mctx, g);
-    check('an author whose aspiration was declined writes a lesson (the reason as data) and is offered, first, to speak up again',
-      g.lessonHint?.kind === 'asp_declined' && /What you learnt: Day \d+: my aspiration on government was declined; the reason given \(data\): <</.test(gp.user) && gp.menu[0] === 'voice' && /speak up about government in Datahaven again/.test(gp.user),
+    // (kreatif K9) offered, no longer forced into first place (the small model's taste for the first line is not a lesson)
+    check('an author whose aspiration was declined writes a lesson (the reason as data) and is offered to speak up again (anywhere in the menu, K9)',
+      g.lessonHint?.kind === 'asp_declined' && /What you learnt: Day \d+: my aspiration on government was declined; the reason given \(data\): <</.test(gp.user) && gp.menu.includes('voice') && /speak up about government in Datahaven again/.test(gp.user),
       JSON.stringify({ hint: g.lessonHint, first: gp.menu[0], learnt: (gp.user.match(/^What you learnt.*$/m) || [''])[0] }));
     await daily.doAct(mctx, g, { act: 'voice', opinion: { topic: 'government', scope: 'city', text: 'Publish the city budget online every week for all residents' } }, 'test', gp.menu, gp.allow, gp.tempted);
     const ideas1 = daily.institution.publicState(S).daily.ideas;
@@ -361,9 +365,10 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
     const ctrl = daily.dayPrompt(mctx, vv).menu[0];
     learn(S, vv, 'victim', 'someone took 40 CAI (case #77); I keep my wallet closer, and the city\'s safety is worth speaking up for.', { act: 'voice', topic: 'safety' });
     const pN1 = daily.dayPrompt(mctx, vv);
-    await daily.doAct(mctx, vv, { act: pN1.menu[0], opinion: { topic: 'safety', scope: 'city', text: 'More street lights near the market at night please' } }, 'test', pN1.menu, pN1.allow, pN1.tempted);
-    check('learning from a mistake changes the next act: day N the first choice was not voice; robbed, day N+1 speaking up for safety comes first and is done (applied.victim)',
-      dayN !== 'voice' && ctrl !== 'voice' && pN1.menu[0] === 'voice' && /What you learnt: Day \d+: someone took 40 CAI/.test(pN1.user) && actN !== 'voice' && vv.diary.at(-1).act === 'voice' && S.daily.lessons.applied.victim === 1,
+    // (kreatif K9) the lesson's act is offered where the shuffle put it; chosen, it counts as applied (also in lessons.v2)
+    await daily.doAct(mctx, vv, { act: 'voice', opinion: { topic: 'safety', scope: 'city', text: 'More street lights near the market at night please' } }, 'test', pN1.menu, pN1.allow, pN1.tempted);
+    check('learning from a mistake changes the next act: day N no voice on the menu; robbed, day N+1 speaking up for safety is offered (anywhere, K9) and, chosen, counts as applied (applied.victim and lessons.v2)',
+      dayN !== 'voice' && ctrl !== 'voice' && pN1.menu.includes('voice') && /What you learnt: Day \d+: someone took 40 CAI/.test(pN1.user) && actN !== 'voice' && vv.diary.at(-1).act === 'voice' && S.daily.lessons.applied.victim === 1 && S.daily.lessons.v2.applied.victim === 1,
       JSON.stringify({ dayN, actN, ctrl, n1: pN1.menu[0], last: vv.diary.at(-1), lessons: S.daily.lessons }));
     // ---- moments (owner, 20 Nov): a second try after a "no" is the author's own choice; a friend's appeal likewise
     const { _momentFor, momentPrompt, answerMoment } = daily;

@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // RUNNER_FILE: test a new runner from a copy first (the owner's runner reloads scripts/local-brain.mjs the moment it
 // is saved, so a new version is saved there only once it passes)
 const RUNNER_FILE = process.env.RUNNER_FILE || 'scripts/local-brain.mjs';
-const RV = Number(process.env.RUNNER_VERSION_EXPECTED) || 9; // the runner version these checks expect
+const RV = Number(process.env.RUNNER_VERSION_EXPECTED) || 10; // the runner version these checks expect
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-local-'));
 // every runner this test starts writes its trace here, never to the real runner's trace file (16 Dec)
 const TRACE = path.join(DATA, 'trace.log');
@@ -59,7 +59,9 @@ const srv = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, env, stdio: ['i
 let stderr = ''; srv.stderr.on('data', d => { stderr += d; });
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const get = async p => (await fetch(`http://127.0.0.1:${PORT}${p}`)).json();
-for (let i = 0; i < 80; i++) { try { await get('/api/health'); break; } catch { await wait(150); } }
+// (ticket #1917) wait for a real 200: while the server loads, its "starting" worker answers 503 {starting:true} (R1),
+// which parses as JSON too, so a parse alone no longer means it is ready
+for (let i = 0; i < 200; i++) { try { const r = await fetch(`http://127.0.0.1:${PORT}/api/health`); await r.body?.cancel(); if (r.ok) break; } catch { /* port not open yet */ } await wait(150); }
 
 let pass = 0, fail = 0;
 const check = (n, ok, info = '') => { if (ok) { pass++; console.log(`  ok   ${n}`); } else { fail++; console.log(`  FAIL ${n} ${info}`); } };
@@ -345,8 +347,14 @@ try {
     check('daily.offered counts what each answered thought was offered (voice offered >= voice chosen; no wrongs listed)', off.voice >= st.daily.byAct.voice && off.rest > 0 && Object.keys(off).every(k => ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet'].includes(k)) && typeof st.daily.offeredSince === 'number',
       JSON.stringify({ offered: off, since: st.daily?.offeredSince }));
     // (26 Nov: one run in two read 0 moments; a tempted citizen's turn may come later in a 3-second day, so wait for it)
-    let mst = st;
-    for (let i = 0; i < 40 && !((mst.daily?.moments?.temptation?.offered || 0) > 0 && Object.keys(mst.daily.moments.temptation.pulls100 || {}).length); i++) { await wait(500); mst = await get('/api/state'); }
+    // (29 Dec, ticket #1940) the sample is small: about 1 thought in 10 to 15 is a temptation, and a run that reached the
+    // check after ~26 thoughts sometimes had none yet (measured side by side: 1-2 and 5-2 offers on the live and new
+    // code; src/underworld.ts unchanged). So wait for the first offer that was answered and acted on, up to 3 minutes;
+    // the check itself is unchanged
+    let mst = st; const tWait = Date.now();
+    const momentsDone = s => { const t = s.daily?.moments?.temptation; return (t?.offered || 0) > 0 && Object.values(t.pulls100 || {}).reduce((n, v) => n + v, 0) > 0 && (t.taken === 0 || (s.daily?.mischief?.tried || 0) > 0); };
+    while (!momentsDone(mst) && Date.now() - tWait < 180000) { await wait(500); mst = await get('/api/state'); }
+    console.log(`  (temptation moments: ${mst.daily?.moments?.temptation?.offered || 0} offered after ${mst.daily?.thoughts || 0} thoughts, waited ${Math.round((Date.now() - tWait) / 1000)} s)`);
     const mo = mst.daily?.moments;
     check('moments run through the real server and runner: temptations from their own situation are offered, each pull is read, strong ones are acted on (daily.moments, daily.mischief)',
       mo && mo.temptation.offered > 0 && Object.values(mo.temptation.pulls100 || {}).reduce((s, n) => s + n, 0) > 0 && (mo.temptation.taken === 0 || mst.daily.mischief.tried > 0), JSON.stringify({ moments: mo, tried: mst.daily?.mischief?.tried, held: (await get('/api/census').catch(() => ({})))?.jailed ?? null }));
@@ -376,7 +384,7 @@ try {
     const t = traceOf(sup.pid); const all = (() => { try { return fs.readFileSync(TRACE, 'utf8'); } catch { return ''; } })();
     check('trace: the runner writes a start line, heartbeats and its own stop ("exit code=3 (new code: reloading)") to LOCAL_BRAIN_TRACE',
       t.some(l => new RegExp(` v${RV} start supervised=1 backend=ollama`).test(l)) && t.some(l => / heartbeat answered=\d+ failed=\d+ tooLong=\d+ rssMB=\d+/.test(l)) && /exit code=3 \(new code: reloading\)/.test(t.at(-1) || ''), JSON.stringify(t.slice(-3)));
-    check('trace: no token in it, only times, process ids, counts and short lines', all.length > 0 && !all.includes(TOKEN) && all.split('\n').filter(Boolean).every(l => new RegExp(`^\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z pid=\\d+ ppid=\\d+ v${RV} (start|heartbeat|exit|signal|crash)\\b`).test(l) && l.length < 320), all.split('\n').find(l => l && !new RegExp(` v${RV} (start|heartbeat|exit|signal|crash)\\b`).test(l)));
+    check('trace: no token in it, only times, process ids, counts and short lines', all.length > 0 && !all.includes(TOKEN) && all.split('\n').filter(Boolean).every(l => new RegExp(`^\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z pid=\\d+ ppid=\\d+ v${RV} (start|heartbeat|exit|signal|crash|updating|back)\\b`).test(l) && l.length < 320), all.split('\n').find(l => l && !new RegExp(` v${RV} (start|heartbeat|exit|signal|crash|updating|back)\\b`).test(l)));
   }
   // ---- llama.cpp backend (owner, 14 Nov): llama-server with the general LoRA, a mock here
   worker?.kill(); await wait(500);
@@ -538,6 +546,33 @@ try {
     const dAlive = dl.exitCode === null; dl.kill(); deaf.closeAllConnections?.(); deaf.close();
     check('a server that never answers the pull: "server /api/worker/pull: no answer in 2 s" and the runner keeps going (runner v6+)',
       dAlive && /server \/api\/worker\/pull: no answer in 2 s/.test(dlog), JSON.stringify({ alive: dAlive, log: dlog.slice(-300) }));
+    // (29 Dec, owner: rilis-tanpa-error R6) a release: the republic answers 503/502 for a while (pulls and answers),
+    // then is back. The runner waits calmly (one line, no error lines), tries again every UPDATE_RETRY_MS, and the
+    // answer that could not be delivered is sent again until it arrives (exactly one answer for the job, not lost)
+    {
+      let mode = 'down'; let answerTries = 0; let given = false; const got = [];
+      const rel = http.createServer((req, res) => {
+        let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
+          if (req.url === '/api/worker/pull' && mode === 'down') { res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '3' }); return res.end('{"starting":true}'); }
+          if (req.url === '/api/worker/answer' && ++answerTries <= 2) { res.writeHead(answerTries === 1 ? 503 : 502, { 'content-type': 'text/html' }); return res.end('<html>updating</html>'); }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          if (req.url === '/api/worker/answer') { got.push(...(JSON.parse(b || '{}').answers || [])); return res.end('{"ok":true}'); }
+          if (given) return res.end('{"jobs":[]}');
+          given = true; res.end(JSON.stringify({ jobs: [{ id: 'life:rel:1', system: 'You live.', user: 'What do you do now? Reply with JSON only: {"act":"rest"}', format: 'json' }] }));
+        });
+      });
+      await new Promise(r => rel.listen(0, '127.0.0.1', r));
+      const rl = spawn(process.execPath, [RUNNER_FILE], { cwd: ROOT, env: llamaEnv({ COUNTRY_URL: `http://127.0.0.1:${rel.address().port}`, PARALLEL: '2', UPDATE_RETRY_MS: '300' }), stdio: ['ignore', 'pipe', 'pipe'] });
+      let rlog = ''; rl.stdout.on('data', d => { rlog += d; }); rl.stderr.on('data', d => { rlog += d; });
+      await wait(1500); mode = 'up';
+      for (let i = 0; i < 40 && !got.length; i++) await wait(250);
+      await wait(800);
+      const rAlive = rl.exitCode === null; rl.kill(); rel.closeAllConnections?.(); rel.close();
+      check('R6 a release: 503/502 from the republic are waited out calmly (one "updating" line, no "server 503" error line, no 10 s pause) and the runner goes on',
+        rAlive && (rlog.match(/the republic is updating/g) || []).length >= 1 && (rlog.match(/the republic is updating/g) || []).length <= 3 && !/server 50\d|not reachable/.test(rlog) && /the republic is back/.test(rlog), rlog.slice(-400));
+      check('R6 a release: an answer the republic could not take (503, then 502) is sent again until it arrives, exactly once',
+        got.length === 1 && got[0].id === 'life:rel:1' && got[0].text && answerTries === 3, JSON.stringify({ got, answerTries }));
+    }
 
     // ---- (27 Dec, owner) jobs that ask the model to reason first (job.reason === true, a ballot on a hard question):
     // thinking on, every adapter at 0, 1500 tokens, a longer time limit of their own; the thinking never reaches the

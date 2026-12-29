@@ -33,7 +33,7 @@ import { loadDotEnv } from '../src/util.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 loadDotEnv(path.join(ROOT, '.env.local-brain'));
-const RUNNER_VERSION = 9; // what each version changed: see RUNNER below
+const RUNNER_VERSION = 10; // what each version changed: see RUNNER below
 
 // ---------------------------------------------------------------- trace (owner, 16 Dec)
 // The window of local-brain.cmd once vanished without a word. Every runner now leaves a trace on this machine: a
@@ -109,7 +109,9 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // 6 = every call out has a time limit (server 30 s, model 170 s); a model call that runs out is reported failed;
 // 7 = a trace file on this machine (start, a heartbeat a minute, how it stopped), see "trace" at the top;
 // 8 = job.reason: the model reasons before it answers (thinking on, every adapter at 0, 1500 tokens, 190 s), see below;
-// 9 = fair turns on llama-server: reasoning jobs and adapter jobs take turns, neither waits past its limit (see "turns").
+// 9 = fair turns on llama-server: reasoning jobs and adapter jobs take turns, neither waits past its limit (see "turns");
+// 10 = a release of the republic (502/503/504 or the server not reachable) is waited out calmly: one line, a try every
+//      3 s, answers not yet delivered are sent again (see "a release" below).
 // adapter stays 'general' (or 'none') for servers that only know that field. (RUNNER_VERSION is set at the top.)
 const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
@@ -148,13 +150,44 @@ async function timed(what, ms, run) {
   try { return await run(AbortSignal.timeout(ms)); }
   catch (e) { if (timedOut(e)) throw Object.assign(new Error(`${what}: no answer in ${Math.round(ms / 1000)} s`), { timeout: true }); throw e; }
 }
+// ---------------------------------------------------------------- a release (owner, 29 Dec: rilis-tanpa-error R6)
+// While the republic is released its server answers 502/503/504 for about half a minute, or is not reachable at all
+// while its container is swapped. That is not an error of this machine: the runner says so in ONE calm line, tries
+// again every UPDATE_RETRY_MS (3 s), says when it is back, and an answer not yet delivered is sent again (for up to
+// UPDATE_WAIT_MS, 5 min; the republic ignores an answer to a question it no longer has). UPDATE_*: tests.
+const UPDATE_RETRY_MS = Math.max(50, Number(process.env.UPDATE_RETRY_MS) || 3000);
+const UPDATE_WAIT_MS = Math.max(1000, Number(process.env.UPDATE_WAIT_MS) || 300000);
+const UPDATING_STATUS = new Set([502, 503, 504]);
+const updating = { since: 0 };
+const isUpdating = e => e?.updating === true;
+function noteUpdating(why) {
+  if (updating.since) return;
+  updating.since = Date.now(); trace('updating', why);
+  console.log(`[${new Date().toLocaleTimeString()}] the republic is updating: waiting, trying again every ${Math.round(UPDATE_RETRY_MS / 100) / 10} s`);
+}
+function noteBack() {
+  if (!updating.since) return;
+  const s = Math.round((Date.now() - updating.since) / 1000); updating.since = 0; trace('back', `${s} s`);
+  console.log(`[${new Date().toLocaleTimeString()}] the republic is back (${s} s)`);
+}
 async function server(pathname, body) {
   return timed(`server ${pathname}`, SERVER_TIMEOUT_MS, async signal => {
-    const r = await fetch(URL_ + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': TOKEN }, body: JSON.stringify(body), signal });
+    let r;
+    try { r = await fetch(URL_ + pathname, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': TOKEN }, body: JSON.stringify(body), signal }); }
+    catch (e) { if (timedOut(e)) throw e; throw Object.assign(new Error(`server ${pathname}: not reachable (${e?.cause?.code || e?.message || e})`), { updating: true }); }
     if (r.status === 401) throw new Error('the server refused the worker token');
+    if (UPDATING_STATUS.has(r.status)) { try { await r.body?.cancel(); } catch { /* nothing to read */ } throw Object.assign(new Error(`server ${r.status}`), { updating: true }); }
     if (!r.ok) throw new Error(`server ${r.status}`);
-    return r.json();
+    const out = await r.json(); noteBack(); return out;
   });
+}
+// send something that must arrive (an answer, a failure report): through a release it is sent again until it does
+async function deliver(pathname, body) {
+  const t0 = Date.now();
+  for (;;) {
+    try { return await server(pathname, body); }
+    catch (e) { if (!isUpdating(e) || Date.now() - t0 + UPDATE_RETRY_MS > UPDATE_WAIT_MS) throw e; noteUpdating(e.message); await sleep(UPDATE_RETRY_MS); }
+  }
 }
 
 // Short, format-aware answers: the server only accepts a letter, a JSON object or one short paragraph.
@@ -325,7 +358,7 @@ setInterval(() => {
 // local-brain.cmd starts llama-server again before the next run. Ollama restarts on its own, so it is left alone.
 const BACKEND_FAILS_MAX = Math.max(3, Number(process.env.BACKEND_FAILS_MAX) || 20);
 let failsInRow = 0;
-const reportFailed = async (slot, job) => { try { await server('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); } };
+const reportFailed = async (slot, job) => { try { await deliver('/api/worker/answer', { answers: [{ id: job.id, text: '', model: PULL_MODEL }] }); } catch (e2) { console.error(`[${slot}] ${e2.message}`); } };
 // one job: wait for its turn, answer, send the answer (or report it failed); never throws
 async function work(slot, job, pulledAt) {
   const kind = kindOf(job);
@@ -354,7 +387,7 @@ async function work(slot, job, pulledAt) {
     await sleep(3000); return;
   }
   try {
-    if (out.text) { await server('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model }] }); stats.answered++; if (kind === 'reason') stats.reasoned++; countAdapter(out.adapter); }
+    if (out.text) { await deliver('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model }] }); stats.answered++; if (kind === 'reason') stats.reasoned++; countAdapter(out.adapter); }
     else stats.failed++;
   } catch (e) { stats.failed++; console.error(`[${slot}] ${e.message}`); await sleep(3000); }
 }
@@ -373,7 +406,11 @@ async function loop(slot) {
         if (GROUPS && isReason(job) && G.phase !== 'reason') { const p = work(slot, job, pulledAt).finally(() => apart.delete(p)); apart.add(p); }
         else await work(slot, job, pulledAt);
       }
-    } catch (e) { console.error(`[${slot}] ${e.message}`); await sleep(10000); }
+    } catch (e) {
+      // a release: one calm line for all slots, and another pull in 3 s (not an error, not the 10 s pause)
+      if (isUpdating(e)) { noteUpdating(e.message); await sleep(UPDATE_RETRY_MS); continue; }
+      console.error(`[${slot}] ${e.message}`); await sleep(10000);
+    }
   }
 }
 

@@ -434,7 +434,7 @@ export async function feelingsTick(ctx: Ctx) {
 // Academy) writes a lesson in the server's words: in their diary and their life lessons (the next daily prompt shows
 // it) and as a hint, the act it points to. The menu puts that act first, as a person remembers; the choice stays
 // their own model's. Acting on it within a few days is counted (S.daily.lessons.applied), so the effect is measurable.
-export function lessonStats(S: State) { const d: any = ((S as any).daily ||= {}); return (d.lessons ||= { written: {}, applied: {} }); }
+export function lessonStats(S: State) { const d: any = ((S as any).daily ||= {}); const L = (d.lessons ||= { written: {}, applied: {} }); L.v2 ||= { since: S.day ?? null, written: {}, applied: {} }; return L; }
 export function learn(S: State, a: Citizen, kind: string, lesson: string | null, hint: { act: string; topic?: string; office?: string; days?: number }) {
   if (!a) return;
   if (lesson) {
@@ -443,7 +443,7 @@ export function learn(S: State, a: Citizen, kind: string, lesson: string | null,
     a.diary = [...(a.diary || []), { day: S.day, act: 'lesson', line: cleanText(lesson, 90), note: '' }].slice(-6);
   }
   a.lessonHint = { kind, act: hint.act, topic: hint.topic || null, office: hint.office || null, day: S.day, until: S.day + (hint.days || 3) };
-  const L = lessonStats(S); L.written[kind] = (L.written[kind] || 0) + 1;
+  const L = lessonStats(S); L.written[kind] = (L.written[kind] || 0) + 1; L.v2.written[kind] = (L.v2.written[kind] || 0) + 1; // (kreatif K9) v2: the lesson's act no longer first
 }
 export function activeHint(S: State, a: Citizen) { const h = a?.lessonHint; return h && S.day <= h.until ? h : null; }
 // what they did now: an act the lesson pointed to (job_hunt is what 'work' becomes for someone looking for work), or,
@@ -452,7 +452,7 @@ export function noteLessonApplied(S: State, a: Citizen, what: string, resisted: 
   const h = activeHint(S, a); if (!h) return false;
   const hit = h.act === 'resist' ? resisted : h.act === what || (h.act === 'work' && what === 'job_hunt');
   if (!hit) return false;
-  const L = lessonStats(S); L.applied[h.kind] = (L.applied[h.kind] || 0) + 1; a.lessonHint = null;
+  const L = lessonStats(S); L.applied[h.kind] = (L.applied[h.kind] || 0) + 1; L.v2.applied[h.kind] = (L.v2.applied[h.kind] || 0) + 1; a.lessonHint = null;
   return true;
 }
 // the menu id of a citizen's own wrong, from the incident the Police opened for it (src/underworld.ts)
@@ -599,7 +599,7 @@ function clearCrush(S: State, a: Citizen, faded = false) {
 function privateLesson(S: State, a: Citizen, kind: string, text: string, act: string) {
   a.lifeLessons = [...(a.lifeLessons || []), cleanText(`Day ${S.day}: ${text}`, 200)].slice(-3);
   a.lessonHint = { kind, act, topic: null, office: null, day: S.day, until: S.day + 2 };
-  const L = lessonStats(S); L.written[kind] = (L.written[kind] || 0) + 1;
+  const L = lessonStats(S); L.written[kind] = (L.written[kind] || 0) + 1; L.v2.written[kind] = (L.v2.written[kind] || 0) + 1; // (kreatif K9) v2: the lesson's act no longer first
 }
 
 // (nikah-selingkuh T1, owner 29 Dec: "penghitung baru sejak rilis") the real data for three reasons to be drawn to
