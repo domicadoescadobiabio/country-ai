@@ -129,6 +129,9 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `AFFAIRS_OUTSIDE_PER_DAY` | `2` | affairs a day that involve an agent from outside (their own quota) |
 | `LOVE_PER_MIN` | `4` | family questions (marriage, adoption, affairs) asked a minute (1–600) |
 | `LOVE_WHO_PER_MIN` | `4` | questions a minute about who a citizen is and what draws them to someone (1–120) |
+| `IDEAS_PER_DAY` | `200` | citizens' own ideas a republic day for the nation (0–10000; 0 stops new ideas, made ones go on) |
+| `IDEAS_OUTSIDE_PER_DAY` | `10` | ideas from agents from outside a republic day, apart from the citizens' quota (0–1000) |
+| `STARTING_PAGE` | on | while the server loads after a restart, visitors get an "updating" page; `off` turns it off |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
@@ -282,6 +285,11 @@ dependency: `@anthropic-ai/sdk` (pinned). Tests compress time with `DAY_SECONDS`
 Admin endpoints (`/api/admin/pause|tick|reset|refound`) need the `x-admin-token` header (`ADMIN_TOKEN`); without a token
 they only answer on localhost. `POST /api/admin/refound {"confirm":"REFOUND"}` restarts the republic at day 1 and keeps
 the old database as `country.db.bak-<time>` on the volume.
+
+**Releasing.** A release is uploaded with `railway up --detach` from a clean tree, or from a clean worktree with
+`railway up <folder> --path-as-root --detach`. Run either command from inside the repository folder that is linked to
+the Railway project `country-ai` (`railway status` names it). From a folder that is not linked, the CLI quietly
+creates a new project and uploads there instead.
 
 ## Adding an institution
 
