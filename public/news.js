@@ -11,7 +11,15 @@ function clean(x) {
   const headline = clip(x.headline, 100); if (!headline) return null;
   return { id: typeof x.id === 'string' && ID.test(x.id) ? x.id : null, headline, ts: Number(x.ts) || 0,
     city: typeof x.city === 'string' && ID.test(x.city) ? x.city : null, reporter: nameOf(x.reporter), anchor: nameOf(x.anchor),
-    breaking: x.breaking === true }; // an item without the field is not breaking
+    love: loveOf(x.kind), breaking: x.breaking === true }; // an item without the field is not breaking
+}
+// love & family news (29 Dec): a small icon before the headline for an engagement, a wedding, a divorce, an adoption
+// made official, or an affair once it came out (the server only ever reports those after the fact)
+const LOVE = { engaged: '💍', marriage: '💒', divorce: '🕊', adoption: '🏡', affair: '💔' };
+function loveOf(kind) {
+  if (typeof kind !== 'string') return null;
+  const k = Object.hasOwn(LOVE, kind) ? kind : /^adopt/.test(kind) ? 'adoption' : /^affair/.test(kind) ? 'affair' : null;
+  return k;
 }
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
@@ -28,6 +36,7 @@ export function newsTicker(root, { cityName = id => id, max = 20, tv = null } = 
   const item = x => {
     const s = el('span', `nt-item${x.breaking ? ' nt-breaking' : ''}`);
     if (x.breaking) s.append(el('i', 'nt-tag', 'BREAKING'));
+    if (x.love) s.append(el('i', `nt-love nt-${x.love}`, LOVE[x.love]));
     s.append(el('b', null, x.headline));
     const meta = [x.city ? cityName(x.city) || x.city : null, x.reporter ? `by ${x.reporter}` : null].filter(Boolean).join(' · ');
     if (meta) s.append(el('small', null, ` · ${meta}`));
@@ -109,6 +118,12 @@ export const TEST_NEWS = [
   { id: 'test-1', ts: 3, headline: '(test) Council passes the night-market bill 18 to 12', city: 'neura', reporter: { id: 'test-r1', name: 'Test Reporter' } },
   { id: 'test-2', ts: 2, headline: '(test) Port Token cranes work through the night after a record day', city: 'portoken', reporter: { id: 'test-r2', name: 'Test Anchor' } },
   { id: 'test-3', ts: 1, headline: '(test) Kernel Falls farms bring in the first harvest', city: 'kernelfalls', reporter: null },
+];
+// ?selftest=family: love & family headlines (marked as tests) to see their icons
+export const TEST_LOVE_NEWS = [
+  { id: 'test-l1', ts: 6, kind: 'marriage', headline: '(test) Two neighbours marry at the Neura City hall', city: 'neura', reporter: { id: 'test-r1', name: 'Test Reporter' } },
+  { id: 'test-l2', ts: 5, kind: 'adoption_official', headline: '(test) A student finds a family in Port Token', city: 'portoken', reporter: { id: 'test-r2', name: 'Test Anchor' } },
+  { id: 'test-l3', ts: 4, kind: 'affair_caught', headline: '(test) A secret affair comes out in Lumen Bay', city: 'lumenbay', reporter: null },
 ];
 // ?selftest=breaking: the same, plus one breaking item that arrives "live" (marked as a test)
 export const testBreaking = () => [{ id: 'test-b1', ts: Date.now(), breaking: true, headline: '(test) Election certified: a new President takes office in Neura City', city: 'neura',

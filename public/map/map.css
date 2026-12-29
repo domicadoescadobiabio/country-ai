@@ -35,6 +35,11 @@ button, input { font: inherit; }
 /* a family on a card (bayi-ai): each name opens that person */
 .info .kv.fam a.kin { color: var(--text); text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
 .info .kv.fam a.kin:hover { color: var(--pink); }
+.info .kv.fam .kin-adopted { color: #86efac; font-weight: 500; }
+.info .kv.fam .drawn { color: #f9a8d4; font-style: italic; font-weight: 500; }
+.info .kin-adopted-badge { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid rgba(74, 222, 128, .5); border-radius: 999px; color: #86efac; font: 600 9.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; vertical-align: 2px; }
+/* a wedding at the city hall (29 Dec): its name tag */
+.lbl.wedding { background: rgba(40, 14, 52, .88); border: 1px solid rgba(252, 211, 77, .6); color: #fde68a; box-shadow: 0 0 14px rgba(244, 114, 182, .45); }
 .info .kv.fam .kin-gone { color: var(--muted); font-style: italic; font-weight: 500; }
 /* made-up data on screen (a self-test on a public address): impossible to miss */
 .test-ribbon { position: fixed; left: 0; right: 0; top: 0; z-index: 50; padding: 8px 12px; text-align: center; background: repeating-linear-gradient(45deg, #facc15 0 14px, #1a1406 14px 28px); color: #fff; font: 800 13px var(--mono); letter-spacing: .06em; text-shadow: 0 1px 2px #000, 0 0 6px #000; pointer-events: none; }

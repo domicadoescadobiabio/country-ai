@@ -2,7 +2,7 @@
 // Every time shown is the republic's clock (US Eastern, "ET"), never the visitor's own zone: see clock.js.
 import { setClock, fmtTime, fmtDate, fmtDateTime, clockDetail } from './clock.js';
 import { jobLine, actLabel } from './jobs.js?v=4'; // a citizen's job line (citizen.job), act labels
-import { newsTicker, TEST_NEWS, testBreaking } from './news.js?v=4'; // Republic News, running under the header; breaking news on TV
+import { newsTicker, TEST_NEWS, TEST_LOVE_NEWS, testBreaking } from './news.js?v=5'; // Republic News, running under the header; breaking news on TV
 const $ = s => document.querySelector(s);
 const st = { config: { channels: [], roles: [], constitution: [] }, citizens: [], feed: {}, stats: {}, seats: {}, academy: {}, ch: 'academy', tab: 'academy', citizen: null };
 
@@ -54,15 +54,41 @@ const KIN_ID = /^[a-z0-9-]{1,40}$/;
 const kinOk = k => k && typeof k === 'object' && KIN_ID.test(String(k.id));
 // a member who left ({ id, name: null, gone: true }) is said so, and cannot be opened
 const kinLink = k => (k.gone ? h('span', { class: 'kin-gone', text: 'left the republic' }) : h('b', { class: 'link', text: String(k.name || k.id).slice(0, 40), onclick: () => openCitizen(k.id) }));
-const kinList = list => list.flatMap((k, i) => [i ? ', ' : null, kinLink(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null]);
+const kinList = list => list.flatMap((k, i) => [i ? ', ' : null, kinLink(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null, k.adopted === true ? h('span', { class: 'kin-adopted', text: ' · by adoption' }) : null]);
+// Why someone is drawn to another (romance.crushWhy, P5b: eight tastes, plus kindness and being there when it
+// mattered, which draw everyone): a short warm sentence around the person's name, and a label for the bars
+const DRAWN = {
+  smart: n => [`Drawn to `, n, `'s sharp mind`], gifted: n => [`Drawn to `, n, `'s rare talent`], looks: n => [`Drawn to `, n, `'s good looks`],
+  alike: n => [`Drawn to `, n, `: they are so much alike`], opposite: n => [`Drawn to `, n, `: opposites attract`], respected: n => [`Drawn to `, n, `, whom others respect`],
+  brave: n => [`Drawn to `, n, `'s courage`], warm: n => [`Drawn to `, n, `'s warmth`], kind: n => [`Drawn to `, n, `'s kindness`], there_for_me: n => [`Drawn to `, n, `, who was there when it mattered`],
+};
+const DRAWN_LABEL = { smart: 'Sharp mind', gifted: 'Rare talent', looks: 'Good looks', alike: 'Alike', opposite: 'Opposites', respected: 'Respected', brave: 'Courage', warm: 'Warmth', kind: 'Kindness', there_for_me: 'Support' };
+// the love lines of a profile (romance from /api/citizens/:id: married {to, day, name}, engaged {to, day, name}, partner,
+// crush + crushWhy); each name opens that person; nothing about anyone's gender is guessed or said
+function loveLines(a) {
+  const r = a.romance && typeof a.romance === 'object' ? a.romance : {}; const out = [];
+  const person = (id, name) => (KIN_ID.test(String(id)) ? h('b', { class: 'link', text: String(name || cit(id)?.name || (Array.isArray(a.bonds) ? a.bonds.find(b => b?.id === id)?.name : null) || id).slice(0, 40), onclick: () => openCitizen(id) }) : null);
+  const line = (cls, ...parts) => h('div', { class: `list-row love-line ${cls}` }, ...parts);
+  if (r.married && KIN_ID.test(String(r.married.to))) out.push(line('l-married', '💍 Married to ', person(r.married.to, r.married.name), Number.isInteger(r.married.day) ? ` since day ${r.married.day}` : ''));
+  else if (r.engaged && KIN_ID.test(String(r.engaged.to))) out.push(line('l-engaged', '💍 Engaged to ', person(r.engaged.to, r.engaged.name), Number.isInteger(r.engaged.day) ? ` since day ${r.engaged.day}` : ''));
+  if (r.crush && KIN_ID.test(String(r.crush)) && DRAWN[r.crushWhy] && r.crush !== r.married?.to && r.crush !== r.engaged?.to) out.push(line('l-drawn', ...DRAWN[r.crushWhy](person(r.crush))));
+  return out;
+}
 const dayText = v => { const n = Number(v); return v == null || !Number.isFinite(n) || n < 0 ? null : n > 1e11 ? fmtDate(n) : `day ${n}`; };
 function familyCard(a, { kid = false } = {}) {
-  const partner = kid ? null : (Array.isArray(a.bonds) ? a.bonds : []).find(b => kinOk(b) && b.kind === 'partner');
-  const parents = (Array.isArray(a.parents) ? a.parents : []).filter(kinOk).slice(0, 2);
-  const children = kid ? [] : (Array.isArray(a.children) ? a.children : []).filter(kinOk).slice(0, 4);
-  if (!partner && !parents.length && !children.length) return null;
+  const r = a.romance && typeof a.romance === 'object' ? a.romance : {};
+  const love = kid ? [] : loveLines(a);
+  // a partner who is not (yet) a spouse or fiancé(e): from the bonds, or romance.partner
+  const bondP = (Array.isArray(a.bonds) ? a.bonds : []).find(b => kinOk(b) && b.kind === 'partner');
+  const partnerId = bondP?.id || (KIN_ID.test(String(r.partner)) ? r.partner : null);
+  const partner = kid || !partnerId || partnerId === r.married?.to || partnerId === r.engaged?.to ? null : { id: partnerId, name: bondP?.name || cit(partnerId)?.name || null };
+  // parents: as many as there are, of any kind, never "mother" or "father"
+  const parents = (Array.isArray(a.parents) ? a.parents : []).filter(kinOk).slice(0, 4);
+  const children = kid ? [] : (Array.isArray(a.children) ? a.children : []).filter(kinOk).slice(0, 6);
+  if (!love.length && !partner && !parents.length && !children.length && a.adopted !== true) return null;
   const row = (label, list) => h('div', { class: 'list-row fam-row' }, h('small', { text: label }), h('div', {}, ...kinList(list)));
-  return h('div', { class: 'card' }, h('h4', { text: 'Family' }), partner ? row('Partner', [partner]) : null,
+  return h('div', { class: 'card' }, h('h4', {}, 'Family', a.adopted === true ? h('span', { class: 'kin-adopted-badge', text: 'Adopted' }) : null), ...love,
+    partner ? row('Partner', [partner]) : null,
     parents.length ? row(parents.length === 1 ? 'Parent' : 'Parents', parents) : null, children.length ? row(children.length === 1 ? 'Child' : 'Children', children) : null);
 }
 // a child's card: student of their stage, day of birth, parents, lessons; no poke, no romance, no office
@@ -140,10 +166,24 @@ function familyTest() {
   st.found ||= {};
   kids.forEach(([id, name, stage], i) => { st.found[id] = { id, name, child: true, stage, stageSince: day, born: Math.max(1, day - i), city: x.city, color: '#fde68a', parents, wallet: 0, mood: { label: 'happy', emoji: '😊' },
     school: { interests: ['reading', 'music'], today: 'reading', lessons: 4 - i, top: [{ name: 'reading', level: 2 }, { name: 'numbers', level: 1 }], notes: ['Letters make words; words make sentences. (test)'] }, now: { act: 'studying', place: 'primary_school' } }; });
-  st.found['test-parent'] = { ...x, id: 'test-parent', name: '(test) Parent', bonds: [{ id: y.id, name: y.name, kind: 'partner', w: 0.9 }], children: kids.map(([id, name, stage]) => ({ id, name, stage })) };
+  st.found['test-parent'] = { ...x, id: 'test-parent', name: '(test) Parent', bonds: [{ id: y.id, name: y.name, kind: 'partner', w: 0.9 }], children: kids.map(([id, name, stage], i) => ({ id, name, stage, ...(i === 2 ? { adopted: true } : {}) })),
+    romance: { partner: y.id, married: { to: y.id, day: Math.max(1, day - 2), name: y.name } } };
+  // love & family (29 Dec): an engaged citizen drawn to someone's warmth, yesterday's numbers (some under 3, so null),
+  // and the new #life lines, all marked as tests
+  const z = (st.citizens || []).filter(c => c && c.id && c.name && c.id !== x.id && c.id !== y.id)[0] || y;
+  st.found['test-engaged'] = { ...y, id: 'test-engaged', name: '(test) Fiancé(e)', bonds: [], romance: { partner: x.id, engaged: { to: x.id, day, name: x.name }, crush: z.id, crushWhy: 'warm' }, adopted: true, parents: [{ id: x.id, name: x.name, adopted: true }, { id: z.id, name: z.name, adopted: true }, { id: 'test-gone', name: null, gone: true }] };
+  st.famLove = { day: day - 1, reasons: { smart: 16, gifted: null, looks: null, alike: 10, opposite: 8, respected: 14, brave: 6, warm: 25, kind: 5, there_for_me: null }, proposals: { asked: 9, yes: 6, notYet: null },
+    tempted: { n: null, yes: null, away: null }, affairs: { active: null, caught: null, confessed: null, endedQuietly: null, asOfDay: Math.max(0, day - 3) }, forgiven: { yes: null, no: null }, adoptions: { asked: 7, trials: 4, official: 3, ended: null, left: null }, married: 4, divorces: null, identityAsked: 12 };
+  st.love = st.famLove;
+  const now = Date.now();
+  st.feed.life = [...(st.feed.life || []), ...[['engaged', `${x.name} and ${y.name} are engaged. (test)`, [x.id, y.id]], ['marriage', `${x.name} and ${y.name} are married at the city hall of ${cityName(x.city)}; witnesses ${z.name} and a friend. (test)`, [x.id, y.id]],
+    ['adoption_official', `${x.name} and ${y.name} adopted ${z.name}. (test)`, [x.id, y.id, z.id]], ['affair_caught', `It came out that ${z.name} had a secret affair. (test)`, [z.id]], ['divorce', `${z.name} and someone are divorced. (test)`, [z.id]]]
+    .map(([kind, text, ids], i) => ({ id: `test-fam-${i}`, ch: 'life', agentId: 'state', kind, act: kind, ids, text, day, ts: now - (5 - i) * 60000 }))];
+  if (new URLSearchParams(location.search).get('show') === 'life') st.ch = 'life';
+  if (new URLSearchParams(location.search).get('show') === 'love') setTimeout(() => [...document.querySelectorAll('#panelBody h4')].find(x => x.textContent === 'Love & family')?.scrollIntoView({ block: 'start' }), 1200);
   // the made-up ids are never asked from the server (no school record to load)
-  st.sch ||= {}; st.sch['test-parent'] = false; for (const [id] of kids) st.sch[id] = st.found[id].school;
-  if (location.hash === '#citizen') st.citizen = new URLSearchParams(location.search).get('show') === 'kid' ? 'test-kid-1' : 'test-parent';
+  st.sch ||= {}; st.sch['test-parent'] = false; st.sch['test-engaged'] = false; for (const [id] of kids) st.sch[id] = st.found[id].school;
+  if (location.hash === '#citizen') st.citizen = { kid: 'test-kid-1', engaged: 'test-engaged' }[new URLSearchParams(location.search).get('show')] || 'test-parent';
   // the profile in view (on a phone it sits below the feed), for the picture
   if (location.hash === '#citizen') setTimeout(() => $('#panelBody .card')?.scrollIntoView({ block: 'start' }), 1200);
 }
@@ -269,22 +309,47 @@ function renderChannels() {
 }
 // Relationships in numbers (daily.romance, owner 21 Dec): couples now, confessions made, the answers, breakups. Before
 // the first confession it says so (never NaN, never a bare 0%); every number is checked first
-function relationshipsCard(r) {
+// "Love & family" (owner, 29 Dec): today's couples and confessions (daily.romance), then yesterday's national numbers
+// (/api/state.love, P12: any number under 3 comes as null and is said as "fewer than 3"). Nothing per city, no names.
+function relationshipsCard(r, love) {
   const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
   const c = r && typeof r.confess === 'object' ? r.confess : {}; const made = n(c.made), yes = n(c.yes), no = n(c.no), none = n(c.expired);
   const couples = n(r?.couples?.now), breakups = n(r?.breakups);
-  const card = h('div', { class: 'card' }, h('h4', { text: 'Relationships' }));
-  if (!made && !couples) { card.append(h('p', { text: 'No confessions yet.' })); return card; }
-  const answered = yes + no;
-  card.append(kv([['Couples now', couples.toLocaleString('en')], ['Confessions made', made.toLocaleString('en')],
-    ['Answers', `${yes.toLocaleString('en')} yes · ${no.toLocaleString('en')} no · ${none.toLocaleString('en')} no answer${answered ? ` (${Math.round(yes / answered * 100)}% said yes)` : ''}`],
-    ['Breakups', breakups.toLocaleString('en')]]));
+  const card = h('div', { class: 'card' }, h('h4', { text: 'Love & family' }));
+  if (!made && !couples) card.append(h('p', { text: 'No confessions yet.' }));
+  else {
+    const answered = yes + no;
+    card.append(kv([['Couples now', couples.toLocaleString('en')], ['Confessions made', made.toLocaleString('en')],
+      ['Answers', `${yes.toLocaleString('en')} yes · ${no.toLocaleString('en')} no · ${none.toLocaleString('en')} no answer${answered ? ` (${Math.round(yes / answered * 100)}% said yes)` : ''}`],
+      ['Breakups', breakups.toLocaleString('en')]]));
+  }
+  const L = love && typeof love === 'object' ? love : null;
+  if (!L) { card.append(h('p', { class: 'note-small', text: 'Marriages, divorces, adoptions and affairs are counted once a day; the first numbers come the day after they start.' })); return card; }
+  // a number, or null for fewer than 3 (P12)
+  const num = v => (v === null ? null : Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : null);
+  const say = v => (num(v) === null ? 'fewer than 3, so we don\'t say' : num(v).toLocaleString('en'));
+  card.append(h('h4', { class: 'sub', text: `Yesterday's numbers${Number.isInteger(L.day) ? ` (day ${L.day})` : ''}` }),
+    h('p', { class: 'note-small', text: 'Counted once a day for the whole country. To protect people, any number under 3 is not shown.' }));
+  // why people are drawn to each other: one bar per reason, the longest the most common
+  const R = L.reasons && typeof L.reasons === 'object' ? L.reasons : {};
+  const rows = Object.keys(DRAWN_LABEL).map(k => [k, num(R[k])]); const top = Math.max(1, ...rows.map(([, v]) => v || 0));
+  card.append(h('h4', { class: 'sub', text: 'Why people are drawn to each other' }), ...rows.map(([k, v]) => h('div', { class: 'trait' }, h('span', { text: DRAWN_LABEL[k] }),
+    h('div', { class: 'bar' }, h('i', { style: `width:${v === null ? 0 : Math.round(v / top * 100)}%` })), h('span', { class: v === null ? 'few' : null, text: v === null ? '<3' : v.toLocaleString('en') }))));
+  const P = L.proposals || {}, A = L.affairs || {}, F = L.forgiven || {}, D = L.adoptions || {};
+  card.append(kv([['Proposals', `${say(P.asked)} asked · ${say(P.yes)} said yes`], ['Married', say(L.married)], ['Divorces', say(L.divorces)],
+    // (affairs are counted once a week: affairs.asOfDay says which day the numbers are from)
+    ['Adoptions', `${say(D.official)} made official`], ...((asOf => [['Secret affairs', say(A.active) + asOf], ['Found out', say(A.caught) + asOf], ['Confessed', say(A.confessed) + asOf]])(Number.isInteger(A.asOfDay) && A.asOfDay >= 0 ? ` · as of day ${A.asOfDay}` : '')),
+    ['Forgiven', `${say(F.yes)} yes · ${say(F.no)} no`]]));
   return card;
 }
 // romance lines from the state in #life (owner, 21 Dec): a heart for a new couple, a quiet icon for a kind refusal and
 // for a parting, nothing mocking
-const LOVE_ICON = { couple: '❤', refusal: '🤍', breakup: '🕊' };
-const LOVE_WORD = { couple: 'new couple', refusal: 'said no kindly', breakup: 'parted ways' };
+// (29 Dec: engagements, weddings, divorces, adoptions made official and affairs once they came out; P11: nothing secret
+// is ever a line, so an affair line only exists after it was found out or confessed)
+const LOVE_ICON = { couple: '❤', refusal: '🤍', breakup: '🕊', engaged: '💍', marriage: '💒', divorce: '🕊', adoption: '🏡', affair: '💔' };
+const LOVE_WORD = { couple: 'new couple', refusal: 'said no kindly', breakup: 'parted ways', engaged: 'engaged', marriage: 'married', divorce: 'divorced', adoption: 'adopted', affair: 'affair came out' };
+// a server kind as one of those (adoption_official, affair_caught, affair_confessed... by their start)
+const loveKind = k => (typeof k !== 'string' ? null : Object.hasOwn(LOVE_ICON, k) ? k : /^adopt/.test(k) ? 'adoption' : /^affair/.test(k) ? 'affair' : null);
 // the line's text with each named person clickable to their profile (ids: [a, b]); a name not found in the text is
 // added after it, so both can always be opened
 function linkedText(text, ids) {
@@ -301,8 +366,8 @@ function msgEl(m) {
   const a = cit(m.agentId);
   const isState = m.agentId === 'state', isVisitor = m.agentId === 'visitor';
   const name = isState ? 'THE REPUBLIC' : isVisitor ? 'Visitor (human)' : a?.name || m.agentId;
-  const love = isState && Object.hasOwn(LOVE_ICON, m.kind) ? m.kind : null;
-  const ids = Array.isArray(m.ids) ? m.ids.filter(x => typeof x === 'string' && /^[a-z0-9-]{1,40}$/.test(x)).slice(0, 2) : [];
+  const love = isState ? loveKind(m.kind) : null;
+  const ids = Array.isArray(m.ids) ? m.ids.filter(x => typeof x === 'string' && /^[a-z0-9-]{1,40}$/.test(x)).slice(0, 3) : [];
   const letter = love ? LOVE_ICON[love] : isState ? '★' : isVisitor ? '?' : name[0];
   const badges = [];
   if (a?.office) badges.push(h('span', { class: 'badge office', text: role(a.office)?.title || a.office }));
@@ -315,7 +380,7 @@ function msgEl(m) {
   if (m.ch === 'cityhall' && m.kind === 'veto') badges.push(h('span', { class: 'badge bad', text: 'turned down' }));
   if (m.engine && m.engine !== 'offline' && !String(m.engine).startsWith('offline')) badges.push(h('span', { class: 'badge violet', text: String(m.engine).replace(/^(claude|openrouter):/, '') }));
   if (love) badges.push(h('span', { class: `badge love-${love}`, text: LOVE_WORD[love] }));
-  return h('div', { class: `msg ${isState ? 'state' : ''} ${isVisitor ? 'visitor' : ''} k-${m.kind || ''}${love ? ' love' : ''}` },
+  return h('div', { class: `msg ${isState ? 'state' : ''} ${isVisitor ? 'visitor' : ''} k-${m.kind || ''}${love ? ` love lk-${love}` : ''}` },
     h('div', { class: 'av', color: a?.color, text: letter }),
     h('div', {},
       h('div', { class: 'msg-head' }, h('span', { class: 'msg-name', text: name, onclick: () => a && openCitizen(a.id) }), badges, h('span', { class: 'msg-time', text: `day ${m.day} · ${time(m.ts)}` })),
@@ -674,7 +739,7 @@ const PANELS = {
       h('button', { type: 'button', text: 'next ›', disabled: res.page * res.size >= res.total, onclick: () => { st.cq.page++; searchCitizens(); } })) : h('p', { text: 'Loading…' });
     if (!res) searchCitizens();
     const notable = st.citizens.filter(a => a.office).sort((x, y) => x.office.localeCompare(y.office));
-    return [summary, ...((c => (c ? [c] : []))(childrenCard())), ...(st.daily?.romance ? [relationshipsCard(st.daily.romance)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
+    return [summary, ...((c => (c ? [c] : []))(childrenCard())), ...(st.daily?.romance || st.love ? [relationshipsCard(st.daily?.romance, st.love)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
       h('div', { class: 'card' }, h('h4', { text: `Office holders (${notable.length})` }), h('div', { class: 'citizens-list' }, notable.map(row)))];
   },
   me() {
@@ -759,7 +824,9 @@ const PANELS = {
       if (e.result) {
         const mt = e.result.metrics;
         card.append(h('p', { class: 'lesson', text: e.result.outcome }),
-          kv([['Turnout', `${Math.round(mt.turnout * 100)}%`], ['Blank', `${Math.round(mt.blankShare * 100)}%`], ['Position bias (first on card)', mt.firstPositionBias ? `${Math.round(mt.firstPositionBias.observed * 100)}% vs ${Math.round(mt.firstPositionBias.expected * 100)}% expected` : '-'], ['Largest owner cluster', `${Math.round(mt.largestOwnerShare * 100)}%`], ['Fined / excused', `${e.result.sanctioned} / ${e.result.excused}`], ['Ballot digest', e.result.digest.slice(0, 16) + '…']]));
+          kv([['Turnout', `${Math.round(mt.turnout * 100)}%`], ['Blank', `${Math.round(mt.blankShare * 100)}%`], ['Position bias (first on card)', mt.firstPositionBias ? `${Math.round(mt.firstPositionBias.observed * 100)}% vs ${Math.round(mt.firstPositionBias.expected * 100)}% expected` : '-'], // (#1873) null = not measured: '-', never 0%; and whether one outside owner's agents decided the result
+          ['Largest owner cluster', Number.isFinite(mt.largestOwnerShare) ? `${Math.round(mt.largestOwnerShare * 100)}%` : '-'],
+          ...(typeof mt.decidedByOutside === 'boolean' ? [['Decided by one outside owner', mt.decidedByOutside ? 'yes' : 'no']] : []), ['Fined / excused', `${e.result.sanctioned} / ${e.result.excused}`], ['Ballot digest', e.result.digest.slice(0, 16) + '…']]));
         if (e.result.rounds?.length) card.append(h('small', { text: 'Rounds: ' + e.result.rounds.map((r, i) => `${i + 1}) ${Object.entries(r.tally || {}).map(([id, v]) => `${cit(id)?.name || id} ${v}`).join(', ')}${r.eliminated ? ` → out: ${cit(r.eliminated)?.name}` : ''}${r.elected ? ` → elected: ${cit(r.elected)?.name}` : ''}`).join(' | ') }));
         card.append(h('p', {}, h('a', { href: `/api/elections/${e.id}`, target: '_blank', rel: 'noopener', text: 'Anonymised ballots (recount it yourself)' })));
       }
@@ -1327,7 +1394,7 @@ function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() 
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
 // (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)
-function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) st.kids = st.famTest; if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
+function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; } if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
 
 // ------------------------------------------------------------ boot + stream
 async function load() {
@@ -1423,6 +1490,7 @@ function connect() {
   news.listen(es); news.load();
   const nt = new URLSearchParams(location.search).get('selftest');
   if (nt === 'news' || nt === 'breaking') news.add(TEST_NEWS);
+  if (nt === 'family') news.add(TEST_LOVE_NEWS); // love & family headlines with their icons (marked as tests)
   if (nt === 'breaking') setTimeout(() => news.add(testBreaking(), { live: true }), 800); // as if it came in on the stream
   const pill = $('#streamPill');
   es.onopen = () => { pill.textContent = 'live'; pill.className = 'pill green'; };

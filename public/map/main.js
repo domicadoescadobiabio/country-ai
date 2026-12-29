@@ -13,7 +13,7 @@ import { Scenes, SCENE_COLOR } from './scenes.js';
 import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR, bondOrder } from './catalog.js?v=2';
 import { setClock, fmtTime, hourOf, clockDetail } from '../clock.js'; // every time on the map is the republic's (ET)
 import { jobLine, workingLine, actLabel } from '../jobs.js?v=4'; // everyone's job (citizen.job), act labels
-import { newsTicker, TEST_NEWS, testBreaking } from '../news.js?v=4'; // Republic News, running in the people HUD; breaking news on TV
+import { newsTicker, TEST_NEWS, testBreaking } from '../news.js?v=5'; // Republic News, running in the people HUD; breaking news on TV
 
 const $ = s => document.querySelector(s);
 function h(tag, attrs = {}, ...kids) {
@@ -708,16 +708,30 @@ function openKin(id) {
   const o = agents.byId.get(id); if (o && (o.vs > 0 || o.state === 'walk')) { flyTo(o.x, o.z, 260, 900); showAgent(o); return; }
   const p = people?.byId.get(id); if (p) goPerson(p); else mapToast('Not on the map right now');
 }
+// why someone is drawn to another (romance.crushWhy, P5b), as a short warm phrase after the name
+const DRAWN_TAIL = { smart: "'s sharp mind", gifted: "'s rare talent", looks: "'s good looks", alike: ': so much alike', opposite: ': opposites attract', respected: ', whom others respect',
+  brave: "'s courage", warm: "'s warmth", kind: "'s kindness", there_for_me: ', who was there when it mattered' };
 function familyBlock(rec, kid) {
   if (!rec || typeof rec !== 'object') return null;
-  const ok = k => k && typeof k === 'object' && /^[a-z0-9-]{1,40}$/.test(String(k.id));
-  const partner = kid ? null : (Array.isArray(rec.bonds) ? rec.bonds : []).find(b => ok(b) && b.kind === 'partner');
-  const parents = (Array.isArray(rec.parents) ? rec.parents : []).filter(ok).slice(0, 2);
-  const kids = kid ? [] : (Array.isArray(rec.children) ? rec.children : []).filter(ok).slice(0, 4);
-  if (!partner && !parents.length && !kids.length) return null;
+  const ID = /^[a-z0-9-]{1,40}$/; const ok = k => k && typeof k === 'object' && ID.test(String(k.id));
+  const r = !kid && rec.romance && typeof rec.romance === 'object' ? rec.romance : {};
+  const bondP = kid ? null : (Array.isArray(rec.bonds) ? rec.bonds : []).find(b => ok(b) && b.kind === 'partner');
+  const spouse = ID.test(String(r.married?.to)) ? { id: r.married.to, name: r.married.name, day: r.married.day } : null;
+  const fiance = !spouse && ID.test(String(r.engaged?.to)) ? { id: r.engaged.to, name: r.engaged.name, day: r.engaged.day } : null;
+  const pid = bondP?.id || (ID.test(String(r.partner)) ? r.partner : null);
+  const partner = pid && pid !== spouse?.id && pid !== fiance?.id ? { id: pid, name: bondP?.name || citizen(pid)?.name } : null;
+  const crush = ID.test(String(r.crush)) && DRAWN_TAIL[r.crushWhy] && r.crush !== spouse?.id && r.crush !== fiance?.id ? { id: r.crush, name: (Array.isArray(rec.bonds) ? rec.bonds.find(b => b?.id === r.crush)?.name : null) || citizen(r.crush)?.name } : null;
+  // parents: as many as there are, of any kind, never "mother" or "father"
+  const parents = (Array.isArray(rec.parents) ? rec.parents : []).filter(ok).slice(0, 4);
+  const kids = kid ? [] : (Array.isArray(rec.children) ? rec.children : []).filter(ok).slice(0, 6);
+  if (!spouse && !fiance && !partner && !crush && !parents.length && !kids.length && rec.adopted !== true) return null;
   const link = k => (k.gone ? h('span', { class: 'kin-gone', text: 'left the republic' }) : h('a', { class: 'kin', href: '#', onclick: e => { e.preventDefault(); openKin(k.id); }, text: String(k.name || pretty(k.id)).slice(0, 40) }));
-  const row = (label, list) => [h('span', { text: label }), h('b', {}, ...list.flatMap((k, i) => [i ? ', ' : null, link(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null]))];
-  return [h('h4', { text: 'Family' }), h('div', { class: 'kv fam' }, ...(partner ? row('Partner', [partner]) : []), ...(parents.length ? row(parents.length === 1 ? 'Parent' : 'Parents', parents) : []), ...(kids.length ? row(kids.length === 1 ? 'Child' : 'Children', kids) : []))];
+  const row = (label, list) => [h('span', { text: label }), h('b', {}, ...list.flatMap((k, i) => [i ? ', ' : null, link(k), STAGE_WORD[k.stage] ? ` (${STAGE_WORD[k.stage]})` : null, k.adopted === true ? h('small', { class: 'kin-adopted', text: ' · by adoption' }) : null]))];
+  const since = d => (Number.isInteger(d) ? ` since day ${d}` : '');
+  return [h('h4', {}, 'Family', rec.adopted === true ? h('span', { class: 'kin-adopted-badge', text: 'Adopted' }) : null), h('div', { class: 'kv fam' },
+    ...(spouse ? [h('span', { text: 'Married' }), h('b', {}, '💍 to ', link(spouse), since(spouse.day))] : []), ...(fiance ? [h('span', { text: 'Engaged' }), h('b', {}, '💍 to ', link(fiance), since(fiance.day))] : []),
+    ...(partner ? row('Partner', [partner]) : []), ...(crush ? [h('span', { text: 'Drawn to' }), h('b', { class: 'drawn' }, link(crush), DRAWN_TAIL[r.crushWhy])] : []),
+    ...(parents.length ? row(parents.length === 1 ? 'Parent' : 'Parents', parents) : []), ...(kids.length ? row(kids.length === 1 ? 'Child' : 'Children', kids) : []))];
 }
 async function pokeAgent(a) {
   // children cannot be poked (bayi-ai, F8)
@@ -1047,6 +1061,10 @@ async function familyTest(tries = 0) {
   const px = (await fetchCitizen(T.x.id)) || { id: T.x.id, name: T.x.name };
   recs.set(T.x.id, { ...px, bonds: [{ id: T.y.id, name: T.y.name, kind: 'partner', w: 0.9, mood: 'loved' }], children: T.kids.map(([id, name, stage]) => ({ id, name, stage })) });
   const show = new URLSearchParams(location.search).get('show');
+  // (29 Dec) the parent is married to the other one; with show=wedding their wedding at the city hall, as if it came in live
+  const px2 = recs.get(T.x.id); if (px2) { px2.romance = { partner: T.y.id, married: { to: T.y.id, day: 2, name: T.y.name } }; if (Array.isArray(px2.children)) px2.children = px2.children.map((c, i) => (i === 2 ? { ...c, adopted: true } : c)); }
+  recs.get('test-kid-3') && (recs.get('test-kid-3').adopted = true);
+  if (show === 'wedding') { await showWedding({ kind: 'marriage', ids: [T.x.id, T.y.id] }, true); const w = [...weddings.values()].find(Boolean); if (w) flyTo(w.tag.pos.x, w.tag.pos.z, 230, 900); return; }
   if (show === 'kid') { await goPerson(kid); return; }
   if (show === 'parent') { await goPerson(people.byId.get(T.x.id) || T.x); return; }
   flyTo(kid.b.x, kid.b.z, 300, 600); st.selected = kid.b; showBuilding(kid.b);
@@ -1188,6 +1206,9 @@ function ingest(s) {
   if (fresh.length) st.lastTs = fresh[fresh.length - 1].ts;
   recs.clear(); // look-ups go stale (people are released): ask again with each fresh state, every 2 minutes
   scenes.sync(s);
+  // today's weddings (from the #life lines the state carries)
+  const today = s.day ?? s.stats?.day;
+  for (const m of Array.isArray(s.feed?.life) ? s.feed.life : []) if (m?.kind === 'marriage' && today != null && m.day === today) showWedding(m);
   renderClock(); renderLeaders();
 }
 // name tags over scene actors (exam candidates, trials, inmates, arrests, polling)
@@ -1213,6 +1234,48 @@ async function cityFor(id) {
   if (cityCache.size > 5000) cityCache.clear();
   cityCache.set(id, c); return c;
 }
+// ------------------------------------------------------------ a wedding at the city hall (29 Dec)
+// From the data only: a #life line of kind 'marriage' (src/feelings.ts wedding(), ids [a, b]) of today, or one that came
+// in live. The couple stands at the door of their city's hall with two witnesses, under a little neon confetti, for a
+// few minutes. Secret meetings are never drawn: they are never in the data (P11, Security run 1613 rule 1).
+const weddings = new Map(); const WED_MS = 8 * 60000;
+async function showWedding(m, live = false) {
+  if (!m || m.kind !== 'marriage' || !data) return;
+  const ids = (Array.isArray(m.ids) ? m.ids : []).filter(x => typeof x === 'string' && /^[a-z0-9-]{1,40}$/.test(x)).slice(0, 2);
+  if (ids.length !== 2) return;
+  const key = ids.slice().sort().join('|'); if (weddings.has(key)) return;
+  weddings.set(key, null); // being set up
+  const city = (await cityFor(ids[0])) || (await cityFor(ids[1]));
+  const hall = city ? (data.cities[city]?.byType?.city_hall || [])[0] || data.buildings.find(b => b.type === 'city_hall' && b.city === city) : null;
+  if (!hall) { weddings.delete(key); return; }
+  const front = { x: hall.x, z: hall.z + (hall.d || hall.w || 40) / 2 + 12 };
+  const actors = [];
+  ids.forEach((id, i) => { const a = agents.ensure(id, nameOf(id), city); if (!a) return; Object.assign(a, { x: front.x + (i ? 5 : -5), z: front.z, state: 'stay', wait: 1e9, act: 'talk', heading: i ? -Math.PI / 2 : Math.PI / 2 }); actors.push(a); });
+  for (let i = 0; i < 2; i++) { const w = agents.add({ id: `wedding-${key}-w${i}`, name: null, scene: true, city, x: front.x + (i ? 14 : -14), z: front.z + 7, state: 'stay', wait: 1e9, act: 'talk', color: '#f9a8d4', scale: 0.95, what: 'witness' }); if (w) actors.push(w); }
+  // a little neon confetti over the door, falling and starting again from the top
+  const N = mobile ? 50 : 110; const pos = new Float32Array(N * 3), col = new Float32Array(N * 3), vel = new Float32Array(N);
+  const pal = [[1, 0.36, 0.58], [0.13, 0.83, 0.93], [0.99, 0.83, 0.3], [0.66, 0.55, 0.98]];
+  for (let i = 0; i < N; i++) { pos[i * 3] = front.x + (Math.random() - 0.5) * 36; pos[i * 3 + 1] = 8 + Math.random() * 30; pos[i * 3 + 2] = front.z + (Math.random() - 0.5) * 24; col.set(pal[i % 4], i * 3); vel[i] = 6 + Math.random() * 8; }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const pts = new THREE.Points(g, new THREE.PointsMaterial({ size: 2.4, vertexColors: true, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
+  scene.add(pts);
+  const tag = { kind: 'bubble', el: h('div', { class: 'lbl wedding', text: `💍 Wedding · ${nameOf(ids[0])} & ${nameOf(ids[1])}` }), pos: new THREE.Vector3(front.x, 30, front.z) };
+  $('#labels').append(tag.el); labels.push(tag);
+  weddings.set(key, { actors, pts, vel, tag, until: performance.now() + (live ? WED_MS : WED_MS / 2) });
+}
+function weddingFrame(now, dt) {
+  for (const [key, w] of weddings) {
+    if (!w) continue;
+    if (now > w.until) {
+      scene.remove(w.pts); w.pts.geometry.dispose(); w.pts.material.dispose(); w.tag.el.remove(); const i = labels.indexOf(w.tag); if (i >= 0) labels.splice(i, 1);
+      for (const a of w.actors) { if (a.scene) agents.remove(a); else a.wait = 0; } // the couple goes on with the day
+      weddings.delete(key); continue;
+    }
+    const p = w.pts.geometry.attributes.position; const arr = p.array;
+    for (let i = 0; i < w.vel.length; i++) { arr[i * 3 + 1] -= w.vel[i] * dt; arr[i * 3] += Math.sin(now / 600 + i) * dt * 2; if (arr[i * 3 + 1] < 1) arr[i * 3 + 1] = 34; }
+    p.needsUpdate = true;
+  }
+}
 // Republic News in the people HUD: the newest 20, then each new headline as it comes
 // and breaking news on a small TV in the top-right corner, under the day and citizens clock, clear of the bar, the
 // citizens HUD and the zoom column; the info panel moves down below it while it is on (#newsTv is one of FLOATS)
@@ -1228,6 +1291,7 @@ function stream() {
   es.addEventListener('message', ev => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     if (inside && (INSIDE_CH[inside.building?.type] || []).includes(m.ch)) inside.nudge(); // something changed in there
+    if (m.ch === 'life' && m.kind === 'marriage') { showWedding(m, true); return; } // a wedding just now, at the city hall
     if (m.ch !== 'life' || !(m.act || m.kind === 'poke') || !m.agentId || queue.length > 40) return;
     queue.push(m);
   });
@@ -1461,7 +1525,7 @@ async function boot() {
     for (const l of liveLabels.values()) { l.pos.set(l.a.x, 14, l.a.z); if (!(l.a.liveUntil > now)) { l.el.style.display = 'none'; l.dead = true; } else l.dead = false; }
     for (const [id, l] of liveLabels) if (l.dead) { l.el.remove(); labels.splice(labels.indexOf(l), 1); liveLabels.delete(id); }
     for (const [id, l] of bubbles) { l.pos.set(l.a.x, 22 * (l.a.scale || 1), l.a.z); if (now > l.until) { l.el.remove(); labels.splice(labels.indexOf(l), 1); bubbles.delete(id); } }
-    drawArcs(now); sky.position.copy(camera.position); updateMarker(now); showZoom();
+    drawArcs(now); weddingFrame(now, dt); sky.position.copy(camera.position); updateMarker(now); showZoom();
     sceneTags(); placeLabels(); composer.render();
   });
 }
