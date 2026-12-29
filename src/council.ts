@@ -6,7 +6,7 @@ import { constitutionText, NATION } from './constitution.mjs';
 import { pick, chance, round, clamp, cleanText, cai, shuffle, isChild } from './util.ts';
 import { think } from './brains.ts';
 import { nationFacts, ownRecord, ownLessons, tally, teach, isOffline, queueReview, dailyBudget, safeForPrompts, runwayText, policyMenu, policyError, proposeOfficial, onPolicyGraded, problemBoard, portfolioOf, PORTFOLIO_LEVERS } from './president.ts';
-import { fieldLevelOf, fairOrder, asData, outsideVoter, inTraining, BILL_TYPES } from './roles.mjs'; // (from the leaf: no import cycle)
+import { fieldLevelOf, fairOrder, asData, outsideVoter, outsideWords, inTraining, BILL_TYPES } from './roles.mjs'; // (from the leaf: no import cycle)
 import type { Ctx, State, Citizen } from './types.ts';
 
 // ---------------------------------------------------------------- free policies (src/policies.ts, Negara box)
@@ -140,7 +140,9 @@ async function decide(ctx: Ctx, a: Citizen, bill: any, type: any, asRole: string
     if (res.pending) return { pending: true };
     const j = llm.json(res.text);
     const v = String(j?.vote || '').toLowerCase();
-    if (['yes', 'no', 'sign', 'veto'].includes(v)) { tally(S, asRole, 'own'); return { yes: v === 'yes' || v === 'sign', reason: cleanText(j.reason, 300), speech: cleanText(j.speech, 240), engine: res.engine }; }
+    // an outside agent's words (a councillor or a President from outside: P13b) pass careers.publicText like all its
+    // public words (Security run 1506): the feed is read by the reporters' brains; a citizen's words are unchanged
+    if (['yes', 'no', 'sign', 'veto'].includes(v)) { tally(S, asRole, 'own'); return { yes: v === 'yes' || v === 'sign', reason: outsideWords(a, cleanText(j.reason, 300)), speech: outsideWords(a, cleanText(j.speech, 240)) || offlineSpeech(type, bill, v === 'yes' || v === 'sign'), engine: res.engine }; }
   }
   tally(S, asRole, 'offline');
   const c = closer(a, type, bill.value, bill.from);

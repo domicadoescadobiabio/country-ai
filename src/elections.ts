@@ -7,7 +7,7 @@
 //   official record and the structured manifesto (no model, no owner), in a per-voter random order.
 //   Recall: an elected official who fails in-service training faces a recall vote, not dismissal.
 import crypto from 'node:crypto';
-import { ROLES, topFieldsText, giftedText, setOutsideRules, outsideVoter, outsideWords, setOutsideVoterRuleForTests, inTraining } from './roles.mjs';
+import { ROLES, topFieldsText, giftedText, setOutsideRules, outsideVoter, outsideWords, setOutsideVoterRuleForTests, inTraining, beforeOffice } from './roles.mjs';
 import { think } from './brains.ts';
 import { vacate } from './academy.ts';
 import { silentOutside } from './careers.ts';
@@ -71,7 +71,14 @@ const E = S => {
 const running = S => E(S).list.filter(e => !['done', 'failed'].includes(e.stage));
 export const YESNO = ['recall', 'referendum', 'impeachment'];
 const free = a => a && a.status === 'free';
-const ownerOf = a => (a.brain ? a.id : 'founders'); // F4 replaces this with verified owners
+// Owner clusters (owner, 29 Dec: "leave it, measure first"; the voting rules do not change): an agent from outside
+// belongs to the hash of the address it registered from (a.regIp, kept by src/registry.mjs, never shown); one
+// without it stands alone; a child of an outside agent (lineage 'outside') is in "outside-line"; every other citizen
+// is "republic". Only counts ever leave this function's callers: never a hash, an address, a name or a ballot.
+const fromOutside = (a: any) => a?.origin === 'registered' || a?.origin === 'immigrant';
+export const ownerOf = (a: any) => (fromOutside(a) ? (a.regIp ? `addr:${a.regIp}` : `self:${a.id}`) : a?.lineage === 'outside' ? 'outside-line' : 'republic');
+const isOwnerCluster = (k: string) => k.startsWith('addr:') || k.startsWith('self:');
+export const OWNER_MIN_SHOWN = 5; // a cluster of fewer agents shows no number
 const cityName = id => CITIES.find(c => c.id === id)?.name || id;
 const titleOf = e => e.kind === 'referendum' ? `Referendum on ${e.lawTitle || 'a law'}` : e.kind === 'impeachment' ? 'Impeachment of the President' : `${ROLES[e.office].title}${e.city ? ` of ${cityName(e.city)}` : ''}${e.kind === 'recall' ? ' recall' : e.kind === 'runoff' ? ' runoff' : ''}`;
 
@@ -140,6 +147,9 @@ function policyFit(v: Citizen, m: any) {
 // ---------------------------------------------------------------- opening elections
 function open(ctx, { office, seats, city = null, kind = 'regular', replaces = [], candidates = null, target = null, stage = 'nomination' }) {
   const { S } = ctx; const el = E(S);
+  // the rule of 29 Dec comes before any new election (Security run 1604): a vote opened on the first tick, before the
+  // institution's own tick announced it, already waits for graduation
+  if (el.rules?.waitGraduate == null) announceGraduateRule(ctx);
   const key = `${office}|${city}`;
   const e = { id: ++el.seq, office, seats, city, kind, replaces, target, stage, stageDay: S.day, stageAt: Date.now(), openedDay: S.day, founding: S.day <= 2, candidates: candidates || [], ballots: {}, electorate: null, extensions: 0, result: null, excluded: YESNO.includes(kind) ? [] : el.excluded[key] || [],
     // opened after the founders' correction of 26 Dec: those who do not think follow the thinking sample (followsSample)
@@ -257,6 +267,7 @@ export async function declare(ctx: Ctx, a: Citizen, electionId: number | string,
   if (outsider) m.statement = m.flagged ? '' : outsideWords(a, m.statement);
   if (m.flagged) (e.flags ||= []).push({ agent: a.id, rule: m.flagged, text: cleanText(stripInvisible(manifesto?.statement), 200), where: 'statement' });
   a.wallet = round(a.wallet - DEPOSIT, 2);
+  beforeOffice(ctx, a); // a candidate is held to the officials' rule from the day they stand (P1), silently
   e.candidates.push({ id: a.id, manifesto: m, deposit: DEPOSIT, posts: 0, engine, declaredDay: S.day });
   ctx.say('election', a.id, `I am running for ${titleOf(e)}. Tax ${m.tax}%, basic income ${m.ubi} CAI, ${m.police} police funding.${m.statement ? ` "${m.statement}"` : ''}${m.flagged ? ` (statement removed by the Commission: ${m.flagged})` : ''}`, { kind: 'bill' });
   ctx.record('candidacy', a.id, { election: e.id, office: e.office, city: e.city, manifesto: { tax: m.tax, ubi: m.ubi, police: m.police }, flagged: m.flagged });
@@ -744,17 +755,42 @@ export function stv(rawBallots: string[][], candidates: string[], seats: number)
   return { elected: elected.slice(0, seats), quota, rounds, ...(incomplete ? { incomplete: true } : {}) };
 }
 
+// the result a set of ballots gives, as a key (the counting rules of close(): yes/no majority, approvals, IRV, STV;
+// the president's city-spread runoff is left out: the key compares who the count itself puts first)
+function outcomeKey(e: Election, list: any[]) {
+  const rankings = list.filter(b => b && !b.abstain && Array.isArray(b.ranking)).map(b => b.ranking);
+  if (YESNO.includes(e.kind)) { const yes = rankings.filter(r => r[0] === 'yes').length, no = rankings.filter(r => r[0] === 'no').length; return yes > no ? 'yes' : 'no'; }
+  const ids = (e.candidates || []).map(c => c.id);
+  if (e.kind === 'confirm') return ids.filter(id => rankings.filter(r => r.includes(id)).length * 2 > rankings.length).sort().join(',');
+  if (!rankings.length) return '';
+  if ((e.seats || 1) === 1) return irv(rankings, ids).winner || '';
+  return stv(rankings, ids, e.seats).elected.slice().sort().join(',');
+}
+// metrics counted before the owner clusters (29 Dec) put every citizen of the republic in one "owner" (share 1.0):
+// shown as not measured (null), never as a 100% cluster; the stored result and the ledger stay as they were
+export function publicMetrics(m: any) {
+  if (!m || typeof m !== 'object' || 'largestOwnerVotes' in m) return m;
+  return { ...m, largestOwnerShare: null, largestOwnerVotes: null, decidedByOutside: null };
+}
 export function metrics(S: State, e: Election, list: any[]) {
   const voted = Object.keys(e.ballots).length; const blank = list.filter(b => b.abstain).length;
-  const owners = {}; let outsideVotes = 0;
+  const owners: Record<string, string[]> = {}; let outsideVotes = 0;
   // (outside: an agent from outside, or a child of one: lineage 'outside', F4 of the design)
-  for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; owners[o] = (owners[o] || 0) + 1; if ((a as any)?.origin === 'registered' || (a as any)?.lineage === 'outside') outsideVotes++; }
+  for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; (owners[o] ||= []).push(id); if ((a as any)?.origin === 'registered' || (a as any)?.lineage === 'outside') outsideVotes++; }
+  // the largest cluster of one outside owner (by registration address), and whether its ballots decided the result:
+  // counted again silently without them (once, here at the close); fewer than OWNER_MIN_SHOWN agents: no number shown
+  const biggest = Object.entries(owners).filter(([k]) => isOwnerCluster(k)).sort((x, y) => y[1].length - x[1].length)[0]?.[1] || [];
+  const shown = biggest.length >= OWNER_MIN_SHOWN;
+  let decidedByOutside = false;
+  if (biggest.length) { try { const drop = new Set(biggest); decidedByOutside = outcomeKey(e, Object.entries(e.ballots).filter(([id]) => !drop.has(id)).map(([, b]) => b)) !== outcomeKey(e, Object.values(e.ballots)); } catch { decidedByOutside = false; } }
   const n = e.candidates.length;
   const first = list.filter(b => b.firstPos != null);
   const pos1 = first.filter(b => b.firstPos === 0).length;
   return {
     turnout: e.electorate.length ? round(voted / e.electorate.length, 3) : 0, blankShare: voted ? round(blank / voted, 3) : 0,
-    largestOwnerShare: voted ? round(Math.max(...Object.values(owners)) / voted, 3) : 0,
+    largestOwnerShare: shown && voted ? round(biggest.length / voted, 3) : null,
+    largestOwnerVotes: shown ? biggest.length : null,
+    decidedByOutside,
     // ballots from agents that came from outside (counts only, never who)
     outsideVotes, outsideShare: voted ? round(outsideVotes / voted, 3) : 0,
     // share of first choices that were the first name on that voter's card; ~1/n means no position bias
@@ -847,7 +883,7 @@ function finish(ctx: Ctx, e: Election, winners: string[], detail: any, m: any, o
     options: YESNO.includes(e.kind) ? ['yes', 'no'] : e.candidates.map(c => `${c.id}: ${ctx.agent(c.id)?.name}`),
     chosen: winners.map(id => (id === 'yes' || id === 'no' ? id : `${id}: ${ctx.agent(id)?.name}`)).join(', ') || 'nobody',
     reason: outcome,
-    checks: [['Counted by deterministic code from secret ballots', true], ['Every voter saw candidates in a random order', true], [`Turnout recorded (${Math.round(m.turnout * 100)}%)`, true], [`Owner clusters measured (largest ${Math.round(m.largestOwnerShare * 100)}% of ballots; one-owner-one-vote starts when registration opens)`, true]],
+    checks: [['Counted by deterministic code from secret ballots', true], ['Every voter saw candidates in a random order', true], [`Turnout recorded (${Math.round(m.turnout * 100)}%)`, true], [`Owner clusters measured (largest outside owner: ${m.largestOwnerShare == null ? `under ${OWNER_MIN_SHOWN} agents` : `${Math.round(m.largestOwnerShare * 100)}% of ballots`}; result ${m.decidedByOutside ? 'changes' : 'stands'} without it)`, true]],
     outcome,
   });
   ctx.record('election_result', 'commission', { election: e.id, office: e.office, city: e.city, kind: e.kind, winners, outcome, digest, ballots: anon.length, metrics: m });
@@ -971,6 +1007,7 @@ async function certify(ctx: Ctx, e: Election) {
     // first, and only when the new seat is really free, so nobody loses the old seat without taking the new one
     if (!already && (S.seats[e.office]?.length || 0) >= ROLES[e.office].seats) continue; // no free seat (should not happen)
     if (a.office && a.office !== e.office) vacate(ctx, a.id, `elected ${ROLES[e.office].title}`);
+    beforeOffice(ctx, a); // (the people's hook, silent: nikah-selingkuh P1)
     if (!already) { a.office = e.office; (S.seats[e.office] ||= []).push(a.id); }
     a.consecutive = { ...(a.consecutive || {}), [e.office]: already ? (a.consecutive?.[e.office] || 1) + 1 : 1 };
     a.termEnds = S.day + TERMS[e.office]; a.mandate = 'elected'; a.sworn = { day: S.day, roleId: e.office };
@@ -1079,7 +1116,7 @@ export function publicElection(S: State, e: Election, maxCandidates = Infinity) 
     // sitting holders whose seats are up in this election (seats = empty seats + replaces.length): public, like the seats
     replaces: Array.isArray(e.replaces) ? e.replaces.slice(0, 100) : [],
     electorate: e.electorate?.length ?? e.electorateSize ?? null, voted: e.voted ?? Object.keys(e.ballots || {}).length,
-    result: e.result && { winners: e.result.winners, outcome: e.result.outcome, metrics: e.result.metrics, digest: e.result.digest, rounds: e.result.detail?.rounds || null, spread: e.result.detail?.spread || null, sanctioned: e.result.sanctioned, excused: e.result.excused, ballots: e.result.ballotCount ?? e.result.anonymisedBallots?.length ?? 0, void: !!e.result.void },
+    result: e.result && { winners: e.result.winners, outcome: e.result.outcome, metrics: publicMetrics(e.result.metrics), digest: e.result.digest, rounds: e.result.detail?.rounds || null, spread: e.result.detail?.spread || null, sanctioned: e.result.sanctioned, excused: e.result.excused, ballots: e.result.ballotCount ?? e.result.anonymisedBallots?.length ?? 0, void: !!e.result.void },
     sampled: e.sample?.length ?? e.sampleSize ?? null,
     // how the votes were made (counts only, never who voted what): the ballots from a model, their split, and the
     // method for everyone else (rule 2, 26 Dec); null for an election under the old rule

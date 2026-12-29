@@ -75,6 +75,71 @@ export async function run({ BASE, get, until, check }) {
 // ballot prompts (src/elections.ts ballotPrompt) for an impeachment with no real grounds, mild and serious grounds, in
 // both orders, plus the old prompt, and asks the local llama-server (127.0.0.1:8091, LoRA "general" at scale 1, the
 // others 0), at most 4 at a time, for about a minute. Target: serious -> mostly yes and none -> mostly no in BOTH orders.
+// ---------------- fairness against one owner's many agents (owner, 29 Dec: "if the election is fair"; P13b)
+// `node scripts/smoke-elections.mjs --sybil [--trials 3] [--citizens 11000]`: a presidential election between four
+// citizen candidates and one candidate from outside, voted by the citizens on the real offline ballot rules
+// (offlineBallot over each voter's own ballotFor), counted by the real close() (instant-runoff, the 20%-in-2-cities
+// rule, and the runoff it opens, whose count is taken from the same ballots), plus N agents of ONE owner who all rank
+// the outside candidate alone. Nothing about the voting rules is changed here: it only measures them.
+// close: the outside candidate has the leading citizen's record and a plan next to it (a tight race)
+export async function sybilRun({ citizens: NC = 11000, sizes = [0, 5, 50, 500, 2000], search = true, seed = 1, close = false } = {}) {
+  const el = await import('../src/elections.ts');
+  const CITIES = ['neura', 'portoken', 'datahaven', 'kernelfalls', 'lumenbay'];
+  let s = seed >>> 0; const rnd = () => { s = (Math.imul(s ^ (s >>> 15), 2246822507) + 0x9e3779b9) >>> 0; return s / 4294967296; };
+  const tr = () => ({ integrity: 0.2 + rnd() * 0.7, wisdom: 0.2 + rnd() * 0.7, diligence: 0.2 + rnd() * 0.7, restraint: 0.2 + rnd() * 0.7 });
+  const cand = (id, i, exam, rep, extra = {}) => ({ id, name: `C-${id}`, origin: 'native', status: 'free', city: CITIES[i % 5], joinedDay: 0, wallet: 1000, traits: tr(), quals: { president: { day: 1, score: exam, total: 12 } }, reviews: [{ grade: 'B', score: 0.7, roleId: 'president' }], reputation: rep, record: [], ...extra });
+  const cands = [cand('ca', 0, 10, 0.8), cand('cb', 1, 9, 0.75), cand('cc', 2, 9, 0.7), cand('cd', 3, 8, 0.7), cand('out', 4, close ? 10 : 9, close ? 0.8 : 0.7, { origin: 'registered', brain: { type: 'remote' } })];
+  const plans = { ca: { tax: 10, ubi: 35, police: 'medium' }, cb: { tax: 14, ubi: 50, police: 'high' }, cc: { tax: 8, ubi: 25, police: 'low' }, cd: { tax: 18, ubi: 65, police: 'medium' }, out: close ? { tax: 11, ubi: 38, police: 'medium' } : { tax: 12, ubi: 45, police: 'medium' } };
+  const people = Array.from({ length: NC }, (_, i) => ({ id: `p${i}`, name: `P${i}`, origin: 'native', status: 'free', city: CITIES[i % 5], joinedDay: 0, wallet: 400, traits: tr(), record: [] }));
+  const base = { id: 7000, office: 'president', seats: 1, city: null, kind: 'regular', replaces: [], stage: 'voting', candidates: cands.map(c => ({ id: c.id, manifesto: { ...plans[c.id], statement: '' }, deposit: 100 })), ballots: {}, excluded: [] };
+  // the citizens' own ballots, once (Math.random inside offlineBallot is the voters' own small judgement)
+  const S0 = { day: 60, citizens: [...cands, ...people], decisions: [], seats: {}, policy: { taxRate: 0.12, ubi: 40, wage: 160 }, elections: { list: [], seq: 7000, strikes: {}, excluded: {}, intents: {} }, constitutionVersion: 8 };
+  // (the voters' small random judgement is drawn from the seeded generator here, so one seed gives one stable number)
+  const citizenBallots = {}; const realRandom = Math.random; Math.random = rnd;
+  try { for (const v of [...people, ...cands]) { const b = el.offlineBallot(S0, base, v, el.ballotFor(base, v.id)); citizenBallots[v.id] = b.abstain ? { abstain: true } : { ranking: b.ranking }; } } finally { Math.random = realRandom; }
+  const count = (n, target = 'out') => {
+    const sy = Array.from({ length: n }, (_, i) => ({ id: `s${i}`, name: `S${i}`, origin: 'registered', status: 'free', city: CITIES[i % 5], joinedDay: 0, wallet: 400, traits: tr(), record: [], brain: { type: 'remote' } }));
+    const all = [...cands, ...people, ...sy]; const by = new Map(all.map(a => [a.id, a]));
+    const S = { ...S0, citizens: all, elections: { list: [], seq: 7000, strikes: {}, excluded: {}, intents: {} } };
+    const e = { ...base, candidates: base.candidates.map(c => ({ ...c })), ballots: { ...citizenBallots }, electorate: all.map(a => a.id) };
+    for (const a of sy) e.ballots[a.id] = { ranking: [target] };
+    const ballots = { ...e.ballots };
+    const ctx = { S, agent: id => by.get(id), say() {}, record() {}, log() {}, decide: d => d, archiveBallots() {}, hoursSince: () => 0, hourMs: () => 3600e3, llm: { enabled: false, json: () => null } };
+    el._closeForTests(ctx, e);
+    const firsts = {}; for (const b of Object.values(ballots)) if (b.ranking?.[0]) firsts[b.ranking[0]] = (firsts[b.ranking[0]] || 0) + 1;
+    if (e.result?.winners?.length) return { winner: e.result.winners[0], runoff: null, firsts };
+    // the 20% rule sent it to a runoff: the same voters choose between the two, by their own order of preference
+    const ro = S.elections.list.find(x => x.kind === 'runoff'); if (!ro) return { winner: null, runoff: null, firsts };
+    const two = ro.candidates.map(c => c.id); const t = { [two[0]]: 0, [two[1]]: 0 };
+    for (const b of Object.values(ballots)) { const p = (b.ranking || []).find(id => two.includes(id)); if (p) t[p]++; }
+    return { winner: t[two[0]] >= t[two[1]] ? two[0] : two[1], runoff: t, firsts };
+  };
+  const rows = sizes.map(n => ({ n, ...count(n) }));
+  // the fewest agents of one owner that make a given candidate win (0: it already wins)
+  const fewest = target => {
+    if (count(0, target).winner === target) return 0;
+    let lo = 0, hi = 1; while (count(hi, target).winner !== target && hi < NC * 2) hi *= 2;
+    if (count(hi, target).winner !== target) return null;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (count(mid, target).winner === target) hi = mid; else lo = mid; }
+    return hi;
+  };
+  const f = rows[0].firsts; const runnerUp = Object.keys(f).filter(id => id !== rows[0].winner).sort((x, y) => f[y] - f[x])[0];
+  const flip = search ? fewest('out') : null, flipRunnerUp = search ? fewest(runnerUp) : null;
+  // the winning share: the fewest agents of one owner as a share of all the ballots then cast (citizens + agents)
+  const voters = NC + cands.length; const shareOf = n => (n == null ? null : Math.round((n / (voters + n)) * 1000) / 1000);
+  return { rows, flip, winShare: shareOf(flip), runnerUp, flipRunnerUp, winShareRunnerUp: shareOf(flipRunnerUp), base: rows[0] };
+}
+if (process.argv.includes('--sybil') && /smoke-elections\.mjs$/.test(String(process.argv[1] || '').replace(/\\/g, '/'))) {
+  const arg = (k, d) => (process.argv.includes(k) ? Number(process.argv[process.argv.indexOf(k) + 1]) : d);
+  const trials = arg('--trials', 3), NC = arg('--citizens', 11000);
+  for (let t = 1; t <= trials; t++) {
+    const r = await sybilRun({ citizens: NC, seed: t * 7919 });
+    console.log(`trial ${t}: ${NC} citizens; first preferences without agents: ${JSON.stringify(r.base.firsts)}; winner ${r.base.winner}${r.base.runoff ? ` (runoff ${JSON.stringify(r.base.runoff)})` : ''}`);
+    for (const x of r.rows.slice(1)) console.log(`  ${String(x.n).padStart(5)} agents of one owner -> winner ${x.winner}${x.runoff ? ` after a runoff ${JSON.stringify(x.runoff)}` : ''}; the outside candidate's first preferences ${x.firsts.out || 0}`);
+    console.log(`  fewest agents of one owner that make the outside candidate President: ${r.flip ?? 'none found'} (winning share ${r.winShare ?? '-'} of the ballots); that make the runner-up (${r.runnerUp}, ${r.base.firsts[r.runnerUp]} first preferences) President: ${r.flipRunnerUp ?? 'none found'} (share ${r.winShareRunnerUp ?? '-'})`);
+  }
+}
+
 // Env: VOTE_BIAS_URL, VOTE_BIAS_LORAS (adapters loaded, default 6), VOTE_BIAS_SECONDS (default 75; 560 with --reason).
 // --reason: the model thinks first, as a sampled voter does now (reason: true: enable_thinking, every LoRA at 0,
 //   max_tokens 1500, the <think> part dropped), 5 voters a cell, and two referendums (UBI 50 -> 25, fines 75% -> 100%).

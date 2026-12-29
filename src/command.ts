@@ -10,7 +10,7 @@
 //   Promotions: every 10 days per force, the Merit Board ranks members with enough time in rank;
 //     quota 1, fixed before it sits. Ranks: Recruit -> Officer -> Senior Officer.
 // Every step: decision log (#decisions) + national ledger.
-import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise, loadPartners, partnerAmong, noteRecusal } from './roles.mjs';
+import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise, loadPartners, partnerAmong, noteRecusal, beforeOffice } from './roles.mjs';
 import { think } from './brains.ts';
 import { qualifiedPool } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
@@ -196,6 +196,7 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
 function appointHead(ctx: Ctx, f: any, id: string, how: string, reason: string) {
   const { S } = ctx; const cmd = C(S); const a = ctx.agent(id); const role = ROLES[f.chief];
   if (!a) return; // gone from the republic: the chain runs again next tick
+  beforeOffice(ctx, a); // (the people's hook, silent: nikah-selingkuh P1)
   S.seats[f.force] = (S.seats[f.force] || []).filter(x => x !== id); // leaves the ranks, frees an officer seat
   a.office = f.chief; S.seats[f.chief] = [id];
   a.rank = 'chief'; a.rankSince = S.day; a.termEnds = S.day + CHIEF_TERM;
@@ -281,6 +282,7 @@ async function appointOfficers(ctx: Ctx, f: any) {
     if (authority !== pres && free(pres) && !partnerAmong(S, pres.id, list)) authority = pres;
     else {
       const first = ctx.agent(list[0]); const q0 = first.quals[f.force];
+      beforeOffice(ctx, first);
       first.office = f.force; (S.seats[f.force] ||= []).push(first.id);
       first.rank = q0.score === q0.total ? 'officer' : 'recruit'; first.rankSince = S.day;
       first.sworn = { day: S.day, roleId: f.force }; first.lastDrillDay = S.day; first.drillFails = 0; first.termEnds = null;
@@ -306,6 +308,7 @@ async function appointOfficers(ctx: Ctx, f: any) {
   // again next tick (the appointing authority too)
   if (list.some(id => { const x = ctx.agent(id); return !x || !free(x) || x.office; }) || !ctx.agent(authority.id)) return;
   const a = ctx.agent(choice); const q = a.quals[f.force];
+  beforeOffice(ctx, a);
   a.office = f.force; (S.seats[f.force] ||= []).push(a.id);
   a.rank = q.score === q.total ? 'officer' : 'recruit'; a.rankSince = S.day;
   a.sworn = { day: S.day, roleId: f.force }; a.lastDrillDay = S.day; a.drillFails = 0; a.termEnds = null;
@@ -516,7 +519,7 @@ export function fillDuty(ctx: Ctx) {
       holding.add(best.id);
       note(s.post.corps).hired.push({ id: best.id, name: best.name, role: s.post.role, type: s.type, city: s.city, shift: s.shift, level: score(best, s.post.fields), by });
     }
-    for (const [k, p] of hires) d.posts[k] = p;
+    for (const [k, p] of hires) { beforeOffice(ctx, citizenById(S, p.id)); d.posts[k] = p; } // (a duty post too: P1)
   } else civilBursts.delete(S); // nothing to fill: the next burst reads the roster afresh
   // on the record: one decision per corps for what changed (who appointed whom, who was let go and why)
   for (const [corps, r] of Object.entries(out)) {

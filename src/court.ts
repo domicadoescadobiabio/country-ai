@@ -6,12 +6,12 @@
 //   formal validity of appointments (automatic review), impeachment (after a 4/5 Council vote).
 //   Every case carries the evidence on the record and the deadline; majority of seated judges rules.
 import crypto from 'node:crypto';
-import { addRole, ROLES, OFFICE_FIELDS, fieldsText, giftedText, loadPartners, partnerAmong, noteRecusal, fairOrder, asData } from './roles.mjs';
+import { addRole, ROLES, OFFICE_FIELDS, fieldsText, giftedText, loadPartners, partnerAmong, noteRecusal, fairOrder, asData, beforeOffice } from './roles.mjs';
 import { think } from './brains.ts';
 import { qualifiedPool, vacate } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { fitness } from './command.ts';
-import { pick, chance, round, cleanText, shuffle, citizenById, isChild } from './util.ts';
+import { pick, chance, round, cleanText, shuffle, citizenById, isChild, isChildId, personById } from './util.ts';
 import type { Ctx, State, Citizen, CourtCase } from './types.ts';
 
 // five judges: two appointed by the President, two elected by the Council, one drawn by lot (Amendment 5)
@@ -60,8 +60,15 @@ const free = a => a && a.status === 'free';
 const judges = (ctx) => K(ctx.S).slots.map(s => ctx.agent(s.agent)).filter(a => free(a) && a.office === 'judge');
 
 // ---------------------------------------------------------------- filing
-// a child named in a case (children live in S.children and are never tried; isChild is the second fence)
-const childParty = (ctx: any, ref: any) => [ref?.agent, ...(Array.isArray(ref?.agents) ? ref.agents : [])].some(id => id && isChild(ctx.agent?.(String(id))));
+// a child named in a case (children live in S.children and are never tried; isChild is the second fence). ctx.agent
+// never returns a child (Security run 1604), so the id's namespace and the person lookup (children included) decide.
+export const isChildParty = (ctx: any, id: any) => {
+  if (id == null || id === '') return false;
+  const s = String(id); if (isChildId(s)) return true;
+  const S = ctx?.S; const p = ctx?.person?.(s) || (S && Array.isArray(S.citizens) ? personById(S, s) : null) || ctx?.agent?.(s);
+  return isChild(p);
+};
+const childParty = (ctx: any, ref: any) => [ref?.agent, ...(Array.isArray(ref?.agents) ? ref.agents : [])].some(id => isChildParty(ctx, id));
 export function file(ctx, { kind, subject, claim, evidence, objective, ref = {}, filedBy = 'state' }) {
   const { S } = ctx; const c = K(S);
   if (c.cases.some(x => x.status === 'open' && x.kind === kind && x.subject === subject)) return null;
@@ -307,6 +314,7 @@ async function fillSlots(ctx: Ctx) {
     }
     // the one chosen may have left the republic (an outside agent) or lost their freedom while a mind thought: next tick
     { const here = ctx.agent(chosen?.id); if (!here || !free(here) || here.office) continue; chosen = here; }
+    beforeOffice(ctx, chosen); // (the people's hook, silent: nikah-selingkuh P1)
     chosen.office = 'judge'; (S.seats.judge ||= []).push(chosen.id); slot.agent = chosen.id; if (c.recusalsBySlot) delete c.recusalsBySlot[i];
     chosen.termEnds = S.day + TERM + (c.started ? 0 : i * 10); // staggered at the start: 30 / 40 / 50 days
     chosen.sworn = { day: S.day, roleId: 'judge' }; chosen.lastDrillDay = S.day; chosen.drillFails = 0;

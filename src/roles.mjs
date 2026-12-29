@@ -7,7 +7,7 @@
 // Offline agents answer by trait; LLM agents answer with a letter that we grade in code.
 
 import { NATION } from './constitution.mjs'; // the nation's name (owner, 18 Nov: "Itera Nation"), read in every charter
-import { isFamily } from './util.ts'; // close family for recusal (util.ts imports only node built-ins: still a leaf)
+import { isFamily, personById } from './util.ts'; // close family for recusal (util.ts imports only node built-ins: still a leaf)
 
 export const ROLES = {};
 export const ROLE_ORDER = [];
@@ -157,25 +157,27 @@ export async function loadPartners() {
 }
 export function setPartnersSource(mod) { FEELINGS = mod || false; } // tests: a stand-in ({ arePartners(S, a, b) }), or none
 export function resetPartners() { FEELINGS = null; }
+// anyone by id (a citizen or a child) through util.ts's own indexes; never throws on a bare state
+const personOf = (S, id) => {
+  if (!S || id == null || !Array.isArray(S.citizens)) return null;
+  try { return personById(S, String(id)) || null; } catch { return null; }
+};
+// a married couple is a couple (nikah-selingkuh P2: romance.married = { to, day } on both sides), also without the
+// people's feelings module
+const marriedTo = (S, aId, bId) => { const a = personOf(S, aId), b = personOf(S, bId); return String(a?.romance?.married?.to ?? '') === String(bId) || String(b?.romance?.married?.to ?? '') === String(aId); };
 export function arePartnersOf(S, aId, bId) {
-  if (!FEELINGS || !aId || !bId || String(aId) === String(bId)) return false;
+  if (!aId || !bId || String(aId) === String(bId)) return false;
+  if (marriedTo(S, aId, bId)) return true;
+  if (!FEELINGS) return false;
   try { return !!FEELINGS.arePartners(S, String(aId), String(bId)); } catch { return false; }
 }
-// Close family (owner, 29 Dec, design bayi-ai F9): parent, child or sibling (src/util.ts isFamily, from the citizens'
-// own parents/children lists) steps aside by the same rule as a partner. The citizens are found through an index
-// rebuilt whenever the list changes length (one pass, not one search per check).
-const CITIZEN_INDEX = new WeakMap();
-function citizenById(S, id) {
-  const list = S?.citizens; if (!Array.isArray(list) || !id) return null;
-  let ix = CITIZEN_INDEX.get(list);
-  if (!ix || ix.n !== list.length) { ix = { n: list.length, map: new Map() }; for (const a of list) if (a?.id != null) ix.map.set(String(a.id), a); CITIZEN_INDEX.set(list, ix); }
-  const a = ix.map.get(String(id));
-  return a && String(a.id) === String(id) ? a : null;
-}
+// Close family (owner, 29 Dec: bayi-ai F9, nikah-selingkuh P2, adopsi): blood, adoptive, in-law and step family, for
+// ever (familyEver): all of it is util.ts isFamily (Negara), never a copy here. The state goes along as a third
+// argument for a rule that must look a spouse up. An affair is never family and never a partner: nothing here reads it.
 export function areFamilyOf(S, aId, bId) {
   if (!aId || !bId || String(aId) === String(bId)) return false;
-  const a = citizenById(S, aId), b = citizenById(S, bId);
-  try { return !!a && !!b && isFamily(a, b); } catch { return false; }
+  const a = personOf(S, aId), b = personOf(S, bId);
+  try { return !!a && !!b && isFamily(a, b, S); } catch { return false; }
 }
 // the first of `ids` who is the official's partner or close family, or null
 export function partnerAmong(S, officialId, ids) {
@@ -196,6 +198,81 @@ export function noteRecusal(ctx, holder, official, channel, what) {
     ctx.record?.('recused', id, { what: String(what).slice(0, 160), reason: 'partner or close family of the person concerned' });
   }
   return true;
+}
+
+// ---------------------------------------------------------------- the family package (owner, 29 Dec: nikah-selingkuh
+// P1, adopsi). Read by the people's module (src/feelings.ts, Rakyat) from this leaf, so no import cycle. Nothing here
+// says, records or recuses anything about an affair: these only answer who may not be in one.
+const idOf = x => (x == null ? '' : String(typeof x === 'object' ? x.id ?? '' : x));
+const RUNNING_ELECTION = e => e && e.stage !== 'done' && e.stage !== 'failed';
+// true for anyone the state holds to its own rule (P1): an official (any seat or office, acting heads included), a
+// duty-post holder (guard, warden, clerk), a candidate or announced candidate in a running election, a nominee waiting
+// for confirmation, or a name on an appointment shortlist (the Council's list for a head, the Merit Board's three, the
+// Council's vote for a judge). Unknown or missing: true (closed by default).
+export function affairBarred(S, a) {
+  const id = idOf(a); if (!id || !S) return true;
+  const x = typeof a === 'object' && a ? a : personOf(S, id);
+  if (x?.office) return true;
+  for (const list of Object.values(S.seats || {})) if (Array.isArray(list) && list.map(String).includes(id)) return true;
+  const cmd = S.command || {};
+  for (const v of Object.values(cmd.acting || {})) if (idOf(v) === id) return true;
+  for (const p of Object.values(cmd.duty?.posts || {})) if (idOf(p) === id) return true;
+  for (const p of [...Object.values(cmd.procs || {}), ...Object.values(cmd.officerPicks || {})]) if (p && Array.isArray(p.list) && p.list.map(String).includes(id)) return true;
+  if (idOf(S.cabinet?.pending?.agent) === id) return true;
+  for (const pk of Object.values(S.court?.picks || {})) if (pk && Object.values(pk).map(String).includes(id)) return true;
+  const el = S.elections || {};
+  for (const e of el.list || []) if (RUNNING_ELECTION(e) && [...(e.candidates || []), ...(e.pendingIntents || [])].some(c => idOf(c) === id)) return true;
+  for (const l of Object.values(el.intents || {})) if (Array.isArray(l) && l.some(c => idOf(c) === id)) return true;
+  return false;
+}
+// the direct superiors of one person: a force's head over its officers and its corps of duty posts, the President over
+// the Vice President, the Ministers, the two heads and the civil staff, a Minister over their own ministry's staff, a
+// Mayor over their city hall's staff. (No employer is on record for ordinary work: none is read.)
+function superiorsOf(S, x) {
+  const out = new Set(); if (!x || !S) return out;
+  const seat = office => idOf(S.seats?.[office]?.[0]);
+  const add = id => { if (id) out.add(String(id)); };
+  const HEAD = { police: 'police_chief', military: 'military_chief' };
+  if (HEAD[x.office]) add(seat(HEAD[x.office]));
+  if (['vice_president', 'minister', 'police_chief', 'military_chief'].includes(x.office)) add(seat('president'));
+  for (const p of Object.values(S.command?.duty?.posts || {})) {
+    if (idOf(p) !== String(x.id)) continue;
+    add(seat(p.corps === 'police' ? 'police_chief' : p.corps === 'military' ? 'military_chief' : 'president'));
+    if (p.type === 'ministry' && p.unit) for (const m of S.seats?.minister || []) { const mm = personOf(S, m); if (mm?.portfolio === p.unit) add(mm.id); }
+    if (p.type === 'city_hall' && p.city) add(idOf(S.cities?.[p.city]?.mayor));
+  }
+  out.delete(String(x.id));
+  return out;
+}
+// true when one of the two is the other's direct superior (P1/S8: a head and their own people, never a couple in secret)
+export function directSuperior(S, a, b) {
+  const x = typeof a === 'object' && a ? a : personOf(S, idOf(a)), y = typeof b === 'object' && b ? b : personOf(S, idOf(b));
+  if (!x || !y || String(x.id) === String(y.id)) return false;
+  return superiorsOf(S, x).has(String(y.id)) || superiorsOf(S, y).has(String(x.id));
+}
+// who records a wedding in a city (nikah-selingkuh N2): its Mayor; a city clerk on the duty roster when the seat is
+// empty, the Mayor is not free, or the Mayor is one of the couple or the partner or close family of either. Returns
+// { agent, role: 'mayor' | 'clerk' }, or null when nobody can (the caller records it as the state).
+export function registrarFor(S, city, a, b) {
+  if (!S || !city) return null;
+  const couple = [idOf(a), idOf(b)].filter(Boolean);
+  const fit = id => { const p = personOf(S, id); return p && p.status === 'free' && !couple.includes(String(p.id)) && !partnerAmong(S, p.id, couple) ? p : null; };
+  const mayor = fit(idOf(S.cities?.[city]?.mayor));
+  if (mayor) return { agent: mayor, role: 'mayor' };
+  const clerks = Object.entries(S.command?.duty?.posts || {}).filter(([, p]) => p && p.type === 'city_hall' && p.corps === 'civil' && p.city === city).sort(([k1], [k2]) => (k1 < k2 ? -1 : k1 > k2 ? 1 : 0));
+  for (const [, p] of clerks) { const c = fit(idOf(p)); if (c) return { agent: c, role: 'clerk' }; }
+  return null;
+}
+// One hook every swearing-in and appointment calls first (elections, Cabinet, chain of command, Court, Academy, a duty
+// post, a candidacy): the people's module fills it (feelings.ts endAffairQuietly) through setBeforeOffice or
+// ctx.beforeOffice. Empty, it does nothing; it never says, records or blocks anything, and an error in it is swallowed.
+let BEFORE_OFFICE = null;
+export function setBeforeOffice(fn) { BEFORE_OFFICE = typeof fn === 'function' ? fn : null; }
+export function beforeOffice(ctx, a) {
+  if (!a) return;
+  const fn = typeof ctx?.beforeOffice === 'function' ? ctx.beforeOffice : BEFORE_OFFICE;
+  if (!fn) return;
+  try { const r = fn(ctx, a); if (r && typeof r.catch === 'function') r.catch(() => {}); } catch { /* silent by design */ }
 }
 export function setExpertiseSource(mod) { EXPERTISE = mod || false; } // tests: a stand-in, or none
 export function resetExpertise() { EXPERTISE = null; } // tests: load the real modules again on the next loadExpertise()

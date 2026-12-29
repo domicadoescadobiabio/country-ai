@@ -7,7 +7,7 @@ import { constitutionText, CONSTITUTION, NATION } from './constitution.mjs';
 import { clamp, chance, pick, shuffle, isChild } from './util.ts';
 import { think } from './brains.ts';
 import { candidatesFor, onSworn, silentOutside } from './careers.ts';
-import { outsideWords } from './roles.mjs'; // (a leaf: importing elections.ts here closed an import cycle)
+import { outsideWords, beforeOffice } from './roles.mjs'; // (a leaf: importing elections.ts here closed an import cycle)
 import { caseStudies } from './cases.mjs';
 import type { Ctx, State, Citizen } from './types.ts';
 
@@ -239,6 +239,7 @@ function finish(ctx: Ctx, session: any) {
     ctx.log('academy', `${a.name} qualified for ${role.title} (${score}/${total})`);
     ctx.record?.('qualified', a.id, { office: role.id, score, total, attempt: session.attempt });
   } else if (passed) {
+    beforeOffice(ctx, a); // (the people's hook, silent: an affair ends quietly before the oath; nikah-selingkuh P1)
     a.office = role.id;
     (S.seats[role.id] ||= []).push(a.id);
     (a.skill ||= {})[role.id] = Math.round((score / total) * 100) / 100;

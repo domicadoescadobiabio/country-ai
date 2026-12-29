@@ -12,7 +12,7 @@
 //                     short server-written lesson go into that official's next prompts
 //   work plans        leaders write a short plan every 3 days, shown in their prompts and in #palace
 // Laws run by themselves: the basic income set by law is paid every day from the treasury (Art. 4), not by order.
-import { ROLES, PORTFOLIO_FIELDS, loadExpertise, topFieldsText, giftedText, civilOnDuty, fieldIds, fieldLevelOf, EXTRA_ORDERS } from './roles.mjs';
+import { ROLES, PORTFOLIO_FIELDS, loadExpertise, topFieldsText, giftedText, civilOnDuty, fieldIds, fieldLevelOf, EXTRA_ORDERS, outsideWords } from './roles.mjs';
 import { onDuty, siteFor, sitesOf, capitalOf, postingOf, standInGuard, dutyShift, CORPS, DUTY_PLAN } from './command.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { pick, chance, cai, round, cleanText, clamp, shuffle, citizenById } from './util.ts';
@@ -592,7 +592,9 @@ export async function presidentDay(ctx: Ctx) {
   let j, reason, speech = null, engine = res.engine, own = !isOffline(res);
   if (own) {
     j = ctx.llm.json(res.text);
-    reason = cleanText(j?.reason || '', 300); speech = j?.speech ? cleanText(j.speech, 200) : null;
+    // a President from outside (P13b): its own words pass careers.publicText like all its public words (Security run
+    // 1506; the feed is read by the reporters' brains); a citizen President's words are unchanged
+    reason = outsideWords(pres, cleanText(j?.reason || '', 300)); speech = j?.speech ? outsideWords(pres, cleanText(j.speech, 200)) || null : null;
   } else { const o = offlineOrder(ctx, pres); j = o.j; reason = o.reason; speech = chance(0.5) ? pick(SPEECHES) : null; engine = res.engine || 'offline'; }
   if (own && String(j?.action || '').toLowerCase() === 'policy' && policies()) return presidentPolicy(ctx, pres, j, reason, engine);
   const v = validateOrder(S, acts, j || {});

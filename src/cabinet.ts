@@ -6,7 +6,7 @@
 //   Election and Audit Commission: 5 Commissioners ranked on the record by a Merit Board drawn by lot,
 //     30-day terms; they co-sign every certified election and every daily audit.
 //   When the presidency is vacant, the Vice President acts as President (orders only, no nominations).
-import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, loadPartners, partnerAmong, noteRecusal, fairOrder, asData } from './roles.mjs';
+import { addRole, ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, loadPartners, partnerAmong, noteRecusal, fairOrder, asData, beforeOffice, outsideWords } from './roles.mjs';
 import { think } from './brains.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { qualifiedPool, vacate } from './academy.ts';
@@ -93,6 +93,7 @@ export const isSpeaker = (S: State, id: string) => S.cabinet?.speaker === id;
 
 function seat(ctx: Ctx, a: Citizen, office: string, how: string, extra: Record<string, unknown> = {}) {
   const { S } = ctx;
+  beforeOffice(ctx, a); // (the people's hook, silent: nikah-selingkuh P1)
   a.office = office; (S.seats[office] ||= []).push(a.id);
   a.sworn = { day: S.day, roleId: office }; a.lastDrillDay = S.day; a.drillFails = 0; (a.skill ||= {})[office] ??= 0.6;
   Object.assign(a, extra);
@@ -157,7 +158,7 @@ export async function cabinetStep(ctx: Ctx) {
         if (res.pending) return;
         const j = ctx.llm.json(res.text);
         pick = pool.find(a => a.id === String(j?.choice)) || pool[0]; by = vp.id; engine = j?.choice ? res.engine : 'offline';
-        why = `The President stepped aside (recused: partner or close family of the person concerned); the Vice President nominates. ${j?.reason ? cleanText(j.reason, 200) : `Highest fitness on the record (${fitness(S, pick, office)}).`}`;
+        why = `The President stepped aside (recused: partner or close family of the person concerned); the Vice President nominates. ${j?.reason && outsideWords(vp, cleanText(j.reason, 200)) ? outsideWords(vp, cleanText(j.reason, 200)) : `Highest fitness on the record (${fitness(S, pick, office)}).`}`;
       }
       delete c.recusalsByPost[post];
       c.pending = { post, office, title, agent: pick.id, by, votes: {}, day: S.day, reason: why };
@@ -173,7 +174,9 @@ export async function cabinetStep(ctx: Ctx) {
     if (res.pending) return;
     const j = ctx.llm.json(res.text);
     const pick = pool.find(a => a.id === String(j?.choice)) || pool[0];
-    c.pending = { post, office, title, agent: pick.id, by: pres.id, votes: {}, day: S.day, reason: j?.reason ? cleanText(j.reason, 240) : `Highest fitness on the record (${fitness(S, pick, office)}).` };
+    // (a President from outside: its reason passes careers.publicText; the Council reads it only as data)
+    const own = j?.reason ? outsideWords(pres, cleanText(j.reason, 240)) : '';
+    c.pending = { post, office, title, agent: pick.id, by: pres.id, votes: {}, day: S.day, reason: own || `Highest fitness on the record (${fitness(S, pick, office)}).` };
     ctx.decide({ agentId: pres.id, role: 'president', type: 'appoint', engine: j?.choice ? res.engine : 'offline', title: `Nomination: ${title}`, inputs: [['Candidates (top 3 on the record)', pool.map(a => a.name).join(', ')]], options: pool.map(a => `${a.id}: ${a.name}`), chosen: `${pick.id}: ${pick.name}`, reason: c.pending.reason, checks: [['Qualified at the Academy', true], ['Holds no other seat', !pick.office]], outcome: 'Sent to the Council for confirmation' });
     ctx.say('palace', pres.id, `I nominate ${pick.name} as ${title}. ${c.pending.reason}`, { kind: 'order' });
     // graded REVIEW_LAG_DAYS later like any decision; the card records the nominee's fields for this post

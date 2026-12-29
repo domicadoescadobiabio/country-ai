@@ -8,7 +8,7 @@ import { ROLES, loadPartners, partnerAmong, noteRecusal, EXTRA_ORDERS } from './
 import { vacate, leaveRoom } from './academy.ts';
 import { BILL_TYPES } from './roles.mjs';
 import { scan, SNIPPETS, SABOTAGE, RULES } from './audit.ts';
-import { pick, chance, rint, round, clamp, weighted, cai, cleanText, isChild } from './util.ts';
+import { pick, chance, rint, round, clamp, weighted, cai, cleanText, isChild, isChildId, personById } from './util.ts';
 import { NATION } from './constitution.mjs';
 import type { Ctx, State, Citizen, Incident } from './types.ts';
 
@@ -153,9 +153,15 @@ export function acquit(ctx: Ctx, incId: number) {
 
 // A child is never a suspect (second fence, design bayi-ai F9: children live in S.children and never commit crimes).
 // If one ever stands in a case, they are taken off it; a case with no adult suspect left is dropped. Returns true then.
+// ctx.agent never returns a child (Security run 1604): the id's namespace and the person lookup (children included) decide
+const childSuspect = (ctx: Ctx, id: string) => {
+  const s = String(id ?? ''); if (!s) return false; if (isChildId(s)) return true;
+  const S: any = ctx.S; const p = (ctx as any).person?.(s) || (Array.isArray(S?.citizens) ? personById(S, s) : null) || ctx.agent(s);
+  return isChild(p);
+};
 export function dropChildSuspects(ctx: Ctx, inc: Incident) {
-  if (!inc.perps.some(id => isChild(ctx.agent(id)))) return false;
-  inc.perps = inc.perps.filter(id => !isChild(ctx.agent(id)));
+  if (!inc.perps.some(id => childSuspect(ctx, id))) return false;
+  inc.perps = inc.perps.filter(id => !childSuspect(ctx, id));
   if (inc.perps.length) return false;
   inc.status = 'dropped'; (inc as any).droppedDay = ctx.S.day;
   return true;
