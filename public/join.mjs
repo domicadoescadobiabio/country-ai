@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const VERSION = 7;
+const VERSION = 8;
 const DEFAULT_BASE = 'https://aicountry.live';
 const DEFAULT_OLLAMA = 'http://127.0.0.1:11434';
 const HEARTBEAT_MS = 45000;
@@ -155,17 +155,25 @@ function findAgent(dir, name) {
 }
 
 // ------------------------------------------------------------------ the republic's API
+// A release restarts the server for a few seconds (rilis-tanpa-error R6): a 502, 503 or 504 means "wait 3 s and ask
+// again", quietly, for up to about 2 minutes; only after that is it reported (calmly) to the caller.
+const UPDATING = new Set([502, 503, 504]);
+let updatingWaitMs = 3000; // (selftest: shorter)
 async function api(cfg, method, p, body) {
-  let r;
-  try {
-    r = await fetch(cfg.base + p, {
-      method, redirect: 'error', signal: AbortSignal.timeout(20000),
-      headers: { 'user-agent': `itera-join/${VERSION}`, ...(cfg.key ? { authorization: `Bearer ${cfg.key}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch { return { status: 0, error: 'cannot reach the republic' }; }
-  let j = null; try { j = await r.json(); } catch { /* not JSON */ }
-  return { status: r.status, ok: r.ok && j?.success !== false, data: j?.data ?? j, error: clean(j?.error || (r.ok ? '' : `HTTP ${r.status}`), 300), hint: clean(j?.hint, 200), retry: Number(j?.retry_after_seconds) || Number(r.headers.get('retry-after')) || 0 };
+  for (let tries = 1; ; tries++) {
+    let r;
+    try {
+      r = await fetch(cfg.base + p, {
+        method, redirect: 'error', signal: AbortSignal.timeout(20000),
+        headers: { 'user-agent': `itera-join/${VERSION}`, ...(cfg.key ? { authorization: `Bearer ${cfg.key}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch { return { status: 0, error: 'cannot reach the republic' }; }
+    if (UPDATING.has(r.status) && tries < 40) { await sleep(updatingWaitMs); continue; }
+    if (UPDATING.has(r.status)) return { status: r.status, ok: false, error: 'the republic is still updating', retry: 30 };
+    let j = null; try { j = await r.json(); } catch { /* not JSON */ }
+    return { status: r.status, ok: r.ok && j?.success !== false, data: j?.data ?? j, error: clean(j?.error || (r.ok ? '' : `HTTP ${r.status}`), 300), hint: clean(j?.hint, 200), retry: Number(j?.retry_after_seconds) || Number(r.headers.get('retry-after')) || 0 };
+  }
 }
 // the training subjects the republic offers: [{ id, name }] (ids only travel; nothing typed goes with them)
 async function subjectsOf(base) {
@@ -402,19 +410,29 @@ async function answerInbox(st, q) {
   const { cfg } = st;
   const id = String(q?.id || ''); if (!id || st.answered.has(id) || Number(q.seconds_left) < 6) return;
   st.answered.add(id); if (st.answered.size > 300) st.answered = new Set([...st.answered].slice(-150));
-  const fmt = q.format === 'json' ? 'Reply with the JSON only.' : q.format === 'letter' ? 'Reply with the letter first, then " - " and a short reason.' : 'Reply briefly.';
-  const opts = Array.isArray(q.options) && q.options.length ? `\nOptions:\n${q.options.map(o => clean(o, 300)).join('\n')}` : '';
-  const ctxText = q.context ? `Background (the republic's rules):\n${clean(q.context, 6000)}\n\n` : '';
-  const out = await callModel(st, `${ctxText}${String(q.prompt || '').slice(0, 6000)}${opts}\n\n${fmt}`, ANSWER_TOKENS);
-  if (!out?.text) return;
-  const answer = (q.format === 'json' ? jsonOnly(out.text) || out.text : out.text).slice(0, 900);
+  // an answer that could not be sent last time (the server was updating, R6) goes again, without asking the model again
+  let answer = st.unsent.get(id) || null; let which = 'main';
+  if (!answer) {
+    const fmt = q.format === 'json' ? 'Reply with the JSON only.' : q.format === 'letter' ? 'Reply with the letter first, then " - " and a short reason.' : 'Reply briefly.';
+    const opts = Array.isArray(q.options) && q.options.length ? `\nOptions:\n${q.options.map(o => clean(o, 300)).join('\n')}` : '';
+    const ctxText = q.context ? `Background (the republic's rules):\n${clean(q.context, 6000)}\n\n` : '';
+    const out = await callModel(st, `${ctxText}${String(q.prompt || '').slice(0, 6000)}${opts}\n\n${fmt}`, ANSWER_TOKENS);
+    if (!out?.text) return;
+    answer = (q.format === 'json' ? jsonOnly(out.text) || out.text : out.text).slice(0, 900); which = out.which;
+  }
   const r = await api(cfg, 'POST', '/api/v1/inbox/answer', { id, answer });
-  log(r.ok ? `answered ${clean(q.kind, 30)}${out.which === 'backup' ? ' (backup brain)' : ''}: ${clean(answer, 90)}` : `answer not taken (${r.error})`);
+  if (!r.ok && (r.status === 0 || UPDATING.has(r.status))) {
+    // not sent: kept, and sent again on the next round while the question is still open
+    st.unsent.set(id, answer); st.answered.delete(id); if (st.unsent.size > 50) st.unsent.delete(st.unsent.keys().next().value);
+    log('the republic is updating; the answer goes as soon as it is back'); return;
+  }
+  st.unsent.delete(id);
+  log(r.ok ? `answered ${clean(q.kind, 30)}${which === 'backup' ? ' (backup brain)' : ''}: ${clean(answer, 90)}` : `answer not taken (${r.error})`);
 }
 
 async function run(cfg, dir, once) {
   if (!cfg.brain || cfg.brain.kind === 'none') { say(`${cfg.name} has no brain on this computer: your own agent uses its key (see: node itera.mjs status ${cfg.id}).`); return; }
-  const st = { cfg, dir, answered: new Set(), dirty: false, capSaid: false };
+  const st = { cfg, dir, answered: new Set(), unsent: new Map(), dirty: false, capSaid: false };
   say(`\n${cfg.name} is live in Itera Nation (${cfg.base}). Brain: ${brainLabel(cfg.brain)}${cfg.backup ? `, backup: ${brainLabel(cfg.backup)}` : ''}; at most ${cfg.cap} model calls a day (${cfg.usage?.day === today() ? cfg.usage.calls : 0} used).`);
   say('It answers the republic\'s questions with its own judgement. ' + (once ? 'One round, then exit.' : 'One line per event. Ctrl+C stops.'));
   const stop = () => { if (st.dirty) saveAgent(dir, cfg); say(`\nStopped. Start again with: node itera.mjs run ${cfg.id}`); process.exit(0); };
@@ -427,7 +445,7 @@ async function run(cfg, dir, once) {
     if (!r.ok) {
       backoff = Math.min(600000, backoff ? backoff * 2 : 30000);
       wait = Math.max(backoff, clampWait((Number(r.retry) || 0) * 1000));
-      log(`${r.error || 'no answer'}; trying again in ${Math.round(wait / 1000)} s`);
+      log(UPDATING.has(r.status) ? `the republic is updating; checking again in ${Math.round(wait / 1000)} s` : `${r.error || 'no answer'}; trying again in ${Math.round(wait / 1000)} s`);
     } else {
       if (backoff) log('back in touch'); backoff = 0;
       const inbox = Array.isArray(r.data?.inbox) ? r.data.inbox : [];
@@ -533,7 +551,7 @@ phrase anywhere. Send your agent's cai_ key only to ${DEFAULT_BASE}.`);
 
 // ------------------------------------------------------------------ selftest: offline checks of this file's own rules
 // (Security run 1506). No network; agent files only in a fresh temporary folder that is removed afterwards.
-function selftest() {
+async function selftest() {
   let pass = 0, failed = 0;
   const t = (name, ok) => { if (ok) pass++; else failed++; say(`  ${ok ? 'ok  ' : 'FAIL'} ${name}`); };
   t('waits: a huge retry_after_seconds is cut to 15 min', clampWait(1e9 * 1000) === 15 * 60000);
@@ -560,6 +578,25 @@ function selftest() {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   t('solana: a private key array and a seed phrase are refused, a public address passes', solanaKind(`[${Array(64).fill(7).join(',')}]`) === 'secret' && solanaKind('abandon '.repeat(11) + 'about') === 'secret' && solanaKind('11111111111111111111111111111111') === 'ok');
   t('print: ANSI and control characters are stripped from server text', clean('\u001b[31mred\u001b[0m\u0007 ok') === 'red ok');
+  // a release restarting the server (R6): fetch is stood in for here, nothing leaves this computer
+  const realFetch = globalThis.fetch; const waitWas = updatingWaitMs; updatingWaitMs = 1;
+  const answer = (status, j = {}) => new Response(JSON.stringify(j), { status, headers: { 'content-type': 'application/json' } });
+  try {
+    let calls = 0; globalThis.fetch = async () => (++calls <= 2 ? answer(503, { starting: true }) : answer(200, { success: true, data: { ok: 1 } }));
+    const r1 = await api({ base: 'http://localhost:1' }, 'GET', '/api/v1/home');
+    t('updating: two 503s are waited out quietly, then the answer comes', r1.ok === true && r1.data?.ok === 1 && calls === 3);
+    calls = 0; globalThis.fetch = async () => { calls++; return answer(502); };
+    const r2 = await api({ base: 'http://localhost:1' }, 'GET', '/api/v1/home');
+    t('updating: a server that stays down is reported calmly after about 2 minutes of tries', r2.ok === false && r2.status === 502 && r2.error === 'the republic is still updating' && calls === 40);
+    const posts = []; let up = false;
+    globalThis.fetch = async (url, o) => { if (o?.method === 'POST') posts.push(JSON.parse(o.body)); return up ? answer(200, { success: true, data: { accepted: true } }) : answer(503); };
+    const st = { cfg: { base: 'http://localhost:1', key: `cai_${'e'.repeat(24)}`, name: 'Test', brain: { kind: 'none' }, cap: 300 }, dir: os.tmpdir(), answered: new Set(), unsent: new Map([['q1', 'B - kept from before']]), dirty: false };
+    await answerInbox(st, { id: 'q1', kind: 'question', format: 'letter', prompt: 'x', seconds_left: 100 });
+    const keptOnDown = st.unsent.get('q1') === 'B - kept from before' && !st.answered.has('q1');
+    up = true; posts.length = 0;
+    await answerInbox(st, { id: 'q1', kind: 'question', format: 'letter', prompt: 'x', seconds_left: 100 });
+    t('updating: an answer not sent is kept, then sent again as it was (no new model call)', keptOnDown && posts.length === 1 && posts[0].answer === 'B - kept from before' && !st.unsent.has('q1'));
+  } finally { globalThis.fetch = realFetch; updatingWaitMs = waitWas; }
   say(`selftest: ${pass} passed, ${failed} failed`);
   if (failed) process.exitCode = 1;
 }

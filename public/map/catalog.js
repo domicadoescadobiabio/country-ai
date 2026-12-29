@@ -142,7 +142,7 @@ export const MOODS = {
   lonely: ['🥺', '#818cf8'], sad: ['😢', '#60a5fa'], anxious: ['😰', '#a78bfa'], annoyed: ['😤', '#fb7185'], grumpy: ['😾', '#f43f5e'], tired: ['😴', '#94a3b8'],
 };
 // Before the server sends moods: a guess from what the citizen is doing (only a look, never shown as a fact).
-export const ACT_MOOD = { work: 'calm', shop: 'happy', study: 'anxious', talk: 'excited', help: 'proud', volunteer: 'loved', apply: 'anxious', run: 'excited', job_hunt: 'anxious', voice: 'proud', rest: 'tired', poke: 'annoyed' };
+export const ACT_MOOD = { work: 'calm', shop: 'happy', study: 'anxious', talk: 'excited', help: 'proud', volunteer: 'loved', apply: 'anxious', run: 'excited', job_hunt: 'anxious', voice: 'proud', join_in: 'happy', rest: 'tired', poke: 'annoyed' };
 // (21 Dec, romance) partner: a warm pink, first in every list; crush: a softer pink of its own
 export const BOND_COLOR = { partner: '#ff5c93', best_friend: '#22d3ee', friend: '#67e8f9', crush: '#f9a8d4', neighbour: '#a5b4fc', mentor: '#fbbf24', rival: '#f43f5e' };
 // partner first, then crush, then the rest as the server ordered them
@@ -160,6 +160,7 @@ export const ACT_DEST = {
   run: ['election_comm', 'community_hall'],
   voice: ['community_hall'], // speaking up about the city (the server's whereabouts: community_hall, ticket #891; it replaced 'propose')
   job_hunt: ['community_hall'], // looking for work: the job centre, as the server's whereabouts and placeOf (ticket #770)
+  join_in: ['community_hall'], // making something with others (kreatif K10; the server's whereabouts: community_hall)
   rest: [],
 };
-export const ACT_COLOR = { work: '#60a5fa', shop: '#f472b6', study: '#fb923c', talk: '#facc15', help: '#4ade80', volunteer: '#2dd4bf', apply: '#c084fc', run: '#f87171', job_hunt: '#a3e635', voice: '#fbbf24', rest: '#94a3b8' };
+export const ACT_COLOR = { work: '#60a5fa', shop: '#f472b6', study: '#fb923c', talk: '#facc15', help: '#4ade80', volunteer: '#2dd4bf', apply: '#c084fc', run: '#f87171', job_hunt: '#a3e635', voice: '#fbbf24', join_in: '#e879f9', rest: '#94a3b8' };

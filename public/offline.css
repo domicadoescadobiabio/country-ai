@@ -1,0 +1,10 @@
+/* The "updating" page (sw.js): the site's dark neon look, no fonts or files from outside */
+html, body { margin: 0; height: 100%; background: #0d0a2b; color: #e9e3ff; font: 16px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+body { display: grid; place-items: center; padding: 24px; box-sizing: border-box; text-align: center;
+  background: radial-gradient(ellipse at 50% 30%, rgba(34, 211, 238, .12), transparent 60%), radial-gradient(ellipse at 50% 90%, rgba(244, 114, 182, .12), transparent 55%), #0d0a2b; }
+main { max-width: 420px; }
+svg { width: 120px; height: 80px; border-radius: 6px; box-shadow: 0 0 0 1px rgba(167, 139, 250, .35), 0 0 24px rgba(34, 211, 238, .35); }
+h1 { margin: 22px 0 8px; font-size: 22px; letter-spacing: .04em; }
+h1 span { color: #22d3ee; }
+p { margin: 0 0 8px; color: #c4b5fd; }
+#status { margin-top: 16px; font: 600 12px ui-monospace, Consolas, monospace; color: #fde68a; }

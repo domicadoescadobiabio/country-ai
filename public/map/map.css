@@ -38,6 +38,11 @@ button, input { font: inherit; }
 .info .kv.fam .kin-adopted { color: #86efac; font-weight: 500; }
 .info .kv.fam .drawn { color: #f9a8d4; font-style: italic; font-weight: 500; }
 .info .kin-adopted-badge { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid rgba(74, 222, 128, .5); border-radius: 999px; color: #86efac; font: 600 9.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; vertical-align: 2px; }
+/* a release restarting the server (rilis-tanpa-error R5): a small pill; the city stays as it was */
+.updating { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 30; padding: 4px 12px; border-radius: 999px; background: rgba(40, 30, 6, .9); border: 1px solid rgba(250, 204, 21, .55); color: #fde68a; font: 600 12px var(--mono); pointer-events: none; }
+.updating[hidden] { display: none; }
+/* made by citizens (kreatif K10): a small violet tag over the community hall */
+.lbl.made { background: rgba(40, 14, 52, .85); border: 1px solid rgba(232, 121, 249, .55); color: #f5d0fe; font-size: 11px; box-shadow: 0 0 10px rgba(232, 121, 249, .35); }
 /* a wedding at the city hall (29 Dec): its name tag */
 .lbl.wedding { background: rgba(40, 14, 52, .88); border: 1px solid rgba(252, 211, 77, .6); color: #fde68a; box-shadow: 0 0 14px rgba(244, 114, 182, .45); }
 .info .kv.fam .kin-gone { color: var(--muted); font-style: italic; font-weight: 500; }

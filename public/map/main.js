@@ -7,12 +7,12 @@ import { UnrealBloomPass } from '../vendor/three/UnrealBloomPass.js';
 import { OutputPass } from '../vendor/three/OutputPass.js';
 import { generateCountry, hash, PITCH } from './gen.js?v=2';
 import { buildWorld, buildLife, pick, night, clock, buildCoverage, COVERAGE } from './world.js?v=2';
-import { Agents, moodOf } from './agents.js?v=2';
+import { Agents, moodOf } from './agents.js?v=3';
 import { People, HOUSING, kindOf } from './people.js?v=4';
 import { Scenes, SCENE_COLOR } from './scenes.js';
-import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR, bondOrder } from './catalog.js?v=2';
+import { TYPES, CATS, ACT_COLOR, REP, MOODS, BOND_COLOR, bondOrder } from './catalog.js?v=3';
 import { setClock, fmtTime, hourOf, clockDetail } from '../clock.js'; // every time on the map is the republic's (ET)
-import { jobLine, workingLine, actLabel } from '../jobs.js?v=4'; // everyone's job (citizen.job), act labels
+import { jobLine, workingLine, actLabel } from '../jobs.js?v=5'; // everyone's job (citizen.job), act labels
 import { newsTicker, TEST_NEWS, testBreaking } from '../news.js?v=5'; // Republic News, running in the people HUD; breaking news on TV
 
 const $ = s => document.querySelector(s);
@@ -69,7 +69,7 @@ const cai = n => `${Math.round(n || 0).toLocaleString('en-US')} CAI`;
 const pct = n => `${Math.round((n || 0) * 100)}%`;
 const STAGE = { debate: 'in debate', vote: 'voting', president: 'on the President\'s desk', override: 'override vote', timelock: 'signed, waiting a day', referendum: 'in a referendum', enacted: 'law', rejected: 'rejected', vetoed: 'vetoed', repealed: 'rejected by the people' };
 
-async function getState() { const r = await fetch('/api/state', { cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }
+async function getState() { const r = await fetch('/api/state', { cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); const d = await r.json(); if (!d || typeof d !== 'object' || !d.config) throw new Error('not ready'); return d; }
 
 // ------------------------------------------------------------ scene
 const canvas = $('#scene');
@@ -1276,6 +1276,25 @@ function weddingFrame(now, dt) {
     p.needsUpdate = true;
   }
 }
+// ------------------------------------------------------------ made by citizens (kreatif K10)
+// A small ✨ tag over each city's community hall when citizens made something happen there (GET /api/makers, the made
+// ones, read once and then every 10 minutes while visible): the newest name, "+N" for more, all names in the tooltip.
+const madeTags = new Map(); // city -> label
+async function loadMadeTags(seed = null) {
+  let list = seed;
+  if (!list) { try { const r = await fetch('/api/makers?page=1'); if (r.ok) list = (await r.json())?.makers; } catch { /* keep the tags we have */ } }
+  if (!Array.isArray(list) || !data) return;
+  const by = {};
+  for (const m of list) if (m && m.status === 'made' && typeof m.name === 'string' && data.cities[m.city]) (by[m.city] ||= []).push(m.name.slice(0, 40));
+  for (const [city, l] of madeTags) if (!by[city]) { l.el.remove(); const i = labels.indexOf(l); if (i >= 0) labels.splice(i, 1); madeTags.delete(city); }
+  for (const [city, names] of Object.entries(by)) {
+    const hall = (data.cities[city].byType?.community_hall || [])[0]; const at = hall || { x: data.cities[city].cx, z: data.cities[city].cz };
+    let l = madeTags.get(city);
+    if (!l) { l = { kind: 'live', el: h('div', { class: 'lbl made' }), pos: new THREE.Vector3(at.x, 26, at.z) }; $('#labels').append(l.el); labels.push(l); madeTags.set(city, l); }
+    l.el.textContent = `✨ ${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ''}`; l.el.title = `Made by citizens here: ${names.join(', ')}`;
+  }
+}
+setInterval(() => { if (!document.hidden && !inside) loadMadeTags(); }, 600000);
 // Republic News in the people HUD: the newest 20, then each new headline as it comes
 // and breaking news on a small TV in the top-right corner, under the day and citizens clock, clear of the bar, the
 // citizens HUD and the zoom column; the info panel moves down below it while it is on (#newsTv is one of FLOATS)
@@ -1286,8 +1305,28 @@ function stream() {
   const nt = new URLSearchParams(location.search).get('selftest');
   if (nt === 'news' || nt === 'breaking') news.add(TEST_NEWS);
   if (nt === 'breaking') setTimeout(() => news.add(testBreaking(), { live: true }), 800); // as if it came in on the stream
-  let es; try { es = new EventSource('/api/stream'); } catch { return; }
+  openStream();
+}
+// A release never breaks the open map (rilis-tanpa-error R5): a stream closed by a 502/503 (or the server's
+// 'restarting') is opened again every 3 s and the state read afresh once it is back; meanwhile the city stays as it was
+// and a small "updating…" pill shows under the clock.
+let es = null, streamDown = false, streamRetry = null;
+const updPill = h('div', { class: 'updating', hidden: true, role: 'status', title: 'The republic is updating or out of reach. What you see stays until it is back.', text: 'updating…' });
+document.body.append(updPill);
+function streamLater(ms = 3000) {
+  updPill.hidden = false; streamDown = true;
+  if (streamRetry) return;
+  streamRetry = setTimeout(() => { streamRetry = null; openStream(); }, ms);
+}
+// the server's 'restarting' event says when to come back ({ retryAfter: seconds }, #1916): 1-60 s, else 3 s
+const retryMs = data => { let s = NaN; try { s = Number(JSON.parse(data)?.retryAfter); } catch { /* not JSON */ } return Number.isFinite(s) && s > 0 ? Math.min(60, Math.max(1, s)) * 1000 : 3000; };
+function openStream() {
+  try { es?.close(); } catch { /* already closed */ }
+  try { es = new EventSource('/api/stream'); } catch { streamLater(); return; }
   news.listen(es);
+  es.onopen = () => { updPill.hidden = true; if (streamDown) { streamDown = false; getState().then(ingest).catch(() => {}); news.load(); } };
+  es.onerror = () => { if (es.readyState === EventSource.CLOSED) streamLater(); else { updPill.hidden = false; streamDown = true; } };
+  es.addEventListener('restarting', e => { try { es.close(); } catch { /* closed */ } streamLater(retryMs(e.data)); });
   es.addEventListener('message', ev => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     if (inside && (INSIDE_CH[inside.building?.type] || []).includes(m.ch)) inside.nudge(); // something changed in there
@@ -1472,6 +1511,8 @@ async function boot() {
     agents.populate(per, bg);
   };
   setTimeout(() => loadPeople().then(ok => { if (!ok) fallback(); }).catch(() => fallback()), 50);
+  // (kreatif K10) the ✨ tags of what citizens made; ?selftest=family: one made-up one (marked as a test)
+  setTimeout(() => loadMadeTags(new URLSearchParams(location.search).get('selftest') === 'family' ? [{ status: 'made', name: '(test) Night Market Choir', city: Object.keys(data.cities)[0] }] : null), 2500);
   // (when the people loaded but their whereabouts did not, the fallback walkers come from the same real citizens)
   scenes = new Scenes(agents, data, { nameOf, roleTitle, citizen, fetchCitizen });
   coverage = buildCoverage(scene, data);
@@ -1531,3 +1572,5 @@ async function boot() {
 }
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); });
 boot();
+// the service worker (rilis-tanpa-error R4): a calm page while the server restarts, never a stale copy of the site
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => { /* no worker: the map works as before */ });
