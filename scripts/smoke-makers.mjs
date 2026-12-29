@@ -58,7 +58,17 @@ if (process.argv.includes('--probe-makers')) { await probe(); process.exit(0); }
   check('K3: two asked people joined (>= 60) within 5 days: it is real (a #life line kind made with the founder and 2 members, a ledger idea_made)', e3.status === 'made' && !!line && line.ids.length === 3 && cc.ledger.some(l => l.kind === 'idea_made' && l.data.id === e3.id), JSON.stringify({ e3, said: cc.said }));
   // join_in: time together, once per 3 days; no money anywhere
   const mem = S2.citizens[2]; F.ensureFeelings(S2, mem); const r5 = MK.doJoinIn(S2, mem, e3.id), r6 = MK.doJoinIn(S2, mem, e3.id);
-  check('K3: join_in is time together (mood), at most once per 3 days', !!r5 && r6 === null && MK.M(S2).stats.joined === 1);
+  check('K3: join_in is time together (mood), at most once per 3 days (counted as a visit, not a joiner)', !!r5 && r6 === null && MK.M(S2).stats.visits === 1);
+  // (production 7e4d799: "People who joined in: 0" with 2 members on made-1) joined = people who said yes and became
+  // members (not founders, not merged supporters), counted once; visits apart
+  {
+    const v = MK.creativeView(S2); const st = MK.M(S2).stats;
+    check('creative: joined counts the people who said yes and became members (2 on the made idea, not the founder), visits counts join_in apart; stats.joined says the same', v.joined === 2 && v.visits === 1 && st.joined === 2, JSON.stringify({ joined: v.joined, visits: v.visits, st: st.joined }));
+    // an older state where stats.joined was the visit count: visits takes it once, joined is recounted from the list
+    const old = { ...S2, makers: { seq: 1, stats: { ideas: 1, self: 1, city: 0, merged: 0, made: 1, joined: 7, lapsed: 0, closed: 0, offered: 1 }, recent: [], list: [{ id: 'made-1', name: 'LightTool', idea: 'a folding farm tool', city: 'neura', founder: 'f1', members: ['f1', 'm1', 'm2'], asked: ['m1', 'm2', 'm3'], day: 29, madeDay: 29, lastDay: 29, status: 'made' }, { id: 'made-2', name: 'Other', idea: 'other thing', city: 'neura', founder: 'f2', members: ['f2', 'm1', 'sup'], asked: ['m1'], day: 29, madeDay: null, lastDay: null, status: 'gathering' }] } };
+    const ov = MK.creativeView(old);
+    check('creative: on an older state (joined held 7 visits) visits keeps 7 and joined is recounted: m1 and m2 once each (a member never asked does not count)', ov.joined === 2 && ov.visits === 7 && old.makers.stats.joined === 2 && old.makers.stats.visits === 7, JSON.stringify({ joined: ov.joined, visits: ov.visits }));
+  }
   check('K3: no money moves anywhere (ideas, joining, made, join_in)', money(S) === m0 && money(S2) === money({ citizens: S2.citizens, treasury: S2.treasury }));
 }
 // ---------------------------------------------------------------- who may take part; text with orders or links; outside agents; the switch; a restart

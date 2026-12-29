@@ -43,10 +43,25 @@ export function M(S: State) {
   for (const x of m.list) for (const k of ['members', 'asked', 'supporters']) if (!Array.isArray(x[k])) x[k] = [];
   m.topics = m.topics.filter((t: any) => t && typeof t === 'object');
   m.stats = { ideas: 0, self: 0, city: 0, merged: 0, made: 0, joined: 0, lapsed: 0, closed: 0, offered: 0, ...(m.stats && typeof m.stats === 'object' && !Array.isArray(m.stats) ? m.stats : {}) };
+  // (production, release 7e4d799: "People who joined in: 0" with 2 members on made-1) stats.joined used to count join_in
+  // visits. Visits are now stats.visits (an older state's count moves there once), and joined is the number of people
+  // who said yes and became a member (never the founder), recounted from the list, so older data is right at once
+  if (!Number.isFinite(Number(m.stats.visits))) m.stats.visits = Number(m.stats.joined) || 0;
+  m.stats.joined = joinedCount(m);
   if (!m.today || typeof m.today !== 'object' || m.today.day !== S.day) m.today = { day: S.day, byCity: {}, outside: 0 };
   if (!m.today.byCity || typeof m.today.byCity !== 'object') m.today.byCity = {};
   if (!m.today.byOwner || typeof m.today.byOwner !== 'object') m.today.byOwner = {};
   return m;
+}
+// the people who joined in: everyone who answered yes to being asked and became a member of an idea (not its founder;
+// never a merged supporter), each counted once however many ideas they joined
+export function joinedCount(m: any) {
+  const ids = new Set<string>();
+  for (const e of Array.isArray(m?.list) ? m.list : []) {
+    const asked = new Set(Array.isArray(e?.asked) ? e.asked : []);
+    for (const k of Array.isArray(e?.members) ? e.members : []) if (k !== e.founder && asked.has(k)) ids.add(k);
+  }
+  return ids.size;
 }
 const STOP = new Set(['that', 'this', 'with', 'from', 'have', 'they', 'them', 'their', 'there', 'what', 'when', 'where', 'which', 'would', 'could', 'should', 'about', 'into', 'more', 'some', 'like', 'just', 'than', 'then', 'also', 'make', 'made', 'very', 'your', 'ours', 'people', 'city', 'every', 'each', 'other', 'others', 'small', 'better', 'does', 'exist', 'yet', 'will', 'need', 'needs', 'help', 'want']);
 export const keywords = (text: unknown) => [...new Set(String(text || '').toLowerCase().replace(/[^a-z\s-]/g, ' ').split(/[\s-]+/).filter(w => w.length >= 4 && !STOP.has(w)))];
@@ -212,7 +227,7 @@ export function answerJoin(ctx: Ctx, x: Citizen, id: string, j: any) {
   // (Security run 1710 a) only someone the server asked may join (never a merged supporter, never someone unasked)
   if (!e || e.status !== 'gathering' || !ideaOk(x) || x.city !== e.city || !e.asked.includes(x.id) || x.id === e.founder) return 'none';
   const v = Number(j?.join); if (!Number.isFinite(v) || v < c.joinMin) return 'no';
-  if (!e.members.includes(x.id)) { if (e.members.length >= c.maxMembers) return 'no'; e.members.push(x.id); }
+  if (!e.members.includes(x.id)) { if (e.members.length >= c.maxMembers) return 'no'; e.members.push(x.id); m.stats.joined = joinedCount(m); }
   // made: founder + `needed` asked people who said yes, and among them at least needed + 1 different owners (one
   // outside address counts once), so one owner's agents never make an idea real by themselves
   const joiners = e.members.filter((k: string) => k !== e.founder && e.asked.includes(k));
@@ -246,7 +261,7 @@ export function joinInFor(S: State, a: Citizen) {
 }
 export function doJoinIn(S: State, a: Citizen, id: string) {
   const e = M(S).list.find((y: any) => y.id === id); if (!e || e.status !== 'made' || !e.members.includes(a.id) || joinInFor(S, a)?.id !== id) return null;
-  ((a as any).idea ||= {}).joinInDay = S.day; e.lastDay = S.day; M(S).stats.joined++;
+  ((a as any).idea ||= {}).joinInDay = S.day; e.lastDay = S.day; M(S).stats.visits++; // a visit, not a new joiner
   e.came = { ...(e.came || {}) }; for (const [k, d] of Object.entries(e.came)) if (S.day - Number(d) > 1) delete e.came[k];
   feel(S, a, 0.06, 'happy', `time on "${cleanText(e.name, 30)}"`);
   for (const k of Object.keys(e.came)) { const o = citizenById(S, k); if (o && o.id !== a.id) bond(S, a, o, 0.04); }
@@ -287,7 +302,7 @@ export function creativeView(S: State) {
   const oldest = review.reduce((o: number, x: any) => Math.max(o, waited(x)), 0);
   const overdue = review.filter((x: any) => waited(x) > (Number(ASPIRATION_LIMITS?.reviewWaitDays) || 3)).length;
   return { offered: m.stats.offered, ideas: m.stats.ideas, self: m.stats.self, city: m.stats.city, merged: m.stats.merged, made: m.stats.made, madeNow: m.list.filter((e: any) => e.status === 'made').length,
-    joined: m.stats.joined, top3Share: t7.length ? round(top3 / t7.length, 2) : null, distinctTopics7d: Object.keys(by).length,
+    joined: joinedCount(m), visits: Number(m.stats.visits) || 0, top3Share: t7.length ? round(top3 / t7.length, 2) : null, distinctTopics7d: Object.keys(by).length,
     answered: list.filter((x: any) => x.status === 'answered').length, oldestReviewDays: oldest, overdue };
 }
 export const _FIELD_IDS = FIELD_IDS; // (tests)
