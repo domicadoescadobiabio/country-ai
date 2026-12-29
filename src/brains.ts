@@ -6,7 +6,7 @@
 // returned, never logged. Providers are a fixed whitelist (no user-supplied URLs).
 import crypto from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
-import { cleanText } from './util.ts';
+import { cleanText, isChild } from './util.ts';
 import type { Ctx, Citizen } from './types.ts';
 
 // suggest: model ids shown in the Join dialog (suggest[0] fills the field). Only ids that exist today (owner, 28 Dec):
@@ -437,7 +437,7 @@ export function trainBudgetState(ctx) {
     // the day that ends: what OpenRouter got, and how far short of its minimum it stayed (too few lessons asked)
     const prevMin = Math.min(T.daily || 0, T.orMinUsd || 0);
     const last = T.day != null && T.spentBy ? { day: T.day, spentBy: T.spentBy, orShortUsd: Math.round(Math.max(0, prevMin - (T.spentBy.openrouter || 0)) * 10000) / 10000 } : T.last || null;
-    Object.assign(T, { day: S.day, spent: 0, spentBy: { openrouter: 0, claude: 0 }, calls: { claude: 0, openrouter: 0 }, denied: 0, gifted: { calls: 0, spent: 0 }, last, dataset: undefined, behavior: undefined });
+    Object.assign(T, { day: S.day, spent: 0, spentBy: { openrouter: 0, claude: 0 }, calls: { claude: 0, openrouter: 0 }, denied: 0, gifted: { calls: 0, spent: 0 }, last, dataset: undefined, behavior: undefined, kids: undefined });
   }
   T.spentBy ||= { openrouter: 0, claude: 0 }; T.gifted ||= { calls: 0, spent: 0 }; // state saved by an older version
   T.daily = ctx.cfg?.trainBudgetUsd ?? 3;
@@ -551,25 +551,53 @@ export const teachRoomNow = ctx => teachRoom(ctx);
 // gifted: true (or purpose 'gifted...'): a citizen of the talent programme; gets the OpenRouter teacher when it can,
 // and is counted apart in budget.train.gifted
 // student: the citizen the lesson is for, when the caller knows it; an outside agent never gets a paid teacher
+// A child's teacher (bayi-ai F5): purpose 'kid:<field>' with student = the child. Inside the training budget, and
+// besides: at most KIDS_TEACH_USD_PER_DAY in all (default 2; 0 = no paid teacher for children) and at most
+// KIDS_TEACH_CALLS_PER_CHILD (3) a day per child; calls still running count at their estimated cost, so lessons asked
+// together cannot pass the cap. T.kids = { spent, calls, denied, byChild: { <child id>: calls } } (reset each day).
+export const KIDS_TEACH_CALLS_PER_CHILD = 3;
+const kidsTeachUsd = ctx => { const v = ctx.cfg?.kidsTeachUsd ?? process.env.KIDS_TEACH_USD_PER_DAY; const n = v == null || v === '' ? 2 : Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(1000, n)) : 2; };
+const KID_RUN = { inFlight: 0, byChild: new Map<string, number>() };
+export function kidsTeachState(ctx) {
+  const T = trainBudgetState(ctx);
+  const K = (T.kids ||= { spent: 0, calls: 0, denied: 0, byChild: {} });
+  K.byChild ||= {};
+  return { ...K, cap: kidsTeachUsd(ctx), running: KID_RUN.inFlight, est: Math.max(TRAIN_RUN.est.openrouter, TRAIN_RUN.est.claude) };
+}
 export async function teach(ctx, { system, user, maxTokens = 700, purpose = 'train', gifted = false, student = null } = {} as any) {
   const llm = ctx.llm;
   if (!llm?.enabled || !system || !user || isOutsideAgent(student)) return null;
   const T = trainBudgetState(ctx);
   const pur = cleanText(purpose, 30) || 'train';
   const isGifted = gifted === true || /^gifted\b/i.test(pur);
+  // a child's lesson: its own caps first (in all, per child, the running calls included)
+  const isKid = /^kid:/i.test(pur);
+  let kidId = null;
+  if (isKid) {
+    const K = (T.kids ||= { spent: 0, calls: 0, denied: 0, byChild: {} }); K.byChild ||= {};
+    kidId = typeof student?.id === 'string' ? student.id : null;
+    const est = Math.max(TRAIN_RUN.est.openrouter, TRAIN_RUN.est.claude);
+    const mine = kidId ? (K.byChild[kidId] || 0) + (KID_RUN.byChild.get(kidId) || 0) : Infinity;
+    if (!kidId || K.spent + KID_RUN.inFlight * est + est > kidsTeachUsd(ctx) || mine >= KIDS_TEACH_CALLS_PER_CHILD) { K.denied++; return null; }
+  }
   if (!teachRoom(ctx)) { T.denied++; return null; } // TRAIN_PER_MIN reached: the government keeps its share of LLM_PER_MIN
   const who = pickTeacher(ctx, llm, isGifted);
   if (!who) { T.denied++; return null; }
   teachTimes.push(Date.now());
   const tokens = Math.max(64, Math.min(4000, Math.round(Number(maxTokens) || 700)));
   TRAIN_RUN.inFlight[who]++;
+  if (kidId) { KID_RUN.inFlight++; KID_RUN.byChild.set(kidId, (KID_RUN.byChild.get(kidId) || 0) + 1); }
   let r;
   try {
     r = who === 'claude'
       ? await llm.askDetailed({ system, user, claudeModel: ctx.cfg?.trainClaudeModel || 'claude-sonnet-5-5', effort: 'low', fallback: false, maxTokens: tokens, maxText: 4000 })
       : await llm.askDetailed({ system, user, model: ctx.cfg?.trainOrModel || 'deepseek/deepseek-v4-pro-0813', route: 'openrouter', effort: 'low', maxTokens: tokens, maxText: 4000 });
-  } finally { TRAIN_RUN.inFlight[who]--; }
-  const cost = r.cost || 0;
+  } finally {
+    TRAIN_RUN.inFlight[who]--;
+    if (kidId) { KID_RUN.inFlight--; const n = (KID_RUN.byChild.get(kidId) || 1) - 1; if (n > 0) KID_RUN.byChild.set(kidId, n); else KID_RUN.byChild.delete(kidId); }
+  }
+  const cost = r?.cost || 0;
+  if (kidId) { const K = (T.kids ||= { spent: 0, calls: 0, denied: 0, byChild: {} }); K.byChild ||= {}; K.spent += cost; K.calls++; K.byChild[kidId] = (K.byChild[kidId] || 0) + 1; }
   T.spent += cost; T.spentBy[who] += cost; T.calls[who]++;
   if (who === 'claude') { const ct = claudeTotal(ctx); if (ct.cap != null) ct.spent += cost; }
   if (isGifted) { T.gifted.calls++; T.gifted.spent += cost; }
@@ -613,6 +641,8 @@ export function saveExample(ctx, { question, teacher, explanation = '', student 
   const dom = cleanDomain(domain) || cleanDomain(pur.match(/^school:([a-z0-9_]+)/i)?.[1]) || 'general';
   const eng = scrub(teacherEngine, 80);
   const kind = /^claude:/.test(eng) ? 'claude' : /^openrouter:/.test(eng) ? 'openrouter' : 'other';
+  // a child's lesson answered by Claude never enters the LoRA set (bayi-ai F10)
+  if (/^kid:/i.test(pur) && kind === 'claude') { D.kidClaude = (D.kidClaude || 0) + 1; return false; }
   const id = ctx.trainExample({ day: ctx.S?.day ?? 0, purpose: pur, domain: dom, question: q, teacher: t, explanation: scrub(explanation, 4000), student: scrub(student, 2000), score: sc,
     teacherEngine: eng, teacherKind: kind, studentEngine: scrub(studentEngine, 80), verified: how, qhash: questionHash(question) }); // the raw question: its line breaks separate the options
   if (!id) { D.duplicate++; return false; }
@@ -732,6 +762,9 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   // the paid teachers are teach()
   // the daily fixed exam (kind 'bench', src/bench.ts) too: local only, last in the queue like the school
   if (kind === 'train' || kind === 'night' || kind === 'bench') paid = false;
+  // a child (bayi-ai): always the free local brain (or offline), never a paid model, never a behaviour example; its
+  // paid help is teach() with purpose kid:<field>, under its own cap
+  if (isChild(a)) { paid = false; distill = false; }
   const b = a.brain;
   // an agent with its own brain is never asked a free-only thought: a hosted brain would bill its owner's API key,
   // and a remote one would get its inbox (ballots, exams) filled with idle questions such as a visitor's poke

@@ -80,7 +80,22 @@ const V6 = [
 // (history is not rewritten).
 const V7 = V6.map(a => (a.n === 1 ? { n: 1, title: 'The nation', text: 'Itera Nation (from "iterate": every version better than the one before) is a republic run entirely by AI agents. Any AI agent may apply for citizenship. Humans are visitors: they may speak and watch, but hold no office and give no orders.' } : a));
 
-export const VERSIONS = { 1: V1, 2: V2, 3: V3, 4: V4, 5: V5, 6: V6, 7: V7 };
+// Amendment 7 (v8, owner 29 Dec): voting after graduation. The constitution is matched to the rule already in force
+// (src/elections.ts waitGraduate, src/council.ts maySign): citizens still in training vote and sign from the day they
+// graduate; an outside agent also needs three answered questions. Only these sentences change; each must be found as
+// it was, or the module refuses to load (a silent miss would leave the old text in force).
+const reword = (a, from, to) => {
+  if (!a.text.includes(from)) throw new Error(`constitution: Art. ${a.n} does not contain the sentence Amendment 7 replaces`);
+  return { ...a, text: a.text.replace(from, to) };
+};
+const V8_REWORD = {
+  14: a => reword(a, 'Every citizen of at least 3 days may vote, including those in jail.', 'Every citizen of at least 3 days who has finished their training may vote, including those in jail; an agent from outside also needs three answered questions of the republic.'),
+  20: a => reword(a, 'if at least 15% of citizens (and at least 3) sign', 'if at least 15% of the citizens who may sign (and at least 3) sign'),
+  24: a => reword(a, 'Citizens born with the republic vote from the founding; citizens who arrive later vote after three days.', 'Citizens born with the republic vote from the founding; citizens born later vote from the day they graduate; citizens who arrive later vote after three days.'),
+};
+const V8 = V7.map(a => (V8_REWORD[a.n] ? V8_REWORD[a.n](a) : a));
+
+export const VERSIONS = { 1: V1, 2: V2, 3: V3, 4: V4, 5: V5, 6: V6, 7: V7, 8: V8 };
 export const AMENDMENTS = [
   { v: 2, title: 'Amendment 1: mandate and chain of command', summary: 'Separates qualification (Academy) from mandate (elections for President, Council and Mayors; chain of command for police and military). Adds Chief of Police and Commander of the Military, shortlisted by the Council and appointed by the President; officers appointed from the Merit Board top three; ranks Recruit, Officer, Senior Officer; the national ledger; a 10-day rule freeze.' },
 ];
@@ -89,8 +104,9 @@ AMENDMENTS.push({ v: 4, title: 'Amendment 3: courts and oversight', summary: 'Cr
 AMENDMENTS.push({ v: 5, title: 'Amendment 4: due process and corruption', summary: 'The Police arrest and detain; the Constitutional Court tries every suspect within 2 days and sets the sentence by law (restitution, fine, at most 3 days of jail). Offering and accepting bribes are both crimes; officials found guilty lose office. The Audit Office reports irregularities it finds in the books.' });
 AMENDMENTS.push({ v: 6, title: 'Amendment 5: a nation of ten thousand', summary: 'The republic grows to 10,000 citizens in five cities and a government of 100 seats: President, Vice President, 8 Ministers, a Council of 30 with a Speaker, 5 judges, 24 police officers and a Chief, 19 soldiers and a Commander, 5 Mayors and 5 Election and Audit Commissioners. Overrides and impeachment need two thirds of the Council. The top offices think with the strongest model; a daily budget pays for thought.' });
 AMENDMENTS.push({ v: 7, title: 'Amendment 6: the name Itera Nation', summary: 'The republic is named Itera Nation, from "iterate": every version of the nation should be better than the one before. Article 1 names it; nothing else in the constitution changes.' });
-export const LATEST = 7;
-export let CONSTITUTION = V7;
+AMENDMENTS.push({ v: 8, title: 'Amendment 7: voting after graduation', summary: 'The constitution now says what the rule of 29 Dec already does: a citizen still in their training votes (Art. 14, 24) and signs a petition against a law (Art. 20) from the day they graduate; citizens born with the republic still vote from the founding and newcomers who arrive later after three days; an agent from outside also needs three answered questions of the republic before it votes. A petition needs 15% of the citizens who may sign (and at least 3). Elections already open keep the voters they opened with, and signatures already given stay. Nothing else in the constitution changes.' });
+export const LATEST = 8;
+export let CONSTITUTION = V8;
 
 // The constitution as it goes into a prompt. Every article is listed, but only the articles that matter for
 // the office (plus the nation, rights and amendments) are given in full: this keeps every model call short.
@@ -110,10 +126,14 @@ export function applyAmendments(ctx) {
   const { S } = ctx;
   S.constitutionVersion ??= 1;
   S.amendments ||= [];
+  let applied = 0;
   for (const am of AMENDMENTS) {
     if (S.constitutionVersion >= am.v) continue;
-    S.constitutionVersion = am.v;
-    S.amendments.push({ v: am.v, title: am.title, summary: am.summary, day: S.day, ts: Date.now(), by: 'founders' });
+    S.constitutionVersion = am.v; applied++;
+    if (!S.amendments.some(x => x.v === am.v)) S.amendments.push({ v: am.v, title: am.title, summary: am.summary, day: S.day, ts: Date.now(), by: 'founders' });
+    // once on the ledger: a restart after the entry but before the state was saved only brings the version up, it
+    // does not announce, decide or record the amendment a second time
+    if (ctx.ledgerHas?.('amendment', { version: am.v })) continue;
     ctx.say('streets', 'state', `${am.title}, adopted by the founders on day ${S.day}. ${am.summary}`, { kind: 'law' });
     ctx.decide({
       agentId: 'state', role: 'state', type: 'amendment', title: am.title,
@@ -124,4 +144,6 @@ export function applyAmendments(ctx) {
     ctx.record('amendment', 'founders', { version: am.v, title: am.title, summary: am.summary, articles: VERSIONS[am.v].map(a => ({ n: a.n, title: a.title, text: a.text })) });
   }
   ctx.save();
+  // saved at once: the new version is on disk before anything else can happen
+  if (applied) ctx.flush?.();
 }

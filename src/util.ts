@@ -370,9 +370,64 @@ export const cai = n => Math.round(n).toLocaleString('en-US') + ' CAI';
 // Citizen lookup by id in O(1). The index is rebuilt when the population array changes size or identity
 // (citizens are only ever appended, or the array is replaced when one is removed), so it never goes stale.
 const citizenIndex = new WeakMap<object, Map<string, any>>();
+// Never a child (bayi-ai F2): children live in S.children, and one found in S.citizens by mistake is not returned either.
 export function citizenById(S: any, id: string | null | undefined) {
   if (id == null) return undefined;
   let m = citizenIndex.get(S.citizens);
   if (!m || m.size !== S.citizens.length) { m = new Map(S.citizens.map(a => [a.id, a])); citizenIndex.set(S.citizens, m); }
+  const a = m.get(String(id));
+  return a && isChild(a) ? undefined : a;
+}
+
+// ---------------------------------------------------------------- children of two AI citizens (bayi-ai F1-F12)
+// A child (primary, middle or high school) lives in S.children, never in S.citizens, so no module that picks citizens
+// (romance, crime, courts, votes, work) can pick one. isChild is the second fence at those entry points (F9).
+export const CHILD_STAGES = ['sd', 'smp', 'sma'] as const;
+export const isChild = (a: any) => !!a?.childhood && (CHILD_STAGES as readonly string[]).includes(a.childhood.stage);
+// A child's id: 'child-' and 20 hex digits (26 characters). Registration ids come from slug() (at most 24 characters)
+// and the daily births are first-last names, so neither can ever produce one (F3); safe in a URL ([a-z0-9-]{1,40}).
+export const CHILD_ID_RE = /^child-[0-9a-f]{20}$/;
+export const isChildId = (id: unknown) => typeof id === 'string' && CHILD_ID_RE.test(id);
+// deterministic from the parents (order-free) and the couple's child number, so a birth replayed after a crash gets
+// the same id and is found (never made twice)
+export function childIdFor(parentA: string, parentB: string, n: number): string {
+  const [x, y] = [String(parentA), String(parentB)].sort();
+  return 'child-' + crypto.createHash('sha256').update(`child|${x}|${y}|${Math.floor(Number(n) || 0)}`).digest('hex').slice(0, 20);
+}
+const childIndex = new WeakMap<object, Map<string, any>>();
+export function childById(S: any, id: string | null | undefined) {
+  const list = S?.children;
+  if (id == null || !Array.isArray(list)) return undefined;
+  let m = childIndex.get(list);
+  if (!m || m.size !== list.length) { m = new Map(list.map(a => [a.id, a])); childIndex.set(list, m); }
   return m.get(String(id));
+}
+// anyone by id, a child or a citizen: for the school, profiles, the map and families only (F2)
+export const personById = (S: any, id: string | null | undefined) => childById(S, id) || citizenById(S, id);
+// The one id check (F3): taken when a citizen or a child has it, it departed, the wallet book lists it as an owner, or
+// it is in the children's namespace (reserved even before such a child exists). Registration and births use it.
+export function idTaken(S: any, id: unknown, book: { owners?: Map<string, number> } | null = null): boolean {
+  if (typeof id !== 'string' || !id) return true;
+  if (isChildId(id)) return true;
+  let m = citizenIndex.get(S.citizens);
+  if (!m || m.size !== S.citizens.length) { m = new Map(S.citizens.map(a => [a.id, a])); citizenIndex.set(S.citizens, m); }
+  if (m.has(id) || childById(S, id)) return true;
+  if ((S.departedIds || []).includes(id)) return true;
+  return !!book?.owners?.has(id);
+}
+// The money in the republic (the census): treasury + every wallet, the children's included (K4: a birth moves the
+// parents' grant to the child, so the total never changes); debt likewise
+export function moneyOf(S: any): { supply: number; wallets: number; debt: number } {
+  let wallets = 0, debt = 0;
+  for (const list of [S?.citizens || [], S?.children || []]) for (const a of list) { wallets += Number(a?.wallet) || 0; debt += Number(a?.debt) || 0; }
+  return { supply: (Number(S?.treasury) || 0) + wallets, wallets, debt };
+}
+// Family (F6): parent and child, and brothers and sisters (sharing one parent or two); never a couple, also as adults.
+// Reads the parents/children fields only, so it works for a child, a citizen, and either side.
+export function isFamily(a: any, b: any): boolean {
+  if (!a || !b || a.id === b.id) return false;
+  const pa: string[] = Array.isArray(a.parents) ? a.parents : [], pb: string[] = Array.isArray(b.parents) ? b.parents : [];
+  if (pa.includes(b.id) || pb.includes(a.id)) return true;
+  if ((Array.isArray(a.children) && a.children.includes(b.id)) || (Array.isArray(b.children) && b.children.includes(a.id))) return true;
+  return pa.some(p => pb.includes(p));
 }

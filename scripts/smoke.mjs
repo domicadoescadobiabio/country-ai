@@ -405,11 +405,21 @@ try {
       const cards = []; for (const id of voters) { const r = await fetch(`${B}/api/citizens/${encodeURIComponent(id)}`); cards.push(r.ok ? (await r.json()).citizen?.now || null : null); }
       const whereText = []; for (const c of [...new Set((st.citizens || []).filter(a => voters.includes(a.id)).map(a => a.city).filter(Boolean))]) whereText.push(JSON.stringify(await (await fetch(`${B}/api/whereabouts?city=${c}`)).json()));
       const census = JSON.stringify(await (await fetch(B + '/api/census')).json()), stateText = JSON.stringify(st);
-      const named = voters.filter(id => dcIds.includes(id) || dcText.includes(id) || (nameOf(id) && dcText.includes(nameOf(id))));
+      // A voter may be in the data centre only for a reason of its own that is not the ballot (seen when 5 suites ran at
+      // once: a voter who is a technician on duty): a staff entry (staffOnDuty: a staff role, 'on duty'), or a waiting
+      // entry for a non-ballot job (an exam, daily life, school, night school, a poke). A waiting entry with any other
+      // activity (the generic 'thinking' a ballot would get if it were ever listed) counts as the ballot showing, and the
+      // voter's id or name anywhere else in the answer (the board, other people's entries) counts too.
+      const NON_BALLOT = new Set(['sitting an exam question', 'thinking about the day', 'at school', 'at night school', 'grumbling about a poke']);
+      const occ = dc.occupants || [];
+      const ownReason = o => (o.role !== 'citizen' && o.activity === 'on duty') || (o.role === 'citizen' && NON_BALLOT.has(o.activity));
+      const outside = id => JSON.stringify({ board: dc.board, more: dc.more, others: occ.filter(o => o.id !== id) });
+      const named = voters.filter(id => occ.some(o => o.id === id && !ownReason(o)) || outside(id).includes(`"${id}"`) || (nameOf(id) && outside(id).includes(`"${nameOf(id)}"`)));
+      const explained = voters.filter(id => occ.some(o => o.id === id)).map(id => ({ id, as: occ.filter(o => o.id === id).map(o => `${o.role}: ${o.activity}`) }));
       const voteWords = /\bvot(e|ing)\b|ballot/i;
-      check('ballot privacy: while a ballot waits at the local brain, the data centre shows only how many are deciding (votersDeciding), never the voter\'s id or name',
-        voters.length > 0 && named.length === 0 && (dc.board?.votersDeciding || 0) >= 1 && !(dc.occupants || []).some(o => voteWords.test(String(o.activity || ''))),
-        JSON.stringify({ voters, named, votersDeciding: dc.board?.votersDeciding, occupants: dc.occupants?.length }));
+      check('ballot privacy: while a ballot waits at the local brain, the data centre shows only how many are deciding (votersDeciding), never the voter for the ballot (a voter on duty or with another job waiting is listed only for that)',
+        voters.length > 0 && named.length === 0 && (dc.board?.votersDeciding || 0) >= 1 && !occ.some(o => voteWords.test(`${o.activity || ''} ${o.detail || ''}`)),
+        JSON.stringify({ voters, named, explained, votersDeciding: dc.board?.votersDeciding, occupants: occ.length }));
       check('ballot privacy: the voter\'s own card (now), the map\'s whereabouts, /api/state and /api/census never tie them to a ballot (no vote:<election>:<voter> id, no "voting" activity)',
         voters.length > 0 && cards.every(c => !c || !voteWords.test(`${c.act || ''} ${c.detail || ''}`)) && !/vote:\d+:/.test(stateText) && !/vote:\d+:/.test(census) && whereText.every(t => !/vote:\d+:/.test(t) && !voters.some(id => new RegExp(`\\["${id}","[^"]*","[^"]*vot`, 'i').test(t))),
         JSON.stringify({ voters, cards }));
@@ -514,6 +524,279 @@ try {
       ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); });
       try { fs.rmSync(SD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
+  }
+  // bayi-ai F1-F3 (Negara's part): children live in S.children and their own table `children`. Straight against the store
+  // and src/util.ts: save/load, the move to the citizens (a crash before and after the commit: exactly one), an id in
+  // both tables, a database without the table, and what code that reads only `citizens` sees
+  async function childrenStoreChecks() {
+    const { openStore } = await import('../src/db.ts');
+    const { DatabaseSync } = await import('node:sqlite');
+    const U = await import('../src/util.ts');
+    const KD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-kids-'));
+    const adult = (id, wallet) => ({ id, name: id, status: 'free', wallet, traits: {}, training: [], lessons: {}, origin: 'founder', office: null });
+    const k1 = U.childIdFor('ann', 'bob', 1), k2 = U.childIdFor('bob', 'ann', 2);
+    const kid = id => ({ id, name: `Kid ${id.slice(-4)}`, status: 'free', wallet: 300, traits: {}, training: [], lessons: {}, origin: 'native', office: null, parents: ['ann', 'bob'], childhood: { stage: 'sd', since: 3, born: 3 } });
+    const count = (S, id) => S.citizens.filter(a => a.id === id).length + (S.children || []).filter(a => a.id === id).length;
+    const move = (S, id) => { const i = S.children.findIndex(k => k.id === id); const k = S.children.splice(i, 1)[0]; k.childhood.stage = 'uni'; S.citizens.push(k); };
+    const rawIds = (table) => { const db = new DatabaseSync(path.join(KD, 'country.db')); try { return db.prepare(`SELECT json FROM ${table}`).all().map(r => JSON.parse(r.json).id); } finally { db.close(); } };
+    let st = openStore(KD);
+    // k1 has an outside parent's lineage (F4, Security #1790): kept through the save, the load and the move
+    const S0 = { v: 1, day: 3, treasury: 1000, citizens: [{ ...adult('ann', 850), children: [k1, k2] }, { ...adult('bob', 850), children: [k1, k2] }], children: [{ ...kid(k1), lineage: 'outside' }, kid(k2)] };
+    st.saveState(S0, { full: true }); st.close();
+    st = openStore(KD); const L = st.loadState();
+    check('children: saved in their own table and loaded back into S.children (not the citizens), wallet and parents kept; the citizens table holds no child',
+      L.children.map(k => k.id).join() === [k1, k2].join() && L.children[0].wallet === 300 && L.children[0].parents.join() === 'ann,bob' && L.citizens.map(a => a.id).join() === 'ann,bob' && !rawIds('citizens').some(id => U.isChildId(id)) && rawIds('children').length === 2,
+      JSON.stringify({ kids: L.children.map(k => k.id), cits: L.citizens.map(a => a.id) }));
+    // the move to the university, cut BEFORE its commit: moved in memory, never saved; after the restart still a child, once
+    move(L, k1); st.close(); st = openStore(KD);
+    const B = st.loadState();
+    const cutBefore = { n: count(B, k1), asChild: B.children.some(k => k.id === k1), lineage: B.children.find(k => k.id === k1)?.lineage };
+    // the same move saved (a routine save, one transaction): after the restart a citizen, once; the other child still a child
+    move(B, k1); st.saveState(B); st.close(); st = openStore(KD);
+    const A = st.loadState();
+    check('children: moving one to the citizens is all or nothing: cut before the commit it is still a child (once); after the commit a citizen (once), its child row gone; the other child untouched',
+      cutBefore.n === 1 && cutBefore.asChild && count(A, k1) === 1 && A.citizens.some(a => a.id === k1) && A.children.map(k => k.id).join() === k2 && rawIds('children').join() === k2 && rawIds('citizens').includes(k1),
+      JSON.stringify({ cutBefore, after: { n: count(A, k1), kids: A.children.map(k => k.id) }, rows: rawIds('children') }));
+    const movedK1 = A.citizens.find(a => a.id === k1);
+    check('lineage (outside parent, F4) stays on the child through a restart and through the move to the citizens, in the citizen\'s large row (not a small field); a child without it gets none',
+      cutBefore.lineage === 'outside' && movedK1?.lineage === 'outside' && !(await import('../src/db.ts')).HOT_FIELDS.has('lineage') && !('lineage' in (A.children.find(k => k.id === k2) || {})),
+      JSON.stringify({ beforeMove: cutBefore.lineage, afterMove: movedK1?.lineage }));
+    // an id in both tables (a save cut by some other fault, a hand edit): the citizen wins at load, the child row is deleted
+    // by the next save
+    st.close();
+    { const db = new DatabaseSync(path.join(KD, 'country.db')); db.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?)').run(k1, 5, JSON.stringify(kid(k1))); db.close(); }
+    st = openStore(KD); const Dd = st.loadState(); const loadedTwice = count(Dd, k1);
+    st.saveState(Dd); st.close();
+    check('children: an id both a child and a citizen loads once, as the citizen; the next save deletes the child row (the other child stays)',
+      loadedTwice === 1 && Dd.citizens.some(a => a.id === k1) && !rawIds('children').includes(k1) && rawIds('children').includes(k2), JSON.stringify({ loadedTwice, rows: rawIds('children') }));
+    // code that knows only the citizens table (an older release brought back): sees no child, and its own writes to the
+    // citizens leave the children's table alone; the new code then finds every child once
+    let oldView = null;
+    { const db = new DatabaseSync(path.join(KD, 'country.db'));
+      oldView = db.prepare('SELECT json FROM citizens ORDER BY pos').all().map(r => JSON.parse(r.json).id);
+      const ann = JSON.parse(db.prepare('SELECT json FROM citizens WHERE id = ?').get('ann').json); ann.bio = 'written by older code';
+      db.prepare('UPDATE citizens SET json = ? WHERE id = ?').run(JSON.stringify(ann), 'ann');
+      db.close(); }
+    st = openStore(KD); const O = st.loadState(); st.close();
+    check('children: code reading only the citizens table sees no child (none appears among its citizens) and its writes delete none; reopened, every child is there once',
+      !oldView.includes(k2) && oldView.includes('ann') && count(O, k2) === 1 && O.children.some(k => k.id === k2) && count(O, k1) === 1, JSON.stringify({ oldView, kids: O.children.map(k => k.id) }));
+    // a database made before children existed (no `children` table) opens as before: no child, saves work, the table appears
+    const OD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-nokids-'));
+    st = openStore(OD); st.saveState({ v: 1, day: 2, treasury: 5, citizens: [adult('cy', 10)] }, { full: true }); st.close();
+    { const db = new DatabaseSync(path.join(OD, 'country.db')); db.exec('DROP TABLE children'); db.close(); }
+    let oldOk = false, ON = null;
+    try { st = openStore(OD); ON = st.loadState(); oldOk = st.saveState({ ...ON, day: 3 }) !== false; st.close(); } catch (e) { oldOk = String(e?.message || e); }
+    check('children: a database without the children table opens normally (no child, the citizens as they were) and saves', oldOk === true && Array.isArray(ON?.children) && ON.children.length === 0 && ON.citizens.map(a => a.id).join() === 'cy', JSON.stringify({ oldOk, kids: ON?.children }));
+    for (const d of [KD, OD]) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ } }
+    // src/util.ts: citizenById never a child (also one put among the citizens by mistake); childById / personById do
+    const kidObj = kid(k1), sneaky = { ...kid(U.childIdFor('x', 'y', 1)) };
+    const Su = { citizens: [adult('ann', 1), adult('bob', 1), sneaky], children: [kidObj], departedIds: ['gone1'] };
+    check('citizenById (and so ctx.agent) never returns a child, even one wrongly among the citizens; childById and personById find the child, personById a citizen too',
+      U.citizenById(Su, k1) === undefined && U.citizenById(Su, sneaky.id) === undefined && U.citizenById(Su, 'ann')?.id === 'ann' && U.childById(Su, k1) === kidObj && U.personById(Su, k1) === kidObj && U.personById(Su, 'bob')?.id === 'bob' && U.childById(Su, 'ann') === undefined);
+    // the children's ids: a namespace registration (slug) and the daily births can never produce; idTaken is the one check
+    let slugHit = null; const CH = 'abcdefghijklmnopqrstuvwxyz0123456789-._ ';
+    for (let i = 0; i < 3000 && !slugHit; i++) { let s = 'c'; const len = 1 + (i % 19); for (let j = 0; j < len; j++) s += CH[(i * 7 + j * 13 + j * j) % CH.length]; const id = U.slug(s); if (U.isChildId(id)) slugHit = s; }
+    const tries = ['child-0123456789abcd', 'Child-0123456789abcd', 'child-aaaaaaaaaaaaaaaaaaaa'.slice(0, 20)].map(n => U.slug(n));
+    check('child ids: child- and 20 hex (26 characters), from the parents (either order) and the couple\'s number; slug() of any registration name (at most 20 characters) never makes one',
+      U.CHILD_ID_RE.test(k1) && k1 === U.childIdFor('bob', 'ann', 1) && k1 !== U.childIdFor('ann', 'bob', 2) && !slugHit && tries.every(id => !U.isChildId(id)), JSON.stringify({ k1, slugHit, tries }));
+    const book = { owners: new Map([['owner1', 1]]) };
+    check('idTaken: a citizen, a child, a departed id, a wallet-book owner and ANY id of the children\'s namespace are taken; a free name is not',
+      U.idTaken(Su, 'ann', book) && U.idTaken(Su, k1, book) && U.idTaken(Su, 'gone1', book) && U.idTaken(Su, 'owner1', book) && U.idTaken(Su, U.childIdFor('p', 'q', 9), book) && !U.idTaken(Su, 'zed', book) && U.idTaken(Su, '', book));
+    const half = { id: 'half', parents: ['ann', 'cy'] }, stranger = { id: 'zed', parents: ['p', 'q'] };
+    const annP = { id: 'ann', children: [k1, k2] }, bobP = { id: 'bob', children: [k1, k2] };
+    check('isFamily: parent and child (both ways, from either side\'s fields), brothers and sisters (two or one parent in common) are family; the parents themselves, strangers and oneself are not',
+      U.isFamily(annP, kidObj) && U.isFamily(kidObj, { id: 'ann' }) && U.isFamily({ id: 'bob' }, kidObj) && U.isFamily(kidObj, kid(k2)) && U.isFamily(kidObj, half) && !U.isFamily(annP, bobP) && !U.isFamily(kidObj, stranger) && !U.isFamily(kidObj, kidObj));
+    // the money: a birth moves the parents' grant to the child; the census total is the same before and after
+    const before = { treasury: 1000, citizens: [adult('ann', 1000), adult('bob', 1000)], children: [] };
+    const after = { treasury: 1000, citizens: [adult('ann', 850), adult('bob', 850)], children: [{ ...kid(k1), wallet: 300 }] };
+    check('money: the children\'s wallets count in the republic\'s money (moneyOf, the census): a grant of 150 from each parent leaves the total the same',
+      U.moneyOf(before).supply === U.moneyOf(after).supply && U.moneyOf(after).wallets === 2000 && U.moneyOf({ treasury: 1, citizens: [], children: [{ wallet: 5, debt: 2 }] }).debt === 2, JSON.stringify({ before: U.moneyOf(before), after: U.moneyOf(after) }));
+  }
+  // bayi-ai, the server side: a republic saved with children (written straight into its store) boots; the child has a
+  // profile and a list of its own and is never a citizen; a cut move (child_promoted on the ledger) is replayed once;
+  // the parent's profile names the children; /api/state.kids counts them; registration cannot take a child's id
+  async function childrenServerChecks() {
+    const { openStore } = await import('../src/db.ts');
+    const U = await import('../src/util.ts');
+    const CD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-kidsrv-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const boot = async () => {
+      const port = await freePort();
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: CD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REGISTER_COOLDOWN_MS: '0' } });
+      let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
+      const B = `http://127.0.0.1:${port}`;
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      return { ch, B, log: () => log };
+    };
+    const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
+    let s1 = await boot();
+    const st1 = await (await fetch(s1.B + '/api/state')).json();
+    await wait(4500); // a routine save (every 4 s)
+    await stop(s1.ch);
+    // into its store: two children of the first two citizens (one in middle school, one whose move was cut after its
+    // ledger entry), and a child_born entry whose child is nowhere (restored by the People box's hook when it exists)
+    let st = openStore(CD); const L = st.loadState();
+    const [pa, pb] = L.citizens; const k1 = U.childIdFor(pa.id, pb.id, 1), k2 = U.childIdFor(pa.id, pb.id, 2), k3 = U.childIdFor(pa.id, pb.id, 3);
+    const mk = (id, stage) => ({ id, name: `Kid${id.slice(-3)}`, color: '#88aaff', status: 'free', wallet: 200, traits: {}, training: [], lessons: {}, origin: 'native', office: null, city: pa.city, parents: [pa.id, pb.id], childhood: { stage, since: L.day, born: L.day } });
+    pa.wallet -= 200; pb.wallet -= 200; pa.children = [k1, k2]; pb.children = [k1, k2];
+    L.children = [mk(k1, 'smp'), mk(k2, 'sma')];
+    // a family with people who are gone (Frontend #1799): a parent whose own parent left, one of whose children is no
+    // longer anywhere, whose partner left (a bond and romance still naming them); a child whose other parent left; and
+    // fields of a shape no release writes (a number among the ids)
+    const pc = L.citizens[4], k4 = U.childIdFor(pc.id, 'left-parent', 1);
+    Object.assign(pc, { parents: ['left-grandparent', 'left-grandma'], children: [k4, 'gone-kid', 42], romance: { partner: 'left-partner', since: 1 }, bonds: [...(pc.bonds || []), { id: 'left-partner', w: 0.9, kind: 'partner', since: 1 }, { id: k4, w: 0.8, kind: 'friend', since: 1 }] });
+    L.children.push({ ...mk(k4, 'sd'), city: pc.city, parents: [pc.id, 'left-parent'] });
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k1, parents: [pa.id, pb.id], day: L.day, grant: 200 } });
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k2, parents: [pa.id, pb.id], day: L.day, grant: 200 } });
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k3, parents: [pa.id, pb.id], day: L.day, grant: 0 } });
+    st.append({ day: L.day, kind: 'child_promoted', actor: 'state', data: { child: k2, day: L.day } });
+    st.saveState(L, { full: true }); st.close();
+    const s2 = await boot();
+    try {
+      const g = async p => { const r = await fetch(s2.B + p); return { status: r.status, j: await r.json().catch(() => null) }; };
+      const c1 = await g(`/api/citizens/${k1}`), c2 = await g(`/api/citizens/${k2}`), par = await g(`/api/citizens/${pa.id}`);
+      const list = await g('/api/children'), listSmp = await g('/api/children?stage=smp'), bad = await g('/api/children?stage=college');
+      const inCitizens = await g(`/api/citizens?q=${k1}&size=10`);
+      const state = await g('/api/state');
+      const promoted = ((await g('/api/ledger?kind=child_promoted')).j?.entries || []).filter(e => e.data?.child === k2);
+      check('a child has its own profile (child, stage, parents by name, a wallet; no poke count) and is never in the citizens list',
+        c1.status === 200 && c1.j.citizen.child === true && c1.j.citizen.stage === 'smp' && c1.j.citizen.parents.map(p => p.id).join() === `${pa.id},${pb.id}` && c1.j.citizen.parents[0].name === pa.name && c1.j.citizen.wallet === 200 && !('pokes' in c1.j.citizen) && !('romance' in c1.j.citizen)
+          && inCitizens.status === 200 && inCitizens.j.total === 0, JSON.stringify({ c1: c1.j?.citizen, listed: inCitizens.j?.total }));
+      check('/api/children lists the children (by city and stage; a wrong stage is 400); /api/state.kids and population.children count them',
+        // (k3 is there too when the People box's restoreChildFromLedger rebuilt it from its child_born entry)
+        list.status === 200 && list.j.children[0]?.id === k1 && list.j.children[0].stage === 'smp' && !list.j.children.some(k => k.id === k2) && list.j.children.every(k => [k1, k3, k4].includes(k.id)) && listSmp.j.total === 1 && bad.status === 400
+          // each row names its parents ({ id, name }; a parent who left: { id, name: null, gone: true })
+          && list.j.children[0].parents.map(p => `${p.id}:${p.name}`).join() === `${pa.id}:${pa.name},${pb.id}:${pb.name}`
+          && JSON.stringify(list.j.children.find(k => k.id === k4)?.parents) === JSON.stringify([{ id: pc.id, name: pc.name }, { id: 'left-parent', name: null, gone: true }])
+          && state.j.kids?.total === list.j.total && state.j.kids.byStage?.smp === 1 && state.j.kids.byStage.sma === 0 && state.j.population?.children === list.j.total && !JSON.stringify(state.j.kids).includes(k1),
+        JSON.stringify({ list: list.j, kids: state.j?.kids, pop: state.j?.population?.children }));
+      check('a move cut after its ledger entry (child_promoted) is replayed at boot: the child is a citizen now (a university student), once; the ledger entry is not written twice',
+        c2.status === 200 && !c2.j.citizen.child && c2.j.citizen.parents?.map(p => p.id).join() === `${pa.id},${pb.id}` && c2.j.citizen.occupation === 'student' && promoted.length === 1 && list.j.children.every(k => k.id !== k2),
+        JSON.stringify({ status: c2.status, error: c2.j?.error, c2: c2.j?.citizen && { child: c2.j.citizen.child, occupation: c2.j.citizen.occupation, parents: c2.j.citizen.parents }, promoted: promoted.length }));
+      check('a parent\'s profile names their children (a child with its stage, a grown one without); a profile without family is as before (no parents/children fields)',
+        par.status === 200 && par.j.citizen.children?.slice(0, 2).map(k => k.id).join() === `${k1},${k2}` && par.j.citizen.children[0].stage === 'smp' && !('stage' in par.j.citizen.children[1]) && par.j.citizen.children.every(k => [k1, k2, k3].includes(k.id))
+          && !('children' in ((await g(`/api/citizens/${L.citizens[3].id}`)).j?.citizen || { children: 1 })), JSON.stringify({ status: par.status, error: par.j?.error, children: par.j?.citizen?.children }));
+      // people who are gone never take a profile down (Frontend #1799: 500s on a parent's card)
+      const pcv = await g(`/api/citizens/${pc.id}`), k4v = await g(`/api/citizens/${k4}`);
+      check('a family with people who are gone: the parent\'s profile answers 200 (parents who left and a child who is nowhere shown as gone, an odd entry left out, no bond to the partner who left); the child\'s too (the parent who left as gone)',
+        pcv.status === 200 && JSON.stringify(pcv.j.citizen.parents) === JSON.stringify([{ id: 'left-grandparent', name: null, gone: true }, { id: 'left-grandma', name: null, gone: true }])
+          && JSON.stringify(pcv.j.citizen.children) === JSON.stringify([{ id: k4, name: `Kid${k4.slice(-3)}`, stage: 'sd' }, { id: 'gone-kid', name: null, gone: true }])
+          && !pcv.j.citizen.bonds.some(b => b.id === 'left-partner') && !('romance' in pcv.j.citizen)
+          && k4v.status === 200 && k4v.j.citizen.child === true && JSON.stringify(k4v.j.citizen.parents) === JSON.stringify([{ id: pc.id, name: pc.name }, { id: 'left-parent', name: null, gone: true }]),
+        JSON.stringify({ parent: { status: pcv.status, error: pcv.j?.error, parents: pcv.j?.citizen?.parents, children: pcv.j?.citizen?.children }, child: { status: k4v.status, error: k4v.j?.error, parents: k4v.j?.citizen?.parents } }));
+      check('a child_born entry whose child is nowhere does not stop the boot: restored by the People box\'s hook when it exists, else one log line; never a citizen',
+        (await g('/api/health')).status === 200 && !(await g(`/api/citizens/${k3}`)).j?.citizen?.occupation && (/child_born entr/.test(s2.log()) || (await g(`/api/citizens/${k3}`)).j?.citizen?.child === true), s2.log().split('\n').filter(l => /children/.test(l)).join(' | ').slice(0, 300));
+      // registration cannot take a child's id: the name that looks most like one gets an ordinary id
+      const r = await fetch(s2.B + '/api/v1/agents/register', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.201' }, body: JSON.stringify({ name: k1.slice(0, 20), brain: { type: 'remote' } }) });
+      const rj = await r.json().catch(() => ({}));
+      check('registration can never take or make a child\'s id (a name like one gets an ordinary id; the child is unchanged)',
+        (r.status !== 200 || !U.isChildId(rj.data?.agent?.id)) && (await g(`/api/citizens/${k1}`)).j?.citizen?.child === true, JSON.stringify({ status: r.status, id: rj.data?.agent?.id }));
+    } finally {
+      await stop(s2.ch);
+      try { fs.rmSync(CD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+    }
+    void st1;
+  }
+  // bayi-ai, Security run 1596: children fill their schools in order (30 a building, by day of birth then id), the same
+  // keys on /api/whereabouts and /api/place, and board.pupils counts the building asked for. One city: 31 in primary
+  // school, 4 in middle school, none in high school. The republic's clock is set to a zone where it is midday now
+  // (children are at school by day). Also: a child born right after a promotion is found at once (childById)
+  async function schoolSlotsChecks() {
+    const { openStore } = await import('../src/db.ts');
+    const U = await import('../src/util.ts');
+    // childById after a promotion: splice then push gives the old index back (the newborn not found); a new array does not
+    {
+      const a1 = { id: U.childIdFor('p', 'q', 1), childhood: { stage: 'sd' } }, a2 = { id: U.childIdFor('p', 'q', 2), childhood: { stage: 'sd' } }, nb = { id: U.childIdFor('p', 'q', 3), childhood: { stage: 'sd' } };
+      const Sx = { citizens: [], children: [a1, a2] }; U.childById(Sx, a1.id);
+      Sx.children = Sx.children.filter(x => x !== a1); Sx.children.push(nb);
+      const src = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8'); const body = src.slice(src.indexOf('function promoteChild('), src.indexOf('function promoteChild(') + 1500);
+      check('a child born right after a promotion is found at once (promoteChild makes a new array; childById\'s index cannot be stale)',
+        U.childById(Sx, nb.id) === nb && U.childById(Sx, a1.id) === undefined && /S\.children = S\.children\.filter/.test(body) && !/S\.children\.splice/.test(body));
+    }
+    const SD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-schools-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const utcH = new Date().getUTCHours(); let x = ((12 - utcH) % 24 + 24) % 24; if (x > 14) x -= 24;
+    const tz = x >= 0 ? `Etc/GMT-${x}` : `Etc/GMT+${-x}`; // UTC+x: about midday there now
+    const boot = async () => {
+      const port = await freePort();
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: SD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REPUBLIC_TZ: tz } });
+      const B = `http://127.0.0.1:${port}`;
+      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      return { ch, B };
+    };
+    const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
+    let s = await boot(); await wait(4500); await stop(s.ch);
+    const st = openStore(SD); const L = st.loadState();
+    const [pa, pb] = L.citizens; const city = pa.city;
+    const kids = [];
+    for (let i = 0; i < 35; i++) { const id = U.childIdFor(pa.id, pb.id, i + 1); kids.push({ id, name: `Kid${i}`, color: '#88aaff', status: 'free', wallet: 0, traits: {}, training: [], lessons: {}, origin: 'native', office: null, city, parents: [pa.id, pb.id], childhood: { stage: i < 31 ? 'sd' : 'smp', since: 1, born: 40 - (i % 7), lessons: 0, right: 0, recent: '' } }); }
+    L.children = kids; st.saveState(L, { full: true }); st.close();
+    s = await boot();
+    try {
+      const g = async p => (await fetch(s.B + p)).json();
+      const order = kids.filter(k => k.childhood.stage === 'sd').sort((p, q) => p.childhood.born - q.childhood.born || (p.id < q.id ? -1 : 1)).map(k => k.id);
+      const p0 = await g(`/api/place/primary_school?city=${city}&key=0&of=2`), p1 = await g(`/api/place/primary_school?city=${city}&key=1&of=2`);
+      const pAll = await g(`/api/place/primary_school?city=${city}`), p2of3 = await g(`/api/place/primary_school?city=${city}&key=2&of=3`);
+      const m0 = await g(`/api/place/middle_school?city=${city}&key=0&of=2`), m1 = await g(`/api/place/middle_school?city=${city}&key=1&of=2`);
+      const h0 = await g(`/api/place/high_school?city=${city}`);
+      const where = await g(`/api/whereabouts?city=${city}`);
+      const rows = (where.people || []).filter(r => Array.isArray(r) && order.includes(r[0]));
+      const kidIds = v => (v.occupants || []).map(o => o.id).filter(id => U.isChildId(id));
+      check('schools fill in order: 31 pupils -> 30 in the first building (the 30 born first, then by id) and 1 in the second; board.pupils is the building\'s own count; a third building of three is empty (0 pupils)',
+        kidIds(p0).length === 30 && p0.board?.pupils === 30 && kidIds(p0).every(id => order.slice(0, 30).includes(id)) && kidIds(p1).length === 1 && p1.board?.pupils === 1 && kidIds(p1)[0] === order[30]
+          && pAll.board?.pupils === 31 && p2of3.board?.pupils === 0 && kidIds(p2of3).length === 0,
+        JSON.stringify({ tz, p0: [kidIds(p0).length, p0.board?.pupils], p1: [kidIds(p1).length, p1.board?.pupils], all: pAll.board?.pupils, p2of3: [kidIds(p2of3).length, p2of3.board?.pupils] }));
+      check('4 pupils sit together in the first building (none in the second); a school with no children shows 0 pupils and no child inside',
+        kidIds(m0).length === 4 && m0.board?.pupils === 4 && kidIds(m1).length === 0 && m1.board?.pupils === 0 && kidIds(h0).length === 0 && h0.board?.pupils === 0, JSON.stringify({ m0: [kidIds(m0).length, m0.board?.pupils], m1: [kidIds(m1).length, m1.board?.pupils], h0: [kidIds(h0).length, h0.board?.pupils] }));
+      check('/api/whereabouts gives the same building keys (slot 0 for the first 30 pupils, 1 for the 31st)',
+        rows.length === 31 && rows.filter(r => r[1] === 'primary_school' && r[3] === 0).length === 30 && rows.find(r => r[0] === order[30])?.[3] === 1, JSON.stringify(rows.slice(0, 3)));
+    } finally {
+      await stop(s.ch);
+      try { fs.rmSync(SD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
+    }
+  }
+  // Amendment 7 (v8): applied to an older republic exactly once, also when the process stops after the ledger entry
+  // but before the state is saved; only Art. 14, 20 and 24 change; the exam keys agree with the new text
+  async function amendmentChecks() {
+    const C = await import('../src/constitution.mjs');
+    const { openStore } = await import('../src/db.ts');
+    const AD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-amend-'));
+    const st = openStore(AD);
+    let said = 0, decided = 0, flushed = 0;
+    const mkctx = S => ({ S, say: () => { said++; }, decide: () => { decided++; }, save() {}, flush: () => { flushed++; },
+      record: (kind, actor, data) => st.append({ day: S.day, kind, actor, data }), ledgerHas: (k, m) => st.ledgerHas(k, m) });
+    const old = () => ({ day: 40, constitutionVersion: 7, amendments: [1, 2, 3, 4, 5, 6].map(i => ({ v: i + 1, title: `old ${i}` })) });
+    const S1 = old(); C.applyAmendments(mkctx(S1));
+    const after1 = { v: S1.constitutionVersion, said, decided, flushed, entries: st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length };
+    // the process stopped after the ledger entry, before the save: the state on disk is still v7
+    const S2 = old(); C.applyAmendments(mkctx(S2));
+    const after2 = { v: S2.constitutionVersion, said, decided, entries: st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length, listed: S2.amendments.filter(a => a.v === 8).length };
+    // and once saved at v8, nothing more happens
+    C.applyAmendments(mkctx(S1));
+    check('Amendment 7 on an older republic (v7): applied once (announced, decided, one ledger entry, saved at once); a restart before the save brings v8 without a second entry or announcement; at v8 nothing happens',
+      after1.v === 8 && after1.said === 1 && after1.decided === 1 && after1.flushed === 1 && after1.entries === 1 && after2.v === 8 && after2.said === 1 && after2.decided === 1 && after2.entries === 1 && after2.listed === 1
+        && st.page(0, 500, 'amendment').filter(e => e.data.version === 8).length === 1 && S1.amendments.filter(a => a.v === 8).length === 1, JSON.stringify({ after1, after2 }));
+    const v7 = C.VERSIONS[7], v8 = C.VERSIONS[8];
+    const changed = v8.filter((a, i) => a.text !== v7[i].text || a.title !== v7[i].title || a.n !== v7[i].n).map(a => a.n);
+    const t = n => v8.find(a => a.n === n).text;
+    check('Amendment 7 changes only Art. 14, 20 and 24, word for word as approved, and keeps the rest of each article',
+      changed.join() === '14,20,24' && v8.length === v7.length && C.LATEST === 8 && C.CONSTITUTION === v8
+        && t(14).includes('Every citizen of at least 3 days who has finished their training may vote, including those in jail; an agent from outside also needs three answered questions of the republic.') && !t(14).includes('Every citizen of at least 3 days may vote')
+        && t(20).includes('if at least 15% of the citizens who may sign (and at least 3) sign') && t(24).includes('Citizens born with the republic vote from the founding; citizens born later vote from the day they graduate; citizens who arrive later vote after three days.')
+        && t(14).startsWith('The Election Commission runs every election') && t(14).endsWith('There is no automatic renewal.') && t(24).startsWith('The republic has five cities'),
+      JSON.stringify({ changed }));
+    check('the amendment\'s record says elections already open keep their voters and signatures already given stay',
+      /Elections already open keep the voters they opened with/.test(C.AMENDMENTS.find(a => a.v === 8).summary) && /signatures already given stay/.test(C.AMENDMENTS.find(a => a.v === 8).summary));
+    // the exam keys (src/roles.mjs): the petition rule and the newcomers' rule agree with the new Art. 20 and 24
+    const R = await import('../src/roles.mjs');
+    const pet = R.RULE_GENERATORS?.petition?.({ n: 1200 });
+    const hb = Object.values(R.HANDBOOK || {}).flat().filter(Boolean);
+    const newcomer = hb.find(q => /arrived two days ago asks to vote/.test(JSON.stringify(q)));
+    check('exam keys agree with the new text: a petition needs 15% (and at least 3), as Art. 20 says (180 of 1,200 who may sign); a newcomer of two days may not vote yet, as Art. 24 says',
+      R.RULES.petitionShare === 0.15 && R.RULES.petitionMin === 3 && /15%/.test(t(20)) && /at least 3/.test(t(20)) && (!pet || JSON.stringify(pet).includes('180'))
+        && /arrive later vote after three days/.test(t(24)) && (!newcomer || /Not yet; newcomers vote after three days/.test(JSON.stringify(newcomer))),
+      JSON.stringify({ pet: pet && { q: pet.q || pet.question, a: pet.answer || pet.right }, newcomer: !!newcomer }));
+    st.close(); try { fs.rmSync(AD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
   }
   async function realClockChecks() { // runs at the end: it boots two short-lived servers of its own
     const RD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-clock-'));
@@ -701,6 +984,12 @@ try {
   check('the nation is named Itera Nation (config.nation, Article 1 of the constitution in force, v7 by Amendment 6)', s0.config.nation === 'Itera Nation' && s0.config.constitutionVersion >= 7
     && /^Itera Nation\b/.test(s0.config.constitution.find(a => a.n === 1)?.text || '') && !JSON.stringify(s0.config.constitution).includes('Country AI') && s0.config.amendments.some(x => x.v === 7 && /Itera Nation/.test(x.title)),
     JSON.stringify({ nation: s0.config.nation, v: s0.config.constitutionVersion, art1: s0.config.constitution.find(a => a.n === 1)?.text?.slice(0, 40) }));
+  // Amendment 7 (v8, owner 29 Dec): a new republic is founded on the new text at once, with one ledger entry for it
+  const am8 = ((await get('/api/ledger?kind=amendment&limit=100')).entries || []).filter(e => e.data?.version === 8);
+  const art = n => s0.config.constitution.find(a => a.n === n)?.text || '';
+  check('Amendment 7 (v8, voting after graduation) is in force in a new republic: Art. 14, 20 and 24 carry the new sentences, one ledger entry',
+    s0.config.constitutionVersion === 8 && /who has finished their training may vote/.test(art(14)) && /15% of the citizens who may sign/.test(art(20)) && /citizens born later vote from the day they graduate/.test(art(24)) && am8.length === 1,
+    JSON.stringify({ v: s0.config.constitutionVersion, entries: am8.length }));
 
   // --- Academy + President
   const s1 = await until(s => s.seats.president?.length === 1, 90000);
@@ -1018,10 +1307,12 @@ try {
   }
   check('place: every building type answers the contract (type, city, title, updatedAt, occupants <= 60, board, more) under 40 KB', placeBad.length === 0, JSON.stringify(placeBad.slice(0, 4)));
   check('place: every type is served by its own box (Government, People, or the data centre), none by the fallback', placeFallbacks.length === 0, JSON.stringify(placeFallbacks));
-  // the children's schools stand empty until the republic has children (a later update), with a note on the board
+  // the children's schools (bayi-ai): valid buildings; in this republic without children nobody is inside (a child at
+  // school is tested in childrenServerChecks / the People box's own suite)
   const kids = []; for (const t of ['primary_school', 'middle_school', 'high_school']) for (const c of [city0, null]) kids.push([t, c, await get(`/api/place/${t}${c ? `?city=${c}` : ''}`)]);
-  check('place: primary, middle and high school are valid but empty, the board says they are reserved for the children',
-    kids.every(([t, , v]) => v.type === t && v.occupants.length === 0 && v.more === 0 && /Reserved for the republic's children/.test(v.board?.note || '')), JSON.stringify(kids.map(([t, c, v]) => [t, c, v.occupants?.length, v.board?.note])));
+  const noKids = !(await get('/api/children')).total;
+  check('place: primary, middle and high school are valid buildings, empty while the republic has no children',
+    kids.every(([t, , v]) => v.type === t && v.board && typeof v.board === 'object' && (!noKids || (v.occupants.length === 0 && v.more === 0 && v.board.pupils === 0 && !('note' in v.board)))), JSON.stringify(kids.map(([t, c, v]) => [t, c, v.occupants?.length, v.board?.pupils, v.board?.note ?? null])));
   const pUnknown = await fetch(BASE + '/api/place/spaceport'), pProto = await fetch(BASE + '/api/place/__proto__'), pCity = await fetch(BASE + '/api/place/hospital?city=atlantis'), pPort = await fetch(BASE + '/api/place/ministry?portfolio=../x');
   check('place: an unknown type (or __proto__) is 404, an unknown city or bad portfolio is 400', pUnknown.status === 404 && pProto.status === 404 && pCity.status === 400 && pPort.status === 400, `${pUnknown.status} ${pProto.status} ${pCity.status} ${pPort.status}`);
   const dc = await get(`/api/place/data_center?city=${city0}`);
@@ -1304,6 +1595,10 @@ try {
   await ballotPrivacyChecks();
   await addressKeyChecks();
   await surgeBrakeChecks();
+  await childrenStoreChecks();
+  await childrenServerChecks();
+  await amendmentChecks();
+  await schoolSlotsChecks();
   check('no server errors logged', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 400));
 } catch (e) {
   fail++; console.log('  FAIL crashed', e);

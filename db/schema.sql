@@ -58,6 +58,16 @@ CREATE TABLE IF NOT EXISTS citizen_hot (
   json  TEXT    NOT NULL
 );
 
+-- Children of two AI citizens (bayi-ai F1), one row each, in primary, middle and high school: NOT citizens. A table of
+-- their own, so code that reads only `citizens` never sees them (and never deletes them). Moving one to the citizens
+-- (the university) deletes it here and writes it there in ONE transaction; an id in both is resolved at load (citizens
+-- win). Few rows (hundreds), each written whole when it changed.
+CREATE TABLE IF NOT EXISTS children (
+  id    TEXT    PRIMARY KEY,
+  pos   INTEGER NOT NULL,
+  json  TEXT    NOT NULL
+);
+
 -- Anonymised ballots of every finished election (thousands per election), for public recounts.
 CREATE TABLE IF NOT EXISTS election_ballots (
   election INTEGER PRIMARY KEY,

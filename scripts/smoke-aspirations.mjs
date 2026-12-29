@@ -146,5 +146,38 @@ function republic() {
   check('the summary is small (open, review, adopted, declined, reviews left, totals)', JSON.stringify(sm).length < 400 && Number.isInteger(sm.review) && Number.isInteger(sm.reviewsLeft), JSON.stringify(sm));
 }
 
+// --- owner, 29 Dec: a citizen still in training (a newborn at the university) voices and backs aspirations from the
+// day they graduate, as with the vote and petitions; the thresholds count only those who may back them; the rule is on
+// the ledger once; supports already given stay
+{
+  const { S, ctx, ledger, said } = republic();
+  const trainee = id => ({ id, name: id, city: 'neura', status: 'free', wallet: 100, occupation: 'student', office: null, enrolled: { day: 1, via: 'birth', lessons: 3, right: 2, recent: '11', graduated: null } });
+  const grad = { ...trainee('grad-1'), occupation: 'adult', enrolled: { day: 1, via: 'birth', lessons: 30, right: 25, recent: '1', graduated: 3 } };
+  const child = { ...trainee('child-0123456789abcdef0123'), enrolled: undefined, childhood: { stage: 'smp', since: 1, born: 1 } };
+  S.citizens.push(trainee('tr-1'), trainee('tr-2'), grad, child);
+  const open = asp.voiceAspiration(ctx, 'neura-0', { topic: 'school', scope: 'city', text: 'Longer library hours during the exam weeks' });
+  // a support given before the rule (by a trainee, written straight in) stays
+  const x = asp.A(S).list.find(y => y.id === open.id); x.supporters.push('tr-2');
+  const v = asp.voiceAspiration(ctx, 'tr-1', { topic: 'jobs', scope: 'city', text: 'More apprenticeships for young citizens please' });
+  const s = asp.supportAspiration(ctx, 'tr-1', open.id);
+  const c = asp.supportAspiration(ctx, child.id, open.id);
+  const g = asp.supportAspiration(ctx, 'grad-1', open.id);
+  const gv = asp.voiceAspiration(ctx, 'grad-1', { topic: 'culture', scope: 'city', text: 'A music festival in the old harbour every spring' });
+  check('a citizen still in training neither voices nor backs an aspiration (a child neither); a graduate does both; a support given before the rule stays',
+    /graduate/.test(v.error || '') && /graduate/.test(s.error || '') && !!c.error && g.ok && gv.id && x.supporters.includes('tr-2') && !x.supporters.includes('tr-1'), JSON.stringify({ v, s, c, g, gv }));
+  // the bar: 1,003 citizens who may back it and 10,000 still in training -> the nation's bar stays 50 (1% of those who may,
+  // at least 50), not 111 (1% of everyone)
+  for (let i = 0; i < 10000; i++) S.citizens.push(trainee(`tr-x${i}`));
+  const nationNeed = asp.threshold(S, { scope: 'nation' }), cityNeed = asp.threshold(S, { scope: 'city', city: 'neura' });
+  check('the thresholds count only the citizens who may back an aspiration (10,000 in training do not raise the bar)', nationNeed === 50 && cityNeed === 20, JSON.stringify({ nationNeed, cityNeed }));
+  // on the record once: a second tick, and a restart that lost the state's flag (the ledger has it), write nothing more
+  const L = [...ledger]; ctx.ledgerHas = (k, m) => L.concat(ledger.slice(L.length)).some(e => e.kind === k && Object.entries(m).every(([f, val]) => e.data?.[f] === val));
+  asp.aspirationsTick(ctx); S.day++; asp.aspirationsTick(ctx);
+  delete asp.A(S).graduateRule; S.day++; asp.aspirationsTick(ctx);
+  const rule = ledger.filter(e => e.kind === 'aspiration_rule_changed');
+  check('the rule is announced and on the ledger once (aspiration_rule_changed), also after a restart that lost the flag',
+    rule.length === 1 && rule[0].data.rule === 'wait_graduate' && said.filter(m => /voice and back aspirations from the day they graduate/.test(m.text)).length === 1, JSON.stringify({ rule: rule.length }));
+}
+
 console.log(`\nsmoke:aspirations: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

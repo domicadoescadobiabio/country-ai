@@ -54,8 +54,15 @@ export interface Citizen {
   bio: string;
   color: string;
   traits: Traits;
-  origin: 'founder' | 'immigrant' | 'registered';
+  origin: 'founder' | 'immigrant' | 'registered' | 'native';
   office: string | null;
+  /** a child born of two AI citizens (bayi-ai F1-F12): its parents' ids; on a parent, its children's ids (at most 2) */
+  parents?: [string, string];
+  children?: string[];
+  /** 'outside' when a parent was an outside agent (origin 'registered') at the birth (F4); counted in outsideShare later */
+  lineage?: 'outside';
+  /** a child's school years: stage sd | smp | sma while in S.children; 'uni' once moved to S.citizens (promoteChild) */
+  childhood?: { stage: 'sd' | 'smp' | 'sma' | 'uni' | 'adult'; since: number; born: number; lessons?: number; right?: number; recent?: string };
   status: Status;
   wallet: number;
   faction?: Faction;
@@ -181,6 +188,11 @@ export interface State {
   /** the zone the anchor follows and the census hour shift that keeps hour numbers going forward */
   clock?: { tz: string | null; hourShift: number; since?: number };
   citizens: Citizen[];
+  /** children in primary, middle and high school (bayi-ai F1): NOT citizens. Saved in their own table (children);
+   *  citizenById / ctx.agent never return them (childById / personById do); promoteChild moves one to citizens */
+  children: Citizen[];
+  /** the children's numbers, under 2 KB whatever their count (src/daily.ts keeps them): births, by stage, learning */
+  kids?: { v: number; births?: { total: number; day?: number; today?: number }; byStage?: Record<string, number>; measure?: any };
   seats: Record<string, string[]>;
   treasury: number;
   policy: { taxRate: number; ubi: number; wage: number; wageCap: number; finePct?: number; borderLevel?: number };
@@ -234,6 +246,15 @@ export interface Ctx {
   trainCounts?(): { total: number; byDomain: Record<string, number> };
   /** is this question already kept in the distillation set (same hash as saveExample)? ask before paying a teacher */
   trainKnown?(question: string): boolean;
+  /** children (bayi-ai): a child by id, anyone (citizen or child) by id; ctx.agent stays adults only (F2) */
+  child?(id: string | null | undefined): Citizen | undefined;
+  person?(id: string | null | undefined): Citizen | undefined;
+  /** the one id check (F3): citizens, children, departed ids, wallet book owners and the reserved child-id namespace */
+  idTaken?(id: string | null | undefined): boolean;
+  /** add a built child to S.children (no ledger, no flush: the caller's birth does those, in order, F7) */
+  addChild?(a: Citizen): Citizen | null;
+  /** move a child to the citizens in one step and save it in one transaction; the citizen, or null */
+  promoteChild?(id: string): Citizen | null;
   pendingGuest: unknown;
 }
 

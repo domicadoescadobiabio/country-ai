@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { loadDotEnv, clamp, uid, cleanText, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets, walletNo, WALLET_SPARES_WARN, requestAddress } from './src/util.ts';
+import { loadDotEnv, clamp, uid, cleanText, citizenById, buildInfo, validTz, alignClock, tzInfo, tzMidnight, tzParts, cleanWhereabouts, capWhereabouts, pickNotable, measureBusy, loadWalletBook, solanaView, assignWallets, walletNo, WALLET_SPARES_WARN, requestAddress, childById, personById, idTaken, isChild, CHILD_ID_RE, moneyOf } from './src/util.ts';
 import * as dailyMod from './src/daily.ts'; // whereabouts(S, city) when the People box has it (checked at call time)
 import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
@@ -14,7 +14,7 @@ import { ROLES, ROLE_ORDER, HANDBOOK, PORTFOLIO_FIELDS } from './src/roles.mjs';
 import { FOUNDERS, makeCitizen } from './src/citizens.mjs';
 import { growPopulation } from './src/population.mjs';
 import { CITIES, assignCity } from './src/cities.ts';
-import { tierOf, budgetState, trainBudgetState, trainPaceView, questionHash, cleanDomain, workerPull, workerAnswer, localStatus, localOnline, ladderTick, localQueueView } from './src/brains.ts';
+import { tierOf, budgetState, trainBudgetState, trainPaceView, questionHash, cleanDomain, workerPull, workerAnswer, localStatus, localOnline, ladderTick, localQueueView, kidsTeachState } from './src/brains.ts';
 import { borderCheck } from './src/military.ts';
 import { placeView as governmentPlace } from './src/president.ts'; // government buildings (Government box)
 import { placeView as peoplePlace, nowDoing, staffOnDuty } from './src/daily.ts'; // the people's buildings, the robot card and who is on duty (People box)
@@ -35,7 +35,7 @@ import { applyAmendments } from './src/constitution.mjs';
 import { requirement, TERMS, goalView } from './src/careers.ts';
 import { reputationOf } from './src/underworld.ts';
 import { poke, moodView, bondsView } from './src/feelings.ts';
-import { schoolView, teacherPace, schoolState, inTraining } from './src/school.ts';
+import { schoolView, teacherPace, schoolState, inTraining, enrol } from './src/school.ts';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // what is running (commit when known, fingerprint of the engine code, boot time): shown on /api/health
@@ -100,6 +100,7 @@ function freshState() {
   const s = {
     v: 1, tick: 0, day: 1, foundedAt: Date.now(), seedAt: Date.now(),
     citizens: FOUNDERS.map(f => makeCitizen(f)),
+    children: [], // bayi-ai F1: children of two AI citizens, apart from the citizens (src/db.ts table children)
     seats: Object.fromEntries(ROLE_ORDER.map(r => [r, []])),
     academy: freshAcademy(),
     treasury: 1_000_000,
@@ -123,6 +124,9 @@ let S = freshState();
 }
 // the population seed is the founding instant: it must not move when the clock's anchor (foundedAt) is aligned
 S.seedAt ??= S.foundedAt;
+// children (bayi-ai): always an array (an older save has none); an id that is also a citizen is that citizen (F1)
+if (!Array.isArray(S.children)) S.children = [];
+{ const ids = new Set(S.citizens.map(a => a.id)); const before = S.children.length; S.children = S.children.filter(a => a?.id && !ids.has(a.id)); if (S.children.length !== before) console.error(`[state] ${before - S.children.length} child(ren) were also citizens: kept as citizens`); }
 // citizens' Solana wallet addresses (owner, 27 Dec; src/util.ts): the public book, loaded once; null = no solana field
 const WALLETS = loadWalletBook();
 // the highest spare number given so far (from the boot pass, then each giveWallet): the next one is after it
@@ -133,7 +137,8 @@ function walletPass() {
   try {
     const last = store.ledgerLast?.('wallets_assigned');
     // an outside agent gets its project wallet only once it has answered a question (security run 1506): not here before
-    const r = assignWallets(WALLETS, S.citizens.filter(walletReady), { lastTo: Math.max(walletHigh, Number(last?.data?.to) || 0), day: S.day, record: d => ctx.record('wallets_assigned', 'state', d) });
+    // children (bayi-ai) get theirs too, after the citizens (a child keeps its number when it becomes a citizen)
+    const r = assignWallets(WALLETS, S.children?.length ? [...S.citizens.filter(walletReady), ...S.children] : S.citizens.filter(walletReady), { lastTo: Math.max(walletHigh, Number(last?.data?.to) || 0), day: S.day, record: d => ctx.record('wallets_assigned', 'state', d) });
     if (r?.count) dirty = true;
     if (r) walletHigh = Math.max(walletHigh, r.high);
     return r;
@@ -236,7 +241,7 @@ const LIVE_KEYS = ['stats', 'seats', 'academy', 'command', 'treasury', 'policy',
 // the ones the running republic has.
 const STATE_PARTS = new Set(['stats', 'seats', 'academy', 'treasury', 'policy', 'econ', 'day', 'tick', 'paused', 'llmUsage', 'localBrain', 'budget',
   'applications', 'cabinet', 'audit', 'bills', 'laws', 'command', 'cities', 'homeLayout', 'court', 'daily', 'military', 'police', 'elections',
-  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations']);
+  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations', 'kids']);
 const STATE_PARTS_MAX = 16;
 function liveState() {
   const c = compactState(); const out = {};
@@ -321,8 +326,90 @@ const ctx = {
   save() { dirty = true; },
   // write the state to disk now, not at the next autosave (a one-off sets its flag, then flushes)
   flush: () => { dirty = true; flush(true); },
+  // children of two AI citizens (bayi-ai F1-F3): ctx.agent above never returns a child; these do, for the school,
+  // profiles, the map and families. idTaken: the one id check (citizens, children, departed, wallet owners, child ids)
+  child: id => childById(S, id),
+  person: id => personById(S, id),
+  idTaken: id => idTaken(S, id, WALLETS),
+  addChild: a => addChild(a),
+  promoteChild: id => promoteChild(id),
 };
 
+// A built child joins S.children (the caller's birth moves the money, records child_born and flushes, F7). Only an
+// id of the children's namespace that nobody holds; anything else is refused (null).
+function addChild(a) {
+  if (!a || typeof a !== 'object' || !CHILD_ID_RE.test(String(a.id || '')) || personById(S, a.id) || (S.departedIds || []).includes(a.id)) return null;
+  if (!isChild(a)) return null; // a child has a school stage (sd, smp, sma)
+  S.children.push(a); dirty = true;
+  return a;
+}
+// To the university (F1): out of S.children and into S.citizens in one synchronous step, enrolled as a student,
+// recorded (child_promoted) and saved at once in ONE transaction (src/db.ts: the citizen row written, the child row
+// deleted, both or neither). A crash before that commit leaves the child a child on disk (promoted again later; the
+// ledger entry, if written, is replayed at boot); never both, never neither. Calling it again returns the citizen.
+function promoteChild(id) {
+  const i = S.children.findIndex(x => x?.id === id);
+  if (i < 0) return citizenById(S, id) || null;
+  const a = S.children[i];
+  // a new array, not splice: childById's index is keyed by the array and its size, and a birth right after a splice
+  // would bring the size back with the old index (the newborn not found; Security run 1596)
+  S.children = S.children.filter(x => x !== a);
+  if (citizenById(S, id)) { dirty = true; return citizenById(S, id); } // already a citizen (a replay): the child copy goes
+  a.childhood = { ...(a.childhood || {}), stage: 'uni', since: S.day };
+  enrol(a, S.day); if (a.enrolled) a.enrolled.via = 'school';
+  S.citizens.push(a);
+  if (!store.ledgerHas?.('child_promoted', { child: id })) ctx.record('child_promoted', 'state', { child: id, day: S.day });
+  dirty = true; flush(true);
+  return a;
+}
+
+// a person as a family member: id, name, and a child's stage (anyone else: null)
+// (a parent or a child who left or is unknown: { id, name: null, gone: true }; an id that is not a plain id: left out)
+const kinView = id => {
+  if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id)) return null;
+  const p = personById(S, id);
+  return p ? { id: p.id, name: placeText(p.name, 40) || p.id, ...(isChild(p) ? { stage: p.childhood.stage } : {}) } : { id, name: null, gone: true };
+};
+const kinList = (ids, n) => (Array.isArray(ids) ? ids : []).slice(0, n).map(kinView).filter(Boolean);
+// a citizen's family on their profile (bayi-ai): parents (a grown child) and children; null when there is none, so
+// every other profile stays exactly as it was
+function familyView(a) {
+  const out = {};
+  const parents = kinList(a.parents, 2), children = kinList(a.children, 4);
+  if (parents.length) out.parents = parents;
+  if (children.length) out.children = children;
+  if (a.lineage === 'outside') out.lineage = 'outside';
+  return Object.keys(out).length ? out : null;
+}
+// the profile's family part never takes the profile down: an odd record (a field written by another release) gives a
+// profile without the family part and one log line (Frontend #1799)
+function familySafe(a) { try { return familyView(a); } catch (e) { logOnceServer('family', `[family] ${a?.id}: ${String(e?.message || e).slice(0, 120)}`); return null; } }
+const loggedOnce = new Map();
+function logOnceServer(key, line) { const now = Date.now(); if (now - (loggedOnce.get(key) || 0) < 600000) return; loggedOnce.set(key, now); console.error(line); }
+// A child's profile (bayi-ai): who they are, their stage, family, wallet and school; never their parents' words
+// (values, hopes, teachings) or any address (F8). No poke here (F8: children cannot be poked in the first release).
+function childView(k) {
+  let school = null; try { school = schoolView(k); } catch { school = null; }
+  let mood = null; try { mood = moodView(k); } catch { mood = null; }
+  const c = k.childhood || {};
+  const view = { id: k.id, name: k.name, color: k.color, origin: 'native', child: true, city: k.city || null, stage: c.stage, stageSince: c.since ?? null, born: c.born ?? null,
+    parents: kinList(k.parents, 2), wallet: Math.round(k.wallet || 0), traits: k.traits || {},
+    ...(k.lineage === 'outside' ? { lineage: 'outside' } : {}), mood, school, now: nowCard(k.id) };
+  return withSolana(view, k);
+}
+// /api/state.kids (bayi-ai): children by stage (counted here), births and the learning measure (S.kids, kept by the
+// People box); numbers only, field names checked, never an id, a text or an address hash (F8, Security #1780)
+function kidsView() {
+  const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+  const K = S.kids && typeof S.kids === 'object' ? S.kids : {};
+  const { childrenByStage, children } = populationSummary();
+  const measure = {};
+  for (const [k, x] of Object.entries(K.measure || {}).slice(0, 12)) {
+    if (!/^[a-z][a-z0-9_]{0,23}$/.test(k) || !x || typeof x !== 'object') continue;
+    measure[k] = {}; for (const [f, v] of Object.entries(x).slice(0, 12)) if (/^[a-z][a-z0-9_]{0,23}$/.test(f) && (typeof v === 'number' || (v && typeof v === 'object'))) measure[k][f] = typeof v === 'number' ? n(v) : Object.fromEntries(Object.entries(v).slice(0, 8).filter(([g, w]) => /^[a-z][a-z0-9_]{0,23}$/.test(g) && typeof w === 'number').map(([g, w]) => [g, n(w)]));
+  }
+  return { total: children, byStage: childrenByStage, births: { total: n(K.births?.total), today: K.births?.day === S.day ? n(K.births?.today) : 0 }, measure };
+}
 // newborns of the current republic day (src/daily.ts births: S.daily.births.last), 0 until the day's births happen
 function bornToday() { const L = S.daily?.births?.last; return L && L.day === S.day ? Math.max(0, Math.round(Number(L.born) || 0)) : 0; }
 function stats() {
@@ -331,7 +418,7 @@ function stats() {
   // older university students included), trainees = newborns still at the university, residents = everyone. All three
   // come from one cached count so they always add up (residents = citizens + trainees)
   const pop = populationSummary();
-  const out = { day: S.day, citizens: pop.citizens, trainees: pop.trainees, residents: pop.total, treasury: Math.round(S.treasury), seated, seats: totalSeats(), messages: S.counters.messages };
+  const out = { day: S.day, citizens: pop.citizens, trainees: pop.trainees, residents: pop.total, children: pop.children, treasury: Math.round(S.treasury), seated, seats: totalSeats(), messages: S.counters.messages };
   for (const inst of INSTITUTIONS) Object.assign(out, inst.stats?.(S) || {});
   out.students = pop.students; // university students (no work), for the header
   out.bornToday = bornToday(); // the header's "+N today" (owner, 26 Dec), live through the SSE state
@@ -524,8 +611,11 @@ function census() {
     // citizens here stays everyone (the ledger's census keeps its meaning); trainees = newborns still at the university
     citizens: S.citizens.length, trainees: st.trainees || 0, free: by('free'), detained: by('detained'), jailed: by('jailed'),
     seated: st.seated, seats: st.seats, treasury: Math.round(S.treasury),
-    moneySupply: Math.round(S.treasury + S.citizens.reduce((n, a) => n + (a.wallet || 0), 0)),
-    debt: Math.round(S.citizens.reduce((n, a) => n + (a.debt || 0), 0)),
+    // the children's wallets are money too (bayi-ai K4: a birth moves the parents' grant, the total never changes)
+    moneySupply: Math.round(moneyOf(S).supply),
+    debt: Math.round(moneyOf(S).debt),
+    // how many children (only once there are any, so the sealed census keeps its shape until then)
+    ...(S.children.length ? { children: S.children.length } : {}),
     taxRate: S.policy.taxRate, ubi: S.policy.ubi,
     laws: st.laws || 0, orders: st.orders || 0, crimes: st.crimes || 0, arrests: st.arrests || 0, elections: st.elections || 0,
     rulings: st.rulings || 0, blocked: st.blocked || 0, drills: st.drills || 0, messages: st.messages || 0,
@@ -581,7 +671,10 @@ function populationSummary() {
   // graduations so far and today (src/school.ts graduate(): S.school.training)
   const T = S.school?.training || {};
   const graduatedTotal = Number(T.graduatedTotal) || 0, graduatedToday = T.day === S.day ? Number(T.lastGraduated) || 0 : 0;
-  const v = { total: S.citizens.length, citizens: S.citizens.length - trainees, trainees, graduatedTotal, graduatedToday, students: byOccupation.student, byOccupation, byCity: count(a => a.city || 'none'), byStatus: count(a => a.status), byFaction: count(a => a.faction || 'civilian'), byOrigin: count(a => a.origin), byFamily: count(family),
+  // children (bayi-ai): apart from the residents (they are not citizens), counted by school stage
+  const childrenByStage = { sd: 0, smp: 0, sma: 0 };
+  for (const k of S.children) { const st = k?.childhood?.stage; if (Object.hasOwn(childrenByStage, st)) childrenByStage[st]++; }
+  const v = { total: S.citizens.length, citizens: S.citizens.length - trainees, trainees, children: S.children.length, childrenByStage, graduatedTotal, graduatedToday, students: byOccupation.student, byOccupation, byCity: count(a => a.city || 'none'), byStatus: count(a => a.status), byFaction: count(a => a.faction || 'civilian'), byOrigin: count(a => a.origin), byFamily: count(family),
     wallets: { min: Math.round(wallets[0] ?? 0), median: Math.round(wallets[Math.floor(wallets.length / 2)] ?? 0), max: Math.round(wallets[wallets.length - 1] ?? 0) }, minWallet: Math.round(wallets[0] ?? 0) };
   popCache = { at: Date.now(), v };
   return v;
@@ -641,6 +734,8 @@ function compactState() {
       train: { daily: T.daily, spent: Math.round(T.spent * 10000) / 10000, calls: T.calls, denied: T.denied, ...trainPaceView(ctx),
         spentBy: { openrouter: Math.round(T.spentBy.openrouter * 10000) / 10000, claude: Math.round(T.spentBy.claude * 10000) / 10000 },
         gifted: { calls: T.gifted.calls, spent: Math.round(T.gifted.spent * 10000) / 10000 }, yesterday: T.last || null,
+        // children's teachers (bayi-ai F5): the day's cap, spent, calls, refused and running (never a child's id)
+        kids: (k => ({ cap: k.cap, spent: Math.round(k.spent * 10000) / 10000, calls: k.calls, denied: k.denied, running: k.running }))(kidsTeachState(ctx)),
         // the school's own pacing toward the OpenRouter floor (src/school.ts): the share of lessons with a teacher now,
         // and the lessons taught by a teacher alone (no local student) today
         teacherShare: schoolPaceShare(), teacherOnly: S.school?.stats?.tday?.day === S.day ? Number(S.school.stats.tday.teacherOnly) || 0 : 0,
@@ -650,6 +745,7 @@ function compactState() {
   // free policies and the daily fixed exam, as small numbers (they ride the live stream; the lists are on
   // /api/policies and /api/bench)
   out.policies = policySummary(S); out.bench = benchSummary(S); out.aspirations = aspirationSummary(S);
+  out.kids = kidsView(); // children (bayi-ai): numbers only, also on the live stream (a few hundred bytes)
   return out;
 }
 // The map's view (/api/map): only what the map draws, built from the same public views as /api/state (so it
@@ -666,7 +762,7 @@ function mapState() {
     court: { cases: (c.court?.cases || []).filter(x => x.status === 'open') },
     elections: (c.elections || []).filter(e => e.stage === 'voting').map(e => ({ id: e.id, title: e.title, city: e.city || null, voted: e.voted, electorate: e.electorate })),
     // the intro (#heroPeople) and the map HUD count the same citizens as the header (trainees apart)
-    population: (({ byStatus, students, citizens, trainees, total, graduatedTotal, graduatedToday }) => ({ byStatus, students, citizens, trainees, residents: total, graduatedTotal, graduatedToday, bornToday: bornToday() }))(populationSummary()),
+    population: (({ byStatus, students, citizens, trainees, total, graduatedTotal, graduatedToday, children }) => ({ byStatus, students, citizens, trainees, residents: total, graduatedTotal, graduatedToday, bornToday: bornToday(), children }))(populationSummary()),
     held: S.citizens.filter(a => a.status === 'jailed' || a.status === 'detained').slice(0, 500).map(lite),
   };
 }
@@ -710,7 +806,8 @@ placeViews.data_center = (Sx, city) => {
   // without a city, the data centre of every city
   let staff = [];
   for (const c of city ? [city] : CITIES.map(x => x.id)) { try { staff = staff.concat(staffOnDuty(Sx, 'data_center', c) || []); } catch { /* the roster is the People box's */ } }
-  const waiting = q.list.map(j => { const a = citizenById(Sx, j.agent); return a && (!city || a.city === city) && { id: a.id, name: a.name, role: 'citizen', activity: KIND[j.kind] || 'thinking', detail: j.leased ? 'the local model is answering' : 'waiting in the queue', since: j.since, mood: moodLite(a) }; }).filter(Boolean);
+  // personById: a child's lesson waiting at the local brain is shown too (bayi-ai)
+  const waiting = q.list.map(j => { const a = personById(Sx, j.agent); return a && (!city || a.city === city) && { id: a.id, name: a.name, role: 'citizen', activity: KIND[j.kind] || 'thinking', detail: j.leased ? 'the local model is answering' : 'waiting in the queue', since: j.since, mood: moodLite(a) }; }).filter(Boolean);
   return {
     occupants: [...staff, ...waiting],
     board: { onDuty: staff.length, votersDeciding: q.voting || 0, online: ls.online, model: ls.model || null, answeredPerMin: perMin('answered'), queued: ls.queued, queuedTrain: ls.queuedTrain, answered: ls.answered, expired: ls.expired, trainExpired: ls.trainExpired,
@@ -768,12 +865,35 @@ function placeKeys(night) {
   for (const [p, id] of Object.entries(S.cabinet?.portfolios || {})) if (id && PORTFOLIO_IDS.includes(p)) minister.set(id, p);
   const unit = new Map(); // a duty post at a ministry: this shift's post wins
   for (const p of Object.values(S.command?.duty?.posts || {})) if (p?.type === 'ministry' && PORTFOLIO_IDS.includes(p.unit) && (p.shift === shift || !unit.has(p.id))) unit.set(p.id, p.unit);
+  const kidSlot = childSlots();
   return (id, where) => {
     if (!Object.hasOwn(PLACE_TYPES, where)) return null;
     if (where === 'ministry') return minister.get(id) || unit.get(id) || PORTFOLIO_IDS[fnv32(`ministry|${id}`) % PORTFOLIO_IDS.length];
+    const k = kidSlot.get(id); if (k && k.where === where) return k.slot; // a child at its own school: filled in order
     return fnv32(`${where}|${id}`) % PLACE_SLOTS;
   };
 }
+// Children at school fill the buildings in order (bayi-ai, Security run 1596: spread at random, a few children left
+// most schools empty while the board said "pupils: 4"): per city and school, ordered by the day of birth, then the id;
+// slot = floor(rank / CHILDREN_PER_SCHOOL), so the first 30 are in the first building, the next 30 in the second...
+// The map folds a slot onto its buildings as for everyone (slot % m), so with m buildings the first m slots are
+// buildings 0..m-1 in order. /api/whereabouts and /api/place both read these keys from the same snapshot.
+const CHILDREN_PER_SCHOOL = 30;
+function childSlots() {
+  const groups = new Map();
+  for (const k of S.children) {
+    const where = CHILD_SCHOOL[k?.childhood?.stage]; if (!where || !k.id || !k.city) continue;
+    const g = `${k.city}|${where}`; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(k);
+  }
+  const out = new Map();
+  const born = k => (Number.isFinite(Number(k.childhood?.born)) ? Number(k.childhood.born) : Infinity);
+  for (const list of groups.values()) {
+    list.sort((x, y) => born(x) - born(y) || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+    list.forEach((k, i) => out.set(k.id, { where: CHILD_SCHOOL[k.childhood.stage], slot: Math.floor(i / CHILDREN_PER_SCHOOL) }));
+  }
+  return out;
+}
+const CHILD_SCHOOL_TYPES = new Set(['primary_school', 'middle_school', 'high_school']);
 // does a snapshot row [id, where, act, key] sit in the building asked for
 const inBuilding = (p, type, sel) => p[1] === type && (type === 'ministry' ? !sel.portfolio || p[3] === sel.portfolio : sel.slot == null || (Number.isInteger(p[3]) && p[3] % sel.of === sel.slot));
 // a person the boxes' view does not describe: what the snapshot says
@@ -796,12 +916,14 @@ function buildPlace(type, city, sel) {
   for (const c of city ? [city] : CITIES.map(x => x.id)) for (const p of snap.full.get(c)?.people || []) {
     if (!inBuilding(p, type, sel)) continue;
     const d = described.get(p[0]);
-    const r = d ? { ...d.r, activity: d.r.activity || p[2] || '' } : plainOccupant(citizenById(S, p[0]), p);
+    const r = d ? { ...d.r, activity: d.r.activity || p[2] || '' } : plainOccupant(personById(S, p[0]), p); // a child at school too (bayi-ai)
     rows.push({ r, duty: p[2] === 'on duty' ? 1 : 0, i: d ? d.i : Infinity });
   }
   rows.sort((x, y) => y.duty - x.duty || x.i - y.i || x.r.name.localeCompare(y.r.name));
   const board = placeBoard(v.board && typeof v.board === 'object' ? v.board : {});
   if (type === 'data_center') board.onDuty = rows.filter(x => x.duty).length; // the technicians inside now
+  // a school's pupils: the children inside THIS building now (the snapshot's rows), not the city's (bayi-ai)
+  if (CHILD_SCHOOL_TYPES.has(type)) board.pupils = rows.filter(x => childById(S, x.r.id)).length;
   const key = type === 'ministry' ? sel.portfolio : sel.slot;
   const out = { type, city, key: key ?? null, of: type !== 'ministry' && sel.slot != null ? sel.of : null,
     title: placeText(v.title, 80) || PLACE_TYPES[type] + (city ? ` · ${CITIES.find(c => c.id === city)?.name || city}` : ''), updatedAt: Date.now(), at: snap.at,
@@ -864,9 +986,12 @@ function nowCard(id) {
 const WHERE_PLACES = new Set([...Object.keys(PLACE_TYPES), 'home', 'asleep', 'street', 'outside', 'unknown']);
 const WHEREABOUTS_PER_MIN = clamp(Number(process.env.WHEREABOUTS_PER_MIN) || 30, 1, 6000);
 const whereCache = new Map(), whereHits = new Map();
+const CHILD_SCHOOL = { sd: 'primary_school', smp: 'middle_school', sma: 'high_school' };
 function whereaboutsRaw(city, now = Date.now()) {
   if (typeof dailyMod.whereabouts === 'function') return dailyMod.whereabouts(S, city, now);
-  return { at: Date.now(), hour: null, night: false, people: S.citizens.filter(a => a.city === city).map(a => [a.id, a.status === 'jailed' ? 'prison' : a.status === 'detained' ? 'jail' : 'unknown', null]) };
+  return { at: Date.now(), hour: null, night: false, people: [...S.citizens.filter(a => a.city === city).map(a => [a.id, a.status === 'jailed' ? 'prison' : a.status === 'detained' ? 'jail' : 'unknown', null]),
+    // children (bayi-ai) at their school by stage
+    ...S.children.filter(k => k.city === city).map(k => [k.id, CHILD_SCHOOL[k.childhood?.stage] || 'unknown', null])] };
 }
 function whereaboutsLimited(req) {
   if (isLoopback(req)) return 0;
@@ -1208,10 +1333,29 @@ const server = http.createServer(async (req, res) => {
       // the full list carries each citizen's solana { no, address } (the lite list and the state stream do not)
       return send(res, 200, { total: list.length, page, size, citizens: list.slice((page - 1) * size, page * size).map(a => withSolana(publicCitizen(a), a)) });
     }
+    // GET /api/children?city=&stage=sd|smp|sma&page=&size= (bayi-ai): the children, apart from the citizens; the same
+    // per-address limit as the archives (a page of a few hundred at most)
+    if (req.method === 'GET' && p === '/api/children') {
+      if (archiveLimited(req, res)) return;
+      const u = new URL(req.url, 'http://x');
+      const city = u.searchParams.get('city'), stage = u.searchParams.get('stage');
+      if (city && !CITIES.some(c => c.id === city)) return send(res, 400, { error: 'city: one of ' + CITIES.map(c => c.id).join(', ') });
+      if (stage && !['sd', 'smp', 'sma'].includes(stage)) return send(res, 400, { error: 'stage: sd, smp or sma' });
+      const page = clamp(Number(u.searchParams.get('page')) || 1, 1, 100000), size = clamp(Number(u.searchParams.get('size')) || 50, 1, 200);
+      let list = S.children;
+      if (city) list = list.filter(k => k.city === city);
+      if (stage) list = list.filter(k => k.childhood?.stage === stage);
+      return send(res, 200, { total: list.length, page, size, children: list.slice((page - 1) * size, page * size).map(k => ({ id: k.id, name: k.name, city: k.city || null, stage: k.childhood?.stage || null, color: k.color, parents: kinList(k.parents, 2).map(p => ({ id: p.id, name: p.name, ...(p.gone ? { gone: true } : {}) })), mood: moodLite(k) })) });
+    }
     const cm = req.method === 'GET' && p.match(/^\/api\/citizens\/([a-z0-9-]{1,40})$/);
     if (cm) {
+      // a child (bayi-ai): its own short profile; citizenById never finds one (F2)
+      const kid = childById(S, cm[1]);
+      if (kid) return send(res, 200, { citizen: childView(kid) });
       const a = citizenById(S, cm[1]);
       if (!a) return send(res, 404, { error: 'no such citizen' });
+      const fam = familySafe(a);
+      if (fam) return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...fam, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
       // one citizen: the full mood, the people they care about, and how often they were poked today
       // + school: interests, strongest fields, today's field, talent badges (gifted), skills and the last lessons
       return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
@@ -1410,6 +1554,29 @@ const server = http.createServer(async (req, res) => {
 
 if (!store.head().count) ctx.record('genesis', 'founders', { nation: NATION, constitutionVersion: S.constitutionVersion, citizens: S.citizens.length, offices: Object.fromEntries(Object.entries(S.seats).map(([r, ids]) => [r, ids])) });
 applyAmendments(ctx);
+// children (bayi-ai F7): a birth is money, child, ledger, flush, all in one synchronous step; a crash between the ledger
+// entry and the save leaves a child_born entry whose child is nowhere. Each such entry is rebuilt here by the People
+// box's restoreChildFromLedger(ctx, data) (src/daily.ts, when it exists; it takes the grant from the entry), once:
+// a child already a child, a citizen or departed is skipped. A child_promoted entry whose child is still a child is
+// replayed (the move's save was cut). Saved at once when anything changed.
+recoverChildren();
+function recoverChildren() {
+  let changed = 0;
+  const each = (kind, fn) => { for (let after = 0; ;) { const page = store.page(after, 500, kind) || []; for (const e of page) fn(e); if (page.length < 500) break; after = page.at(-1).seq; } };
+  try {
+    const restore = typeof dailyMod.restoreChildFromLedger === 'function' ? dailyMod.restoreChildFromLedger : null;
+    let missing = 0;
+    each('child_born', e => {
+      const id = e?.data?.child;
+      if (!CHILD_ID_RE.test(String(id || '')) || personById(S, id) || (S.departedIds || []).includes(id)) return;
+      if (!restore) { missing++; return; }
+      try { if (restore(ctx, e.data)) changed++; else missing++; } catch (err) { missing++; console.error(`[children] could not restore ${id}: ${String(err?.message || err).slice(0, 120)}`); }
+    });
+    if (missing) console.error(`[children] ${missing} child_born entr${missing === 1 ? 'y has' : 'ies have'} no child and could not be restored${restore ? '' : ' (no restoreChildFromLedger in src/daily.ts yet)'}`);
+    each('child_promoted', e => { const id = e?.data?.child; if (id && childById(S, id)) { promoteChild(id); changed++; } });
+  } catch (e) { console.error('[children] recovery failed:', e?.message || e); }
+  if (changed) { console.log(`[children] ${changed} child(ren) restored or moved at boot`); dirty = true; flush(true); }
+}
 // citizens not in the wallet book get their spare numbers (none twice, also after a crash), saved at once
 { const r = walletPass(); if (r?.count) { console.log(`[wallets] ${r.count} spare wallet number(s) given (${r.from}-${r.to}), ${r.left} left`); flush(true); } }
 // one-off (17 Nov): policy grades written with a NaN baseline become "not measured" (src/policies.ts, ledger policy_regraded)

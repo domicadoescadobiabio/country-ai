@@ -163,6 +163,10 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     hotDel: db.prepare('DELETE FROM citizen_hot WHERE id = ?'),
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
     citCount: db.prepare('SELECT COUNT(*) AS n FROM citizens'),
+    // children (bayi-ai F1): their own table, written whole when changed
+    kidAll: db.prepare('SELECT json FROM children ORDER BY pos'),
+    kidPut: db.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
+    kidDel: db.prepare('DELETE FROM children WHERE id = ?'),
     ballotsPut: db.prepare('INSERT OR REPLACE INTO election_ballots (election, digest, json) VALUES (?, ?, ?)'),
     ballotsGet: db.prepare('SELECT json FROM election_ballots WHERE election = ?'),
     ballotsRec: db.prepare('SELECT digest, json FROM election_ballots WHERE election = ?'),
@@ -201,6 +205,9 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   let sizesLogged: unknown = Symbol('boot'); // the day whose sizes were last logged
   let lastSave: { ms: number; citizens: number; checked: number; written: number; hot: number; full: boolean; at: number } | null = null;
   const writtenHot = new Map<string, string>(); // the same fingerprint for each citizen's small, often-changing row
+  // children's rows, a fingerprint map of their own (F1): a child moved to the citizens is new there (always written)
+  // and gone here (deleted) in the same transaction, never "unchanged" because its JSON is the same
+  const writtenKids = new Map<string, string>();
   let citCursor = 0; // where the next routine save's share of citizens starts
   let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
@@ -237,6 +244,21 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           s.citizens.push(a);
         }
       }
+      // children (bayi-ai F1): their own table. An id that is also a citizen (a move whose save was cut, or a hand
+      // edit) is that citizen: the child row is left out now and deleted by the next save (one log line)
+      s.children = [];
+      {
+        const citIds = new Set((s.citizens || []).map(a => a?.id));
+        let both = 0;
+        for (const r of q.kidAll.iterate()) {
+          let a; try { a = JSON.parse(r.json); } catch { console.error('[state] a child row could not be read; left out'); continue; }
+          if (!a?.id) continue;
+          writtenKids.set(a.id, citHash(r.json));
+          if (citIds.has(a.id)) { both++; continue; }
+          s.children.push(a);
+        }
+        if (both) console.error(`[state] ${both} id(s) were both a child and a citizen: kept as citizens, the child row(s) are removed at the next save`);
+      }
       return s;
     }
     // one-time migration from the old JSON file
@@ -254,7 +276,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     saveState(S, opts: { full?: boolean } = {}) {
       try {
         const t0 = performance.now();
-        const { citizens = [], ...rest } = S || {};
+        const { citizens = [], children = [], ...rest } = S || {};
         const { small, big, failed, sizes } = stateParts(rest);
         const now = Date.now();
         const changed: [string, string][] = [], seen = new Set<string>();
@@ -314,7 +336,24 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
           }
           const gone = [...written.keys()].filter(id => !seen.has(id));
           for (const id of gone) { q.citDel.run(id); q.hotDel.run(id); }
+          // children (bayi-ai F1): every one checked on every save (hundreds at most), in this same transaction. A child
+          // also among the citizens (moved, promoteChild) is a citizen: its child row is deleted here, so a move is one
+          // commit: the citizen row written above, the child row deleted below, both or neither
+          const kidChanged: [string, string][] = [], kidSeen = new Set<string>();
+          const klist = Array.isArray(children) ? children : [];
+          for (let pos = 0; pos < klist.length; pos++) {
+            const a = klist[pos];
+            if (!a?.id || seen.has(a.id) || kidSeen.has(a.id)) continue;
+            let j: string; try { j = JSON.stringify(a); } catch (e) { logOnce(`kid:${a.id}`, `[state] child ${a.id} could not be saved: ${(e as Error)?.message || e}`, 600000); kidSeen.add(a.id); continue; }
+            kidSeen.add(a.id);
+            const h = citHash(j);
+            if (writtenKids.get(a.id) !== h) { q.kidPut.run(a.id, pos, j); kidChanged.push([a.id, h]); }
+          }
+          const kidGone = [...writtenKids.keys()].filter(id => !kidSeen.has(id));
+          for (const id of kidGone) q.kidDel.run(id);
           db.exec('COMMIT');
+          for (const [id, h] of kidChanged) writtenKids.set(id, h);
+          for (const id of kidGone) writtenKids.delete(id);
           for (const [k, h] of partNow) partHash.set(k, h);
           for (const k of partGone) partHash.delete(k);
           for (const [id, h] of changed) written.set(id, h);
@@ -336,7 +375,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       }
     },
     // the largest top-level keys of the state (JSON chars), for the boot log and tests
-    stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
+    stateSizes(S) { const { citizens, children, ...rest } = S || {}; return stateParts(rest).sizes; },
     // the last successful save: how long it took, citizens held, citizen rows written
     saveStats: () => (lastSave ? { ...lastSave, fullSaves } : null),
     // anonymised ballots of finished elections (thousands per election) live here, not in the snapshot
@@ -430,7 +469,7 @@ function jsonStore(file: string) {
       try { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ ...S, __ledger: ledger })); fs.renameSync(tmp, file); return true; }
       catch (e) { logOnce('save', `[state] save failed, the last save is kept: ${(e as Error)?.message || e}`, 60000); return false; }
     },
-    stateSizes(S) { const { citizens, ...rest } = S || {}; return stateParts(rest).sizes; },
+    stateSizes(S) { const { citizens, children, ...rest } = S || {}; return stateParts(rest).sizes; },
     saveStats: () => null,
     append(e) {
       const row = { seq: head.seq + 1, ts: Date.now(), day: e.day ?? 0, kind: String(e.kind), actor: String(e.actor || 'state'), data: JSON.parse(canon(e.data ?? {})) };

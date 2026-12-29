@@ -309,6 +309,54 @@ try {
   const g1 = await teach(cg, { ...lesson, gifted: true }), g2 = await teach(cg, { ...lesson, purpose: 'gifted:math' }), g3 = await teach(cg, lesson);
   const Tg = trainBudgetState(cg);
   check('teach: gifted citizens (gifted: true or purpose gifted...) get the OpenRouter teacher, counted in budget.train.gifted', g1?.teacher === 'openrouter' && g1.gifted && g2?.teacher === 'openrouter' && g3?.teacher === 'claude' && Tg.gifted.calls === 2 && Tg.gifted.spent > 0, JSON.stringify({ g1: g1?.teacher, g2: g2?.teacher, g3: g3?.teacher, gifted: Tg.gifted }));
+  // children of two AI citizens (bayi-ai F5, F10): a child's teacher (purpose kid:<field>) has its own caps, in all
+  // (KIDS_TEACH_USD_PER_DAY) and per child (3 calls a day), the calls still running counted; Claude's answers for a
+  // child never enter the dataset. A provider we hold open shows the running calls
+  {
+    const { kidsTeachState, KIDS_TEACH_CALLS_PER_CHILD } = await import('../src/brains.ts');
+    const held = []; let asked = 0;
+    const llmK = { enabled: true, hasOR: true, hasClaude: false, orPaused: () => false, askDetailed: () => { asked++; return new Promise(res => held.push(res)); } };
+    const kctx = (cfg = {}) => ({ S: { day: 1, foundedAt: Date.now() - 3600000 }, cfg: { dayMs: 86400000, dailyBudgetUsd: 1000, trainBudgetUsd: 1000, trainOrMinUsd: 0, trainMix: 'openrouter:100', trainPerMin: 1e6, ...cfg }, llm: llmK });
+    const kid = id => ({ id, name: id, origin: 'native', childhood: { stage: 'sd', since: 1, born: 1 } });
+    const kl = { system: 'Teach a child.', user: 'Why is the sky blue?', purpose: 'kid:physics' };
+    // per child: 5 lessons asked together for one child -> 3 calls start, 2 refused at once; another child still gets one
+    const pc = kctx({ kidsTeachUsd: 1000 });
+    const five = [1, 2, 3, 4, 5].map(() => teach(pc, { ...kl, student: kid('child-aaaaaaaaaaaaaaaaaaaa') }));
+    await new Promise(r => setTimeout(r, 10));
+    const startedOne = asked, other = teach(pc, { ...kl, student: kid('child-bbbbbbbbbbbbbbbbbbbb') });
+    await new Promise(r => setTimeout(r, 10));
+    const startedTwo = asked;
+    while (held.length) held.shift()({ text: 'Light scatters.', via: 'openrouter:test', cost: 0.001 });
+    const outFive = await Promise.all(five); await other;
+    const later = await teach(pc, { ...kl, student: kid('child-aaaaaaaaaaaaaaaaaaaa') });
+    const Kp = kidsTeachState(pc);
+    check(`children's teachers: at most ${KIDS_TEACH_CALLS_PER_CHILD} calls a day per child, the running ones counted (5 asked together: 3 sent, 2 refused; a 4th later refused); another child is not held back`,
+      startedOne === 3 && startedTwo === 4 && outFive.filter(Boolean).length === 3 && later === null && Kp.byChild['child-aaaaaaaaaaaaaaaaaaaa'] === 3 && Kp.byChild['child-bbbbbbbbbbbbbbbbbbbb'] === 1 && Kp.calls === 4 && Kp.denied === 3,
+      JSON.stringify({ startedOne, startedTwo, done: outFive.map(Boolean), later, K: { calls: Kp.calls, denied: Kp.denied, byChild: Kp.byChild } }));
+    // in all: a cap of 2.5 lessons' estimated cost -> 2 calls run at once for 10 children, the others refused; once
+    // they are paid the next one is refused too (spent + its estimate > cap); cap 0 = no paid teacher for children
+    asked = 0;
+    const est = kidsTeachState(pc).est;
+    const tc = kctx({ kidsTeachUsd: est * 2.5 });
+    const ten = Array.from({ length: 10 }, (_, i) => teach(tc, { ...kl, student: kid(`child-${String(i).padStart(20, 'c')}`) }));
+    await new Promise(r => setTimeout(r, 10));
+    const runningAtOnce = asked, runningSeen = kidsTeachState(tc).running;
+    while (held.length) held.shift()({ text: 'ok', via: 'openrouter:test', cost: est });
+    const outTen = await Promise.all(ten);
+    const after = await teach(tc, { ...kl, student: kid('child-dddddddddddddddddddd') });
+    const Kt = kidsTeachState(tc);
+    const zero = kctx({ kidsTeachUsd: 0 }); const before0 = asked; const z = await teach(zero, { ...kl, student: kid('child-eeeeeeeeeeeeeeeeeeee') });
+    const noStudent = await teach(pc, { ...kl, student: null });
+    check('children\'s teachers: the day\'s cap in dollars counts the calls still running (10 children asked together with room for 2.5 lessons: 2 sent, 8 refused; then the next refused); cap 0 = none; a kid: lesson without its child is refused',
+      runningAtOnce === 2 && runningSeen === 2 && outTen.filter(Boolean).length === 2 && after === null && Kt.spent <= est * 2.5 + 1e-12 && z === null && asked === before0 && noStudent === null,
+      JSON.stringify({ est, runningAtOnce, runningSeen, sent: outTen.filter(Boolean).length, after, spent: Kt.spent, cap: Kt.cap, zero: z, asked }));
+    // F10: a lesson for a child answered by Claude is never a dataset example; the same lesson by OpenRouter (key matched) is
+    const kept = []; const dctx = { S: { day: 1, foundedAt: Date.now() }, cfg: {}, trainExample: e => { kept.push(e); return kept.length; } };
+    const fromClaude = saveExample(dctx, { question: 'Kid question one? A) x B) y', teacher: 'B) y', teacherEngine: 'claude:claude-sonnet-5-5', purpose: 'kid:math', answerKey: 'B' });
+    const fromOR = saveExample(dctx, { question: 'Kid question two? A) x B) y', teacher: 'B) y', teacherEngine: 'openrouter:x', purpose: 'kid:math', answerKey: 'B' });
+    check('saveExample: a child\'s lesson (purpose kid:*) answered by Claude is refused (bayi-ai F10); the same from OpenRouter with the key matched is kept',
+      fromClaude === false && fromOR === true && kept.length === 1 && kept[0].purpose === 'kid:math', JSON.stringify({ fromClaude, fromOR, kept: kept.map(e => e.teacherKind) }));
+  }
   // TRAIN_PER_MIN: teachers share LLM_PER_MIN with the government (the school's catching up included), so every teacher
   // call stops at the teachers' own per-minute cap; by default a quarter of LLM_PER_MIN, none without it
   const pp = () => tctx({ trainMix: 'openrouter:90,claude:10', trainBudgetUsd: 20, trainOrMinUsd: 15 }, half);
@@ -535,6 +583,20 @@ try {
     check('a hosted outside agent whose key fails thinks offline: no fallback to the founders\' paid API', rH.text == null && /^offline/.test(rH.engine) && calls === 0, JSON.stringify({ rH, calls }));
     const lessonOut = await teach(octx, { system: 'Teach.', user: 'Question: 2+2?', student: imm });
     check('teach: no paid teacher for a lesson of an outside agent (student: an immigrant) ', lessonOut === null && calls === 0, JSON.stringify({ lessonOut, calls }));
+    // a child (bayi-ai): never a paid model through think(), whatever is asked (paid: true, a vote, a leader's kind):
+    // the local brain when it is online (a job, pending), else offline; and never a behaviour example
+    {
+      const kidA = { id: 'child-ffffffffffffffffffff', name: 'Kiddo', origin: 'native', office: null, model: 'z/x', status: 'free', childhood: { stage: 'smp', since: 1, born: 1 } };
+      calls = 0;
+      const onLocal = await think(octx, kidA, 'q-kid-1', { system: 's', user: 'What do you want to learn?', kind: 'question', paid: true });
+      const onLife = await think(octx, kidA, 'q-kid-2', { system: 's', user: 'Your day?', kind: 'life', distill: 'life' });
+      const jobs = workerPull(16).filter(j => j.id.startsWith('q-kid-')).map(j => j.id);
+      _setLocalOffline();
+      const offline = await think(octx, kidA, 'q-kid-3', { system: 's', user: 'Decide.', kind: 'decision', paid: true, claudeModel: 'claude-opus-5-5' });
+      check('a child never gets a paid model through think(): the local brain when online (queued, pending), offline when not; no paid call at all',
+        onLocal.pending === true && onLife.pending === true && jobs.length === 2 && offline.text == null && /^offline/.test(offline.engine) && calls === 0, JSON.stringify({ onLocal, onLife, jobs, offline, calls }));
+      workerPull(0);
+    }
 
     // owner, 27 Dec: a hosted agent's BACKUP brain. The providers are stubbed (global fetch, by the bearer key): no network
     const { initVault, vaultReady, sealKey, publicBrain, MAIN_RETRY_MS, PROVIDERS, hostedStatus, _resetHosted, HOSTED_WAIT_MS } = await import('../src/brains.ts');
@@ -641,6 +703,20 @@ try {
       await new Promise(res => setTimeout(res, 20)); _resetHosted();
     } finally { globalThis.fetch = realFetch; Date.now = realNow2; if (!hadVault) initVault(''); }
   }
+  // ballot privacy at the source (Security #1615): who waits at the local brain is listed only for a job that is not a
+  // ballot; a ballot or a reasoned judgement alone never lists its citizen, it is only counted (voting). A voter with a
+  // daily-life job waiting too is listed for that job (kind life), never for the ballot
+  {
+    _resetLocal(); workerPull(0);
+    const { localQueueView } = await import('../src/brains.ts');
+    await think(qctx, cit('bv1'), 'vote:9:bv1', { system: 's', user: 'Impeach? yes or no', kind: 'vote' });
+    await think(qctx, cit('bv2'), 'vote:9:bv2', { system: 's', user: 'Impeach? yes or no', kind: 'vote' });
+    await think(qctx, cit('bv2'), 'q-bv2-life', { system: 's', user: 'Your day?', kind: 'life', paid: false });
+    await think(qctx, cit('bv3'), 'q-bv3-judge', { system: 's', user: 'Guilty?', kind: 'decision', reason: true });
+    const v = localQueueView(60);
+    check('ballot privacy at the source: a ballot or a reasoned judgement alone never lists its citizen (only counted in voting); a voter with another job waiting is listed for that job only (kind life)',
+      v.voting === 3 && v.list.map(x => x.agent).join() === 'bv2' && v.list[0].kind === 'life' && !v.list.some(x => x.kind === 'vote'), JSON.stringify(v));
+  }
   _resetLocal(); workerPull(0); // the cap test starts from an empty queue
 
   const trainRes = []; for (let i = 0; i < 125; i++) trainRes.push(await think(qctx, cit('t' + i), `q-cap-${i}`, { system: 's', user: 'u', kind: 'train' }));
@@ -717,7 +793,7 @@ try {
   check('pacing: 12 lessons started at once stay within the hour\'s allowance (running calls are reserved)', won <= 2 && spentB <= 0.001 + 1e-9, JSON.stringify({ won, spentB, view: trainPaceView(pb) }));
   check('/api/state.localBrain.runner is published (null without a runner)', s.localBrain && 'runner' in s.localBrain && s.localBrain.runner === null, JSON.stringify(s.localBrain));
   check('no server errors', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 300));
-} catch (e) { fail++; console.log('  FAIL crashed', e); }
+} catch (e) { fail++; console.log('  FAIL crashed', e); if (stderr) console.log(`  server stderr (last 1500 chars): ${stderr.slice(-1500)}`); }
 finally {
   child.kill(); mock.close();
   if (child.exitCode === null) await new Promise(r => { child.once('exit', r); setTimeout(r, 3000); });

@@ -15,7 +15,8 @@
 import { cleanText } from './util.ts';
 import { borderCheck } from './military.ts';
 import { CITIES } from './cities.ts';
-import { ROLES } from './roles.mjs';
+import { ROLES, inTraining } from './roles.mjs'; // (from the leaf: no import cycle)
+import { isChild } from './util.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 // (module-level code uses no imported binding: see the import-cycle note in src/policies.ts)
@@ -46,10 +47,16 @@ function voiceOf(a: any, day: number) {
   return a.voice;
 }
 
-// how many supporters an aspiration needs: a city's share of its citizens, or the nation's (and from 2 cities)
+// Who may voice or back an aspiration (owner, 29 Dec: like the vote and the petition, from the day of graduation): a
+// free citizen who is not still in training (a newborn at the university), and never a child. Supports given before
+// the rule stay.
+export const mayVoice = (a: any) => !!a && a.status === 'free' && !inTraining(a) && !isChild(a);
+// how many supporters an aspiration needs: a city's share of the citizens who may back it, or the nation's (and from 2
+// cities); those still in training do not raise the bar they cannot help to reach (as the petition, Art. 20)
+const counts = (a: Citizen) => !inTraining(a) && !isChild(a);
 export function threshold(S: State, x: { scope: string; city?: string | null }) {
-  if (x.scope === 'city') { const n = (S.citizens || []).filter((a: Citizen) => a.city === x.city).length; return Math.max(ASPIRATION_LIMITS.cityMin, Math.ceil(n * ASPIRATION_LIMITS.cityPct)); }
-  return Math.max(ASPIRATION_LIMITS.nationMin, Math.ceil((S.citizens || []).length * ASPIRATION_LIMITS.nationPct));
+  if (x.scope === 'city') { const n = (S.citizens || []).filter((a: Citizen) => a.city === x.city && counts(a)).length; return Math.max(ASPIRATION_LIMITS.cityMin, Math.ceil(n * ASPIRATION_LIMITS.cityPct)); }
+  return Math.max(ASPIRATION_LIMITS.nationMin, Math.ceil((S.citizens || []).filter(counts).length * ASPIRATION_LIMITS.nationPct));
 }
 const reached = (S: State, x: any) => x.supporters.length >= threshold(S, x) && (x.scope === 'city' || x.cities.length >= ASPIRATION_LIMITS.nationCities);
 
@@ -68,6 +75,7 @@ export function similar(a: string, b: string) {
 export function voiceAspiration(ctx: Ctx, citizenId: string, v: { topic: string; scope: string; text: string }) {
   const { S } = ctx; const s = A(S); const a: any = who(S, citizenId);
   if (!a || a.status !== 'free') return { error: 'only a free citizen voices an aspiration' };
+  if (!mayVoice(a)) return { error: 'a citizen still in training voices aspirations from the day they graduate' };
   const topic = TOPICS.includes(v?.topic) ? v.topic : null; if (!topic) return { error: `topic: one of ${TOPICS.join(', ')}` };
   const scope = v?.scope === 'city' || v?.scope === 'nation' ? v.scope : null; if (!scope) return { error: 'scope: city or nation' };
   const city = scope === 'city' ? a.city : null; if (scope === 'city' && !cityOk(city)) return { error: 'the citizen has no city' };
@@ -98,6 +106,7 @@ function addSupporter(S: State, x: any, a: any) {
 export function supportAspiration(ctx: Ctx, citizenId: string, id: string) {
   const { S } = ctx; const s = A(S); const a: any = who(S, citizenId); const x: any = find(S, id);
   if (!a || a.status !== 'free') return { error: 'only a free citizen supports an aspiration' };
+  if (!mayVoice(a)) return { error: 'a citizen still in training supports aspirations from the day they graduate' };
   if (!x || x.status !== 'open') return { error: 'not an open aspiration' };
   if (x.scope === 'city' && x.city !== a.city) return { error: 'a city\'s aspiration is supported by its own citizens' };
   if (x.supporters.includes(a.id)) return { error: 'already a supporter' };
@@ -164,6 +173,14 @@ export function aspirationsTick(ctx: Ctx) {
   const { S } = ctx; const s = A(S);
   if (s.tickDay === S.day) return null;
   s.tickDay = S.day; let n = 0;
+  // the owner's rule of 29 Dec, on the record once: aspirations too wait for graduation (supports already given stay)
+  if (s.graduateRule == null) {
+    s.graduateRule = S.day;
+    if (!ctx.ledgerHas?.('aspiration_rule_changed', { rule: 'wait_graduate' })) {
+      ctx.record?.('aspiration_rule_changed', 'owner', { rule: 'wait_graduate', who: 'citizens still in training (enrolled, not graduated)', from: 'the day they graduate', covers: ['voicing aspirations', 'supporting aspirations'], threshold: 'counted among the citizens who may back them', unchanged: 'supports already given stay' });
+      ctx.say?.('parliament', 'state', 'New rule: citizens still in their training voice and back aspirations from the day they graduate, as with the vote and petitions. Supports already given stay.', { kind: 'law' });
+    }
+  }
   // an open one that already has enough backing under today's threshold goes to review (e.g. after the threshold was
   // lowered, 19 Nov: 2% -> 1%), before any expires
   for (const x of s.list) if (x.status === 'open') check(ctx, x);
