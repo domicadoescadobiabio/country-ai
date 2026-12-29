@@ -118,8 +118,19 @@ const clamp01 = x => Math.max(0, Math.min(1, x));
 const TALENTS = new Map();
 export function talentsOf(a) {
   const id = String(a?.id || '');
-  const key = `${a?.skillsFrom || ''}|${a?.bio}`;
+  const inh = inheritOf(a);
+  const key = `${a?.skillsFrom || ''}|${a?.bio}|${inh ? 'inherit' : ''}`;
   const hit = TALENTS.get(id); if (hit && hit.bio === key) return hit.t;
+  // a child of two AI citizens (bayi-ai): talent and interests were drawn at birth from both parents (a.inherit) and
+  // stay the same for life; the job still leans on them once the child works
+  if (inh) {
+    const job = jobFields(a); const aptitude = {};
+    for (const f of FIELD_IDS) aptitude[f] = Math.round(clamp01(Number(inh.apt[f] ?? 0.5)) * 100) / 100;
+    for (const f of job) aptitude[f] = Math.min(0.98, Math.round((aptitude[f] + 0.1) * 100) / 100);
+    const t = { interests: inh.interests.slice(0, 3), aptitude, job };
+    TALENTS.set(id, { bio: key, t });
+    return t;
+  }
   const r = rng(`talent|${id}`);
   const job = jobFields(a);
   const aptitude = {};
@@ -161,6 +172,43 @@ export function topFields(a, n = 3, now = Date.now(), dayMs = 86400000) {
     .sort((x, y) => y.skill - x.skill || x.id.localeCompare(y.id)).slice(0, n).map(x => ({ ...x, level: fieldLevel(x.skill) }));
 }
 
+// ---------------------------------------------------------------- children of two AI citizens (bayi-ai)
+// a.inherit = { interests: [2-3 field ids], apt: { field: 0-1 } }, written once at birth; anything malformed is ignored
+// (the child then has the ordinary id-drawn profile)
+function inheritOf(a) {
+  const x = a?.inherit;
+  if (!x || typeof x !== 'object' || !x.apt || typeof x.apt !== 'object' || !Array.isArray(x.interests)) return null;
+  const interests = x.interests.filter(isField);
+  return interests.length ? { interests, apt: x.apt } : null;
+}
+// What a child takes from both parents, drawn from a fixed seed (the child's id), so a birth replayed after a crash
+// gives the same child: traits the mean of both, +-0.1; talent the mean of both, +-0.08, with one field of its own
+// that is very strong; interests one from each parent and one that is the child's own (leaning to its talent).
+export function inheritFrom(pa, pb, seed) {
+  const r = rng(`inherit|${seed}`);
+  const ta = talentsOf(pa), tb = talentsOf(pb);
+  const apt = {};
+  for (const f of FIELD_IDS) apt[f] = Math.round(clamp01(((ta.aptitude[f] ?? 0.5) + (tb.aptitude[f] ?? 0.5)) / 2 + (r() - 0.5) * 0.16) * 100) / 100;
+  apt[FIELD_IDS[Math.floor(r() * FIELD_IDS.length)]] = Math.round((0.85 + r() * 0.15) * 100) / 100;
+  const interests = [];
+  for (const t of [ta, tb]) { const pool = t.interests.filter(f => !interests.includes(f)); if (pool.length) interests.push(pool[Math.floor(r() * pool.length)]); }
+  const pool = FIELD_IDS.filter(f => !interests.includes(f));
+  const total = pool.reduce((n, f) => n + 0.3 + apt[f], 0); let x = r() * total;
+  for (const f of pool) if ((x -= 0.3 + apt[f]) < 0) { interests.push(f); break; }
+  const traits = {};
+  for (const k of ['integrity', 'wisdom', 'diligence', 'restraint']) {
+    const m = ((Number(pa?.traits?.[k]) || 0.5) + (Number(pb?.traits?.[k]) || 0.5)) / 2;
+    traits[k] = Math.round(Math.max(0.2, Math.min(0.98, m + (r() - 0.5) * 0.2)) * 100) / 100;
+  }
+  return { traits, inherit: { interests: interests.slice(0, 3), apt }, color: pick(r, COLORS) };
+}
+// a name when the parents gave none that could be used: a first name from the list and one parent's family name
+export function childName(seed, pa, pb) {
+  const r = rng(`child-name|${seed}`);
+  const last = String((r() < 0.5 ? pa : pb)?.name || '').trim().split(/\s+/).slice(1).join(' ') || pick(r, LAST);
+  return `${pick(r, FIRST)} ${last}`.slice(0, 40);
+}
+
 // Citizens counted against MAX_CITIZENS (the border's limit on newcomers): the daily births (src/daily.ts, owner
 // 16 Dec, no total cap) do not take the places kept for immigrants and agents.
 export const borderCount = S => Math.max(0, (S?.citizens?.length || 0) - (Number(S?.daily?.births?.total) || 0));
@@ -168,8 +216,11 @@ export const borderCount = S => Math.max(0, (S?.citizens?.length || 0) - (Number
 // Grow the population to `target` citizens. Returns the new citizens (already pushed).
 // even: true deals the newcomers out to the cities in turn (daily births, owner 16 Dec: split evenly over the
 // five cities); without it each goes to the least populated city (the founding growth).
-export function growPopulation(S, target, { cities, seed = 'country-ai', underworldShare = 0.02, day = S.day, even = false } = {}) {
-  const have = new Set([...S.citizens.map(a => a.id), ...(S.departedIds || [])]); // a departed id is never given again (27 Dec)
+export function growPopulation(S, target, { cities, seed = 'country-ai', underworldShare = 0.02, day = S.day, even = false, taken = null } = {}) {
+  // a departed id is never given again (27 Dec), nor a child's (F3: children live in S.children until university);
+  // taken: the server's one id check (ctx.idTaken: wallet owners too), when the caller has it
+  const ids = new Set([...S.citizens.map(a => a.id), ...(S.children || []).map(a => a?.id), ...(S.departedIds || [])]);
+  const have = { has: id => ids.has(id) || (typeof taken === 'function' && !!taken(id)), add: id => ids.add(id) };
   const names = Object.fromEntries(cities.map(c => [c.id, c.name]));
   const counts = Object.fromEntries(cities.map(c => [c.id, 0]));
   for (const a of S.citizens) if (counts[a.city] != null) counts[a.city]++;

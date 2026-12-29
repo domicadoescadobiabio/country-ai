@@ -305,6 +305,41 @@ export async function mischiefChecks(check) {
       res.slice(0, -1).every(x => x.ok) && res.at(-1).ok === false && /busy today/.test(res.at(-1).error) && !(Q.underworld?.moves > 0), JSON.stringify({ last: res.at(-1), moves: Q.underworld?.moves }));
     // (their trials: the Court's own OUTSIDE_TRIALS_A_DAY in src/court.ts, tested by the Government box; ticket #1741)
   }
+
+  // (owner, 29 Dec, "Tunggu lulus") a new citizen still at the university (enrolled, not graduated) is never tempted,
+  // never a wrongdoer and never a victim, on every path; once graduated, normal again; an adult student of before
+  // (occupation student, no `enrolled`) is unchanged
+  {
+    const enrolledNow = () => ({ day: 1, via: 'birth', lessons: 0, right: 0, recent: '', graduated: null });
+    // (everyone but the student in training has under 80 CAI, the least a victim must have: only they could be picked)
+    const hard = { wallet: 70, job: 'unemployed', jobSince: 1, mood: { v: -0.6, e: 0.5, label: 'sad' } };
+    const tr = person('trn', { ...hard, enrolled: enrolledNow(), occupation: 'student' });
+    const old = person('olds', { ...hard, occupation: 'student' }); // an adult student of before: no `enrolled`
+    const adult = person('adl', { wallet: 70, mischief: 0.7 });
+    const adult2 = person('adm', { wallet: 70, mischief: 0.7 });
+    const crook = person('crk', { faction: 'underworld', wallet: 50 });
+    const richKid = person('rkid', { wallet: 5000, enrolled: enrolledNow(), occupation: 'student' });
+    const T = republic([tr, old, adult, adult2, crook, richKid]); const tctx = context(T); T.seats.police = [];
+    bond(T, adult, richKid, -0.6, 'rival');
+    check('in training: never tempted (canBeNaughty false, temptation 0, no wrong on the menu, no moment, may not act), and no streak kept meanwhile',
+      !uw.canBeNaughty(tr) && uw.temptation(T, tr) === 0 && uw.mischiefMenu(tctx, tr).length === 0 && uw.temptationMoment(tctx, tr) === null && !uw.mayActNow(T, tr) && uw.mischiefOf(tr) === 0 && typeof tr.mischief !== 'number',
+      JSON.stringify({ can: uw.canBeNaughty(tr), t: uw.temptation(T, tr), m: tr.mischief }));
+    const d0 = await uw.doMischief(tctx, tr, 'pickpocket', {});
+    check('in training: a wrong asked for directly is refused (nothing counted)', d0.ok === false && d0.limited === true, JSON.stringify(d0));
+    // as a victim: the only neighbour with money is in training -> nobody to wrong; a named one is not taken either
+    const w0 = richKid.wallet;
+    const p1 = await uw.doMischief(tctx, adult, 'pickpocket', { victimId: richKid.id });
+    check('in training: never the victim of a wrong (named or picked), nor a rival to gossip about', p1.ok === false && /nobody to wrong/.test(p1.error) && richKid.wallet === w0 && !uw.temptReasons(T, adult).includes('grudge'), JSON.stringify({ p1, reasons: uw.temptReasons(T, adult) }));
+    const c1 = await uw.planCrime(tctx, crook, { crime: 'theft', target: richKid.id, amount: 300 });
+    check('in training: never the target of a criminal\'s theft', c1.ok === false && richKid.wallet === w0, JSON.stringify(c1));
+    check('an adult student of before (occupation student, no enrolled) is unchanged: may be tempted', uw.canBeNaughty(old) && uw.temptation(T, old) >= 0.3, JSON.stringify({ t: uw.temptation(T, old) }));
+    // graduated: normal again, with their own streak (not a 0 kept from the training days)
+    tr.enrolled.graduated = T.day; richKid.enrolled.graduated = T.day;
+    const fresh = uw.mischiefOf({ ...person('trn'), origin: 'native' });
+    check('graduated: normal again (may be tempted, has their own streak, may be a victim again)', uw.canBeNaughty(tr) && uw.temptation(T, tr) >= 0.3 && tr.mischief === fresh && uw.temptReasons(T, adult).includes('grudge'), JSON.stringify({ t: uw.temptation(T, tr), m: tr.mischief, fresh }));
+    const p2 = await uw.doMischief(tctx, adult2, 'pickpocket', { victimId: richKid.id }); // (adl used today's one)
+    check('graduated: may be the victim of a wrong again (the same named neighbour)', p2.ok === true && p2.victim === richKid.id && richKid.wallet < w0, JSON.stringify(p2));
+  }
 }
 
 // --probe [n]: ask the REAL local model (llama-server, as scripts/local-brain.mjs does: temperature 0.9, JSON, thinking

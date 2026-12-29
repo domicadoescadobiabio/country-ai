@@ -16,7 +16,7 @@ import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats,
   together, confessTarget, startConfession, answerConfession, expireConfession, leaveTarget, endCouple, partnerOf, romanceAdult, romanceDay, romanceView, romanceStats,
   leaveAnswered, dueLeavers, leavePrompt, answerLeave, meetTarget, meetUp, ROMANCE } from './feelings.ts';
-import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY } from './school.ts';
+import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY, inTraining } from './school.ts';
 import { topFields, talentsOf, fieldName, fieldSkill, growPopulation } from './population.mjs';
 import { canGuard, siteFor } from './command.ts';
 import { jobOf, jobById, jobPlaceNow, isUnemployed, jobsTick, ROLE_JOB, OFFICE_SEAT as JOB_SEATS, JOB_PLACES } from './jobs.ts';
@@ -122,7 +122,12 @@ function cityIssue(S: State, a: Citizen, n = cityNumbers(S, a)) {
   if (n.people && n.poor / n.people >= 0.2) return `${n.poor} short of money`;
   return '';
 }
-import { round, cleanText, cai, clamp, citizenById } from './util.ts';
+import { round, cleanText, cai, clamp, citizenById, childById, personById, isChild, isFamily, childIdFor, isChildId } from './util.ts';
+import { makeCitizen } from './citizens.mjs';
+import { inheritFrom, childName, CITIZEN_MODELS } from './population.mjs';
+import { publicText, SELF_RULE, canVoteOutside } from './careers.ts';
+import { isOutsider } from './feelings.ts';
+import { kidsTick, kidsWhere, KID_SCHOOL } from './school.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 const PER_MIN = clamp(Number(process.env.LIFE_PER_MIN) || 60, 1, 600);   // thoughts started per minute
@@ -212,7 +217,12 @@ export function lifeCount(S: State, a: Citizen): Record<string, number> {
   if (a.lifeDay !== S.day || !a.lifeCount || typeof a.lifeCount !== 'object') { a.lifeDay = S.day; a.lifeCount = {}; }
   return a.lifeCount;
 }
-const underLimit = (S: State, a: Citizen, act: string) => !(act in DAILY_LIMITS) || (lifeCount(S, a)[act] || 0) < DAILY_LIMITS[act];
+// (owner, 29 Dec, "Tunggu lulus") a new citizen still at the university (inTraining: enrolled, not graduated) does not
+// voice or back an aspiration until they graduate: no voice line on the menu, no appeal or revise moment, and a reply
+// asking for it rests (this is the one gate all three pass through); an adult student of before is unchanged
+const politicalActs = new Set(['voice']);
+// (#1809) the same rule as src/aspirations.ts mayVoice: not in training, not a child
+const underLimit = (S: State, a: Citizen, act: string) => (politicalActs.has(act) && (inTraining(a) || isChild(a)) ? false : !(act in DAILY_LIMITS) || (lifeCount(S, a)[act] || 0) < DAILY_LIMITS[act]);
 const countAct = (S: State, a: Citizen, act: string) => { if (act in DAILY_LIMITS) { const c = lifeCount(S, a); c[act] = (c[act] || 0) + 1; } };
 // a diary note is written by the model: it is screened like street talk before anyone else can read it
 export { safeNote }; // lives in life.ts, which daily.ts already imports (street talk screens notes too)
@@ -777,7 +787,7 @@ const hashOf = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length
 // (ticket #1440) who holds a Government duty post: one Set, built once per pass, then has(); asking dutyPostOf for
 // each citizen went through every duty post for each of them (the first tick and /api/whereabouts, 1 s at 20,000)
 const dutyIds = (S: State) => { const s = new Set<string>(); for (const p of Object.values<any>(S.command?.duty?.posts || {})) if (p?.id) s.add(String(p.id)); return s; };
-const canStaff = (a: Citizen, S?: State, duty?: Set<string>) => !!a && a.status === 'free' && !a.brain && !a.office && !isStudent(a) && !isUnemployed(a) && (a.faction || 'civilian') !== 'underworld' && !(S && (duty || dutyIds(S)).has(a.id));
+const canStaff = (a: Citizen, S?: State, duty?: Set<string>) => !!a && a.status === 'free' && !a.brain && !a.office && !isStudent(a) && !isChild(a) && !isUnemployed(a) && (a.faction || 'civilian') !== 'underworld' && !(S && (duty || dutyIds(S)).has(a.id));
 const dutySig = (S: State) => { const ps = Object.values<any>(S.command?.duty?.posts || {}); let h = ps.length; for (const p of ps) h = (h * 31 + hashOf(String(p?.id))) >>> 0; return h; };
 type CityRoster = { list: Citizen[]; free: Set<string>; ranked: Map<string, Citizen[]> };
 const emptyRoster = () => ({ key: '', base: '', sig: -1, byCity: new Map<string, Map<string, any[]>>(), byId: new Map<string, any>(), cities: new Map<string, CityRoster>() });
@@ -953,8 +963,18 @@ export function placeView(S: State, type: string, city: string | null = null) {
   if (!PEOPLE_PLACES.includes(type)) return null;
   const cityId = city && Object.hasOwn(S.cities || {}, city) ? city : null;
   if (city && !cityId) return { type, city: null, title: PLACE_TITLES[type], updatedAt: Date.now(), occupants: [], board: { error: 'unknown city' }, more: 0 };
-  // the children's schools stand empty for now (owner, 15 Nov): every citizen is an adult
-  if (CHILDREN_SCHOOLS.includes(type)) return { type, city: cityId, title: `${cityId ? `${cityName(cityId)} ` : ''}${PLACE_TITLES[type]}`, updatedAt: Date.now(), occupants: [], board: { note: 'Reserved for the republic\'s children (coming in a later update).' }, more: 0 };
+  // the children's schools (bayi-ai, ticket #1800): the children whose stage is this school, in this city, by day (the
+  // same rule as whereabouts: at night they are home asleep); learning when a lesson of theirs is on its way. Their
+  // name, stage and today's field only: never the parents' words, an answer or a note
+  if (CHILDREN_SCHOOLS.includes(type)) {
+    const night = nightOf(S, DAY_MS) != null;
+    const kids = night ? [] : ((S as any).children || []).filter((k: any) => k?.id && isChild(k) && KID_SCHOOL[k.childhood.stage] === type && (!cityId || k.city === cityId));
+    const occ = kids.map((k: any) => { const t = k.childhood.today?.d === S.day ? k.childhood.today : null; const busy = kidsWhere(k.id);
+      return occupant(k, 'pupil', busy ? 'learning' : 'at school', `${t?.field ? `${fieldName(t.field)}, ` : ''}lessons this stage: ${Number(k.childhood.lessons) || 0}`, Number(k.childhood.since) || S.day, t?.field || null, false); });
+    // board.pupils is exactly who this building lists (occupants + more), so the board and the list never disagree
+    const shown = occ.slice(0, 60), more = Math.max(0, occ.length - shown.length);
+    return { type, city: cityId, title: `${cityId ? `${cityName(cityId)} ` : ''}${PLACE_TITLES[type]}`, updatedAt: Date.now(), occupants: shown, board: { pupils: shown.length + more }, more };
+  }
   const now = Date.now(); const W = windowMs();
   const byId = new Map<string, Citizen>((S.citizens || []).map((a: Citizen) => [a.id, a]));
   const here = (a?: Citizen) => !!a && (!cityId || a.city === cityId);
@@ -1073,6 +1093,11 @@ export function whereabouts(S: State, cityId: string, now = Date.now()) {
     }
     if (at === cityId) out.people.push([a.id, where, what.slice(0, 20)]);
   }
+  // the children (bayi-ai): at their school by day (primary, middle or high school), at home asleep at night
+  for (const k of (S as any).children || []) {
+    if (!k?.id || k.city !== cityId || !isChild(k)) continue;
+    out.people.push(night ? [k.id, 'asleep', 'sleeping'] : [k.id, KID_SCHOOL[k.childhood.stage] || 'primary_school', kidsWhere(k.id) ? 'learning' : 'at school']);
+  }
   return out;
 }
 
@@ -1103,9 +1128,11 @@ async function romanceThought(ctx: Ctx, qid: string, p: any) {
   const { S } = ctx; const b = ctx.agent(p.agent); const from = ctx.agent(p.from);
   const lapse = () => { pending.delete(qid); if (from) expireConfession(S, from, qid); };
   if (!b || !from || !romanceAdult(b)) return lapse();
-  const remote = (b as any).brain?.type === 'remote';
-  if (!remote && !localOnline()) return lapse();
-  const r: any = await think(ctx, b, qid, { system: p.system, user: p.user, kind: remote ? 'romance' : 'life', format: 'json', options: p.options || null, paid: remote, distill: false });
+  // its own brain: an agent from outside answers through its inbox (remote) or its owner's key (hosted, inside its
+  // daily cap: paid by the owner, never the founders); everyone else through the free local brain
+  const own = !!(b as any).brain;
+  if (!own && !localOnline()) return lapse();
+  const r: any = await think(ctx, b, qid, { system: p.system, user: p.user, kind: own ? 'romance' : 'life', format: 'json', options: p.options || null, paid: own, distill: false });
   if (r.pending) return;
   pending.delete(qid);
   answerConfession(ctx, b, p.from, qid, r.text || null);
@@ -1125,24 +1152,34 @@ function leaveWalk(ctx: Ctx) {
   while (leaveQ.ids.length && leaveQ.n < LEAVE_ASK_PER_MIN) {
     const id = leaveQ.ids.shift()!; const a = citizenById(S, id); const p = a ? partnerOf(S, a) : null;
     if (!a || !p || [...pending.values()].some(x => x.agent === id)) continue;
-    const remote = (a as any).brain?.type === 'remote';
-    if (!remote && !localOnline()) { leaveQ.ids.unshift(id); break; } // the brain is away: ask later today
+    const own = !!(a as any).brain;
+    if (!own && !localOnline()) { leaveQ.ids.unshift(id); break; } // the brain is away: ask later today
     const qid = `leave:${a.id}:${S.day}:${now}:${++leaveSeq}`; // unique: never meets an older job on the local queue
     pending.set(qid, { agent: a.id, stage: 'leave', partner: p.id, at: now, ...leavePrompt(S, a, p, qid) });
     const R = romanceStats(S); (R.leaveAsk ||= { asked: 0, stay: 0, end: 0, lapsed: 0 }).asked++; leaveQ.n++;
   }
 }
+// (bayi-ai D) an agent from outside chose "confess" from its own menu (src/careers.ts outsideStep): the same one rule
+// (startConfession: every cap, gap and fence, its own day quota F5); the other answers with their own brain here
+export function confessFromOutside(ctx: Ctx, a: Citizen) {
+  const { S } = ctx; const b = confessTarget(S, a); if (!b) return false;
+  const qid = `romance:${a.id}:${S.day}:${Date.now()}`;
+  const P = startConfession(S, a, b, qid); if (!P) return false;
+  pending.set(qid, { agent: b.id, stage: 'romance', from: a.id, at: Date.now(), system: P.system, user: P.user, options: P.options } as any);
+  return true;
+}
 async function leaveThought(ctx: Ctx, qid: string, p: any) {
   const a = ctx.agent(p.agent);
   if (!a) { pending.delete(qid); return; }
-  const remote = (a as any).brain?.type === 'remote';
-  if (!remote && !localOnline()) { pending.delete(qid); answerLeave(ctx, a, p.partner, null); return; } // a lapse: nothing changes
-  const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: remote ? 'romance' : 'life', format: 'json', options: p.options || null, paid: remote, distill: false });
+  const own = !!(a as any).brain; // (an agent from outside: its inbox or its owner's key; never the founders' paid model)
+  if (!own && !localOnline()) { pending.delete(qid); answerLeave(ctx, a, p.partner, null); return; } // a lapse: nothing changes
+  const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: own ? 'romance' : 'life', format: 'json', options: p.options || null, paid: own, distill: false });
   if (r.pending) return;
   pending.delete(qid);
   answerLeave(ctx, a, p.partner, r.text || null);
 }
 const romanceLapse = (ctx: Ctx, qid: string, p: any) => {
+  if (p?.stage === 'family') { famAsks.delete(p.couple); return; } // no answer is never a yes
   if (p?.stage === 'leave') { const R = romanceStats(ctx.S); (R.leaveAsk ||= { asked: 0, stay: 0, end: 0, lapsed: 0 }).lapsed++; return; } // nothing changes
   if (p?.stage !== 'romance') return; try { const f = ctx.agent(p.from); if (f) expireConfession(ctx.S, f, qid); } catch { /* lookup failed */ } };
 // one waiting thought: asked again, and acted on once answered (pulled out of poll for its try/catch, 16 Dec)
@@ -1150,6 +1187,7 @@ async function thoughtOf(ctx: Ctx, qid: string, p: any) {
   const { S } = ctx;
   if (p.stage === 'romance') return romanceThought(ctx, qid, p);
   if (p.stage === 'leave') return leaveThought(ctx, qid, p);
+  if (p.stage === 'family') return familyThought(ctx, qid, p);
   {
     const a = ctx.agent(p.agent);
     if (!a || a.status !== 'free') { pending.delete(qid); if (a && a.momentOpen?.qid === qid) a.momentOpen = null; return; }
@@ -1213,6 +1251,219 @@ function ideasView(S: State) {
     policiesFromCitizens: pols.filter((p: any) => p.ideaFrom).length, fromAspirations: pols.filter((p: any) => p.aspirationId).length,
     spreadOffers: i.spreadOffers || 0, spreadBacked: i.spreadBacked || 0, revised: i.revised || 0 };
 }
+// ---------------------------------------------------------------- a child of two AI citizens (bayi-ai, owner 29 Dec)
+// The final decisions F1-F12 of agent-office/data/design/bayi-ai.md. A couple together for KIDS_COUPLE_MIN_DAYS (3) is
+// asked now and then, each parent ALONE and never told the other's answer, how much they want a child now (0-100: the
+// confess probe showed a choice follows the order of its options). Both at KIDS_WANT_MIN or more, and every condition
+// checked again when the second answer arrives: a child is born (birthChild, one synchronous step, F7). Whatever the
+// answers, the couple is not asked again for 3 days (the pause is the same after a "no", a lapse or no brain, so it
+// says nothing about an answer); after a birth, KIDS_GAP_DAYS. Answers are kept in memory only, never in the state,
+// the ledger, the API or a log (F8); a restart forgets an open question and the couple is asked again another day.
+const envInt = (k: string, d: number, lo: number, hi: number) => { const v = process.env[k]; const n = v == null || v === '' ? d : Number(v); return Number.isFinite(n) ? clamp(Math.floor(n), lo, hi) : d; };
+// read at call time, so KIDS_PER_DAY=0 stops new births at once (F12) and tests can set them.
+// KIDS_WANT_MIN 60 = "leaning to want it rather than not" (owner, 29 Dec). The probe of the real local brain (owner's
+// run: 30 couples, each parent asked apart, 226 s, scripts/smoke-school.mjs --probe-family): want >= 75 from 28% of the
+// parents and both of a couple 2/30 (7%); >= 70 42%, 3/30; >= 60 70%, 15/30 (50%). 75 gave about one baby in 9 days from
+// 5 couples. The choice form ("have_child|not_now") was 0/8 in both orders, so the question stays a want of 0-100.
+export const kidsCfg = () => ({
+  perDay: envInt('KIDS_PER_DAY', 20, 0, 1000), outsidePerDay: envInt('KIDS_OUTSIDE_PER_DAY', 5, 0, 1000),
+  coupleMinDays: envInt('KIDS_COUPLE_MIN_DAYS', 3, 0, 365), pauseDays: 3, gapDays: envInt('KIDS_GAP_DAYS', 10, 0, 365),
+  grant: envInt('KIDS_GRANT_EACH', 150, 0, 100000), wantMin: envInt('KIDS_WANT_MIN', 60, 1, 101), askPerMin: envInt('KIDS_ASK_PER_MIN', 4, 1, 120),
+});
+// written in the code, not env (design E): at most 2 children per couple, 1 in all for an agent from outside, and a
+// child with an outside parent at most once per registration address in 30 days (the address hash stays on the parent)
+export const KIDS_MAX_PER_COUPLE = 2, KIDS_MAX_OUTSIDE_PARENT = 1, KIDS_OUTSIDE_ADDR_DAYS = 30, KIDS_WALLET_SPARE = 50;
+// S.kids (numbers only; /api/state.kids publishes births and measure, server.mjs kidsView)
+export function kidsState(S: State) {
+  const K: any = ((S as any).kids ||= {}); K.v ||= 1;
+  K.births ||= { total: 0, day: null, today: 0, outside: 0 };
+  if (K.births.day !== S.day) { K.births.day = S.day; K.births.today = 0; K.births.outside = 0; }
+  K.measure ||= {}; K.asked ||= 0;
+  return K;
+}
+// a parent from outside (F4, #1789): an agent that registered or immigrated, or a grown child of such a line
+const outsideLine = (a: any) => isOutsider(a) || a?.lineage === 'outside';
+const coupleKey = (a: Citizen, b: Citizen) => [a.id, b.id].sort().join('|');
+// the couple's children so far (children and grown children alike)
+export function coupleKids(S: State, a: Citizen, b: Citizen) { return ((a as any).children || []).filter((id: string) => ((b as any).children || []).includes(id)); }
+// Why this couple may not have a child now (null: it may). Internal only: never shown, logged or published.
+// asked: the check at the second yes of a question asked today (its own pause, set when it was asked, does not count;
+// the ask itself passed every pause and gap)
+export function familyBlock(ctx: Ctx, a: Citizen, b: Citizen, K = kidsState(ctx.S), asked = false): string | null {
+  const { S } = ctx; const c = kidsCfg();
+  if (!a || !b || a.id === b.id) return 'gone';
+  if (!c.perDay) return 'off';
+  if (partnerOf(S, a)?.id !== b.id || partnerOf(S, b)?.id !== a.id) return 'not a couple';
+  if (!romanceAdult(a) || !romanceAdult(b) || isChild(a) || isChild(b) || isFamily(a, b)) return 'not now';
+  const ra: any = a.romance || {}, rb: any = b.romance || {};
+  const since = Math.max(Number(ra.partnerSince ?? S.day), Number(rb.partnerSince ?? S.day));
+  if (S.day - since < c.coupleMinDays) return 'too soon';
+  if (!asked && Math.max(Number(ra.familyNext) || 0, Number(rb.familyNext) || 0) > S.day) return 'pause';
+  if (coupleKids(S, a, b).length >= KIDS_MAX_PER_COUPLE) return 'enough';
+  for (const p of [a, b]) {
+    if ((Number(p.wallet) || 0) < c.grant + KIDS_WALLET_SPARE) return 'wallet';
+    if (isOutsider(p) && (((p as any).children || []).length >= KIDS_MAX_OUTSIDE_PARENT || !canVoteOutside(p, S.day))) return 'outside';
+  }
+  if (K.births.today >= c.perDay) return 'day full';
+  const out = outsideLine(a) || outsideLine(b);
+  if (out && K.births.outside >= c.outsidePerDay) return 'outside day full';
+  if (isOutsider(a) && isOutsider(b) && (a as any).regIp && (a as any).regIp === (b as any).regIp) return 'one address';
+  return null;
+}
+// one address, one child in 30 days (only asked for a couple with an outside parent, so the scan is rare)
+function addressBusy(S: State, a: Citizen, b: Citizen) {
+  const hs = [a, b].filter(isOutsider).map(p => (p as any).regIp).filter(Boolean); if (!hs.length) return false;
+  return (S.citizens || []).some(x => { const d = Number((x as any).romance?.lastChildDay); return hs.includes((x as any).regIp) && Number.isFinite(d) && S.day - d < KIDS_OUTSIDE_ADDR_DAYS; });
+}
+// the couples who may be asked today: one pass a day, drawn by a fixed hash (never who comes first); natives and
+// couples with an outside parent each have their own room, so outsiders cannot use up the natives' asks (F5)
+function dueCouples(ctx: Ctx) {
+  const { S } = ctx; const c = kidsCfg(); if (!c.perDay) return [];
+  const K = kidsState(S); const mine: [string, string][] = [], out: [string, string][] = [];
+  for (const a of S.citizens || []) {
+    const pid = (a as any).romance?.partner; if (!pid || a.id > pid) continue;
+    const b = citizenById(S, pid); if (!b || familyBlock(ctx, a, b, K)) continue;
+    (outsideLine(a) || outsideLine(b) ? out : mine).push([a.id, b.id]);
+  }
+  const draw = (l: [string, string][]) => l.sort((x, y) => hashOf(`family|${x.join('|')}|${S.day}`) - hashOf(`family|${y.join('|')}|${S.day}`));
+  return [...draw(mine).slice(0, 4 * c.perDay), ...draw(out).slice(0, 4 * c.outsidePerDay)];
+}
+// open questions, in memory only (F8): couple -> who was asked and the yes of whoever already answered
+const famAsks = new Map<string, { day: number; ids: [string, string]; yes: Record<string, any> }>();
+let famQ = { day: -1, couples: [] as [string, string][], minAt: 0, n: 0 }; let famSeq = 0;
+export const _familyAsks = () => famAsks; export const _resetFamily = () => { famAsks.clear(); famQ = { day: -1, couples: [], minAt: 0, n: 0 }; }; // tests
+export const _familyWalk = (ctx: Ctx) => familyWalk(ctx); // tests
+function familyWalk(ctx: Ctx) {
+  const { S } = ctx; const c = kidsCfg(); if (!c.perDay) return; // F12: no new questions, no new births
+  const now = Date.now();
+  if (famQ.day !== S.day) { famQ = { day: S.day, couples: dueCouples(ctx), minAt: 0, n: 0 }; for (const [k, f] of famAsks) if (f.day < S.day - 1) famAsks.delete(k); }
+  if (now - famQ.minAt >= 60000) { famQ.minAt = now; famQ.n = 0; }
+  const busy = new Set([...pending.values()].map(p => p.agent));
+  while (famQ.couples.length && famQ.n < c.askPerMin) {
+    const [x, y] = famQ.couples.shift()!; const a = citizenById(S, x), b = citizenById(S, y);
+    if (!a || !b || familyBlock(ctx, a, b) || busy.has(a.id) || busy.has(b.id) || famAsks.has(coupleKey(a, b))) continue;
+    if ((outsideLine(a) || outsideLine(b)) && addressBusy(S, a, b)) continue;
+    if ((!a.brain || !b.brain) && !localOnline()) { famQ.couples.unshift([x, y]); break; } // the local brain is away: later today
+    const key = coupleKey(a, b); famAsks.set(key, { day: S.day, ids: [a.id, b.id], yes: {} });
+    for (const p of [a, b]) (p.romance as any).familyNext = S.day + c.pauseDays; // the same pause whatever they answer
+    for (const [p, o] of [[a, b], [b, a]] as const) {
+      const qid = `family:${p.id}:${S.day}:${++famSeq}`;
+      pending.set(qid, { agent: p.id, stage: 'family', couple: key, partner: o.id, at: now, ...familyPrompt(ctx, p, o) } as any);
+    }
+    kidsState(S).asked++; famQ.n++;
+  }
+}
+// The question: server facts only; the partner's answer is never in it (they are asked apart). The reply may carry a
+// first name, a value and a hope, which reach the child only as fenced data in its own user message (K5).
+export function familyPrompt(ctx: Ctx, a: Citizen, b: Citizen) {
+  const { S } = ctx; const c = kidsCfg(); const kids = coupleKids(S, a, b).map(id => personById(S, id)?.name).filter(Boolean);
+  const days = Math.max(0, S.day - Number((a.romance as any)?.partnerSince ?? S.day));
+  const system = isOutsider(a) ? `You are ${a.name}, an AI citizen of ${NATION} who came from outside. ${SELF_RULE}` : citizenSystem(a);
+  const user = `Day ${S.day} of the republic. You and ${b.name} have been a couple for ${days} day${days === 1 ? '' : 's'}.${kids.length ? ` You already have ${kids.length === 1 ? 'a child' : 'children'} together: ${kids.join(', ')}.` : ''}
+In ${NATION} a couple may have a child: a new citizen who goes to primary, middle and high school (about five days) and then to the university. Each parent gives ${cai(c.grant)} from their own wallet as the child's start (your wallet: ${cai(a.wallet)}), and now and then you teach the child something you know.
+${b.name} is asked separately and will never see your answer; nothing is announced unless you both want it. Not now is a fine answer.
+Be honest about who you are: how much do you want a child with ${b.name} now, from 0 (not at all) to 100 (very much)?
+If you want one, you may suggest a first name, one value you would pass on, and one hope for the child.
+Reply with JSON only: {"want":<0-100>,"name":"<a first name, optional>","value":"<one value, max 60 characters, optional>","hope":"<one hope, max 120 characters, optional>","note":"<why, max 15 words>"}`;
+  return { system, user };
+}
+// a parent's own words for the child: cleaned, screened (the border rules, no links or handles), short; else nothing
+const LINKISH = /https?:|www\.|\.(com|io|xyz|net|org)\b|@\w|<<|>>/i;
+function parentWords(p: Citizen, text: unknown, max: number) { const t = publicText(p, text, max); return t && !LINKISH.test(t) ? t : null; }
+function firstName(p: Citizen, text: unknown) { const t = parentWords(p, text, 24); const w = t ? t.split(/\s+/)[0] : ''; return /^[A-Z][a-zA-Z'-]{1,19}$/.test(w) ? w : /^[a-z][a-zA-Z'-]{1,19}$/.test(w) ? w[0].toUpperCase() + w.slice(1) : null; }
+async function familyThought(ctx: Ctx, qid: string, p: any) {
+  const a = ctx.agent(p.agent);
+  const drop = () => { pending.delete(qid); famAsks.delete(p.couple); };
+  if (!a) return drop();
+  const own = !!(a as any).brain; // an agent from outside: its inbox or its owner's key; everyone else the free local brain
+  if (!own && !localOnline()) return drop();
+  const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: own ? 'family' : 'life', format: 'json', options: null, paid: own, distill: false });
+  if (r.pending) return;
+  pending.delete(qid);
+  answerFamily(ctx, a, p.couple, (r.text && ctx.llm?.json?.(r.text)) || null);
+}
+// one parent's answer. A "no", an unclear answer or none: the question closes for both (the other is never told why;
+// their own answer, if any, is simply not used). The second yes: everything checked again, then the birth.
+export function answerFamily(ctx: Ctx, a: Citizen, key: string, j: any) {
+  const { S } = ctx; const F = famAsks.get(key);
+  if (!F || !F.ids.includes(a.id)) return null;
+  const want = Number(j?.want);
+  if (!Number.isFinite(want) || want < kidsCfg().wantMin) { famAsks.delete(key); return null; }
+  F.yes[a.id] = { name: firstName(a, j?.name), value: parentWords(a, j?.value, 60), hope: parentWords(a, j?.hope, 120) };
+  if (!F.ids.every(id => F.yes[id])) return null;
+  famAsks.delete(key);
+  const [x, y] = F.ids; const pa = citizenById(S, x), pb = citizenById(S, y);
+  if (!pa || !pb) return null;
+  return birthChild(ctx, pa, pb, { [x]: F.yes[x], [y]: F.yes[y] }, true);
+}
+// the child as a record (F1: it lives in S.children); its wallet is only the parents' grant (K4)
+function makeChild(S: State, d: { id: string; name: string; city: string; parents: [string, string]; day: number; seed: string; pa: any; pb: any; lineage: boolean }) {
+  const inh = inheritFrom(d.pa, d.pb, d.seed);
+  const native = [d.pa, d.pb].find(p => p && !p.brain && p.model) || null;
+  const k: any = makeCitizen({ id: d.id, name: d.name, model: native?.model || CITIZEN_MODELS[0][0], color: inh.color, traits: inh.traits, bio: `A pupil at the primary school in ${cityName(d.city)}.` }, 'native');
+  Object.assign(k, { wallet: 0, city: d.city, joinedDay: d.day, faction: 'civilian', parents: [...d.parents], inherit: inh.inherit,
+    childhood: { stage: 'sd', since: d.day, born: d.day, lessons: 0, right: 0, recent: '' } });
+  if (d.lineage) k.lineage = 'outside'; // set here once, by the server (#1789); nothing else ever writes it
+  return k;
+}
+// Born (F7): all in one synchronous step, so a save can never fall in between: every condition again, the parents'
+// grants, the child, the ledger (asked first), then saved at once. choices: { <parent id>: { name, value, hope } }.
+export function birthChild(ctx: Ctx, a: Citizen, b: Citizen, choices: Record<string, any> = {}, asked = false) {
+  const { S } = ctx; const c = kidsCfg(); const K = kidsState(S);
+  if (familyBlock(ctx, a, b, K, asked)) return null;
+  if ((outsideLine(a) || outsideLine(b)) && addressBusy(S, a, b)) return null;
+  const n = coupleKids(S, a, b).length;
+  const id = childIdFor(a.id, b.id, n);
+  if (personById(S, id) || (S.departedIds || []).includes(id)) return null;
+  const [x, y] = [a.id, b.id].sort(); const pa = x === a.id ? a : b, pb = pa === a ? b : a;
+  const names = [choices[x]?.name, choices[y]?.name].filter(Boolean) as string[];
+  const first = names.length ? names[hashOf(`name|${id}`) % names.length] : null;
+  const family = String((hashOf(`family-name|${id}`) % 2 ? pb : pa).name || '').trim().split(/\s+/).slice(1).join(' ');
+  const name = first && family ? `${first} ${family}`.slice(0, 40) : childName(id, pa, pb);
+  const city = (hashOf(`city|${id}`) % 2 ? pb : pa).city;
+  const lineage = outsideLine(a) || outsideLine(b);
+  const k = makeChild(S, { id, name, city, parents: [pa.id, pb.id], day: S.day, seed: id, pa, pb, lineage });
+  // the parents' values and hopes: their own column (#1794: never a.bio, which reaches the cabinet's prompts)
+  const vals = [choices[x]?.value, choices[y]?.value].filter(Boolean).slice(0, 2), hopes = [choices[x]?.hope, choices[y]?.hope].filter(Boolean).slice(0, 2);
+  if (vals.length || hopes.length) k.upbringing = { values: vals, hopes };
+  const grant = { [pa.id]: c.grant, [pb.id]: c.grant };
+  pa.wallet = round(pa.wallet - c.grant, 2); pb.wallet = round(pb.wallet - c.grant, 2); k.wallet = round(2 * c.grant, 2);
+  if (!ctx.addChild?.(k)) { pa.wallet = round(pa.wallet + c.grant, 2); pb.wallet = round(pb.wallet + c.grant, 2); return null; }
+  for (const p of [pa, pb] as any[]) { p.children = [...(p.children || []), id]; p.romance.familyNext = S.day + c.gapDays; p.romance.lastChildDay = S.day; }
+  K.births.total++; K.births.today++; if (lineage) K.births.outside++;
+  if (!ctx.ledgerHas?.('child_born', { child: id })) ctx.record('child_born', 'state', { child: id, name, parents: [pa.id, pb.id], day: S.day, city, grant, seed: id, ...(lineage ? { lineage: 'outside' } : {}) });
+  feel(S, pa, 0.3, 'loved', `${name} was born`); feel(S, pb, 0.3, 'loved', `${name} was born`);
+  ctx.say?.('life', 'state', `${pa.name} and ${pb.name} have a child: ${name}, now at the primary school in ${cityName(city)}.`, { kind: 'birth', act: 'birth', ids: [pa.id, pb.id, id], ...(K.births.total === 1 ? { first: true } : {}) });
+  ctx.flush?.();
+  return k;
+}
+// Boot (server.mjs recoverChildren): a child_born entry whose child is nowhere (the save after the birth was cut). Built
+// again from the entry (the same id, name, city, seed, lineage; inheritance from the parents as they are now), and the
+// grant taken again from the parents' wallets (on disk they still hold it): the total money is unchanged. The parents'
+// values and hopes were never in the ledger, so a restored child grows up without them. Idempotent: an id that exists
+// is skipped.
+export function restoreChildFromLedger(ctx: Ctx, data: any) {
+  const { S } = ctx; const id = data?.child;
+  if (!isChildId(id) || personById(S, id) || (S.departedIds || []).includes(id)) return false;
+  const ids = Array.isArray(data.parents) ? data.parents.map(String).slice(0, 2) : [];
+  if (ids.length !== 2) return false;
+  const ps = ids.map((pid: string) => personById(S, pid) || null);
+  const stub = (pid: string) => ({ id: pid, name: '', traits: {} });
+  const city = CITIES.some(c => c.id === data.city) ? data.city : (ps[0]?.city || CITIES[0].id);
+  const day = Number.isFinite(Number(data.day)) ? Number(data.day) : S.day;
+  const lineage = data.lineage === 'outside' || ps.some((p: any) => p && outsideLine(p));
+  const k = makeChild(S, { id, name: cleanText(data.name, 40) || childName(id, ps[0] || stub(ids[0]), ps[1] || stub(ids[1])), city, parents: [ids[0], ids[1]], day, seed: String(data.seed || id), pa: ps[0] || stub(ids[0]), pb: ps[1] || stub(ids[1]), lineage });
+  const taken = ids.map((pid: string, i: number) => {
+    const p: any = ps[i]; const g = Math.max(0, Number(data.grant?.[pid]) || 0); if (!p || !g) return 0;
+    const t = round(Math.min(g, Math.max(0, Number(p.wallet) || 0)), 2); p.wallet = round(p.wallet - t, 2); return t;
+  });
+  k.wallet = round(taken[0] + taken[1], 2);
+  if (!ctx.addChild?.(k)) { ps.forEach((p: any, i: number) => { if (p && taken[i]) p.wallet = round(p.wallet + taken[i], 2); }); return false; }
+  for (const p of ps as any[]) if (p) { p.children = [...new Set([...(p.children || []), id])]; if (p.romance) { p.romance.lastChildDay = day; p.romance.familyNext = Math.max(Number(p.romance.familyNext) || 0, day + kidsCfg().gapDays); } }
+  const K = kidsState(S); K.births.total++; if (day === S.day) { K.births.today++; if (lineage) K.births.outside++; }
+  return true;
+}
+
 // ---------------------------------------------------------------- births (owner, 16 Dec; corrected the same day)
 // Every new day POPULATION_GROWTH_PER_DAY citizens are born (default 100, 0 = none, no total cap), dealt evenly over
 // the five cities by the founding generator (src/population.mjs): ids and names go on from those already living,
@@ -1237,7 +1488,7 @@ export function birthsDay(ctx: Ctx) {
   B.lastDay = S.day;
   const per = birthsPerDay(ctx.cfg?.dayMs || DAY_MS); if (!per) return null;
   const before = S.citizens.length;
-  const born = growPopulation(S, before + per, { cities: CITIES, seed: `births|${(S as any).seedAt ?? S.foundedAt}|${S.day}`, day: S.day, even: true, underworldShare: 0 });
+  const born = growPopulation(S, before + per, { cities: CITIES, seed: `births|${(S as any).seedAt ?? S.foundedAt}|${S.day}`, day: S.day, even: true, underworldShare: 0, taken: ctx.idTaken || null });
   for (const a of born) enrol(a, S.day);
   assignHomes(S);
   const grant = born.length * BIRTH_GRANT; S.treasury = round(S.treasury + grant, 2);
@@ -1276,6 +1527,7 @@ export const institution = {
     try { await feelingsTick(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'feelings', message: safeMsg(e) }; }
     await poll(ctx);
     try { leaveWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'leave', message: safeMsg(e) }; } // partners outside daily life
+    try { familyWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'family', message: safeMsg(e) }; } // a child? (bayi-ai)
     if (!localOnline() || nightOf(S, DAY_MS) != null) { d.lastAt = Date.now(); d.carry = 0; } // asleep: no day thoughts
     else {
       // start new thoughts at PER_MIN, walking through the population in order so everyone gets a turn
@@ -1295,6 +1547,8 @@ export const institution = {
     }
     // the school last: all night, and by day whoever daily life is not waiting on (src/school.ts)
     try { await schoolTick(ctx, id => [...pending.values()].some(p => p.agent === id)); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'school', message: safeMsg(e) }; }
+    // the children's own school day (bayi-ai): SD, SMP, SMA, their parents' teaching, and the university (src/school.ts)
+    try { await kidsTick(ctx, id => [...pending.values()].some(p => p.agent === id), cityName); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'kids', message: safeMsg(e) }; }
     try { jobsTick(ctx); } catch (e) { ctx.log?.('state', `jobs: ${String((e as any)?.message || e).slice(0, 80)}`); }       // jobs for everyone (once), then the day's small job market (src/jobs.ts)
     try { reactToAspirations(ctx); } catch (e) { ctx.log?.('state', `aspirations: ${String((e as any)?.message || e).slice(0, 80)}`); } // the supporters hear the answer
     try { await newsTick(ctx); } catch (e) { ctx.log?.('state', `news: ${String((e as any)?.message || e).slice(0, 80)}`); } // Republic News from real events (src/news.ts)

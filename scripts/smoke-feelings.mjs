@@ -216,6 +216,7 @@ try {
   await romanceChecks();
   await meetSimulation();
   await confessMomentChecks();
+  await traineeVoiceChecks();
 } catch (e) { fail++; console.log('  FAIL crashed', e.stack); }
 
 // (23 Dec, note #22) "meet" and a 7-day simulation: 1,000 citizens in 5 cities with the bonds production has (158 of 160
@@ -341,6 +342,30 @@ async function confessMomentChecks() {
   const others = [dee, fay, hal].map(o => F.feelLine(S, o) + daily.dayPrompt(ctx, o).user).join('\n');
   check('confess moment: nothing of it reaches the prompts of those it is about (no "crush", no "confess", no "more than friends")', !/crush|confess|more than friend|feelings for/i.test(others), others.slice(0, 300));
   await confessSimulation();
+}
+
+// (owner, 29 Dec, "Tunggu lulus") a new citizen still at the university does not voice or back an aspiration until
+// they graduate: never offered on the menu (the 1-in-4 days included), a reply asking for it rests and changes nothing;
+// graduated, it comes back; an adult student of before (occupation student, no `enrolled`) is unchanged
+async function traineeVoiceChecks() {
+  const F = await import('../src/feelings.ts');
+  const daily = await import('../src/daily.ts');
+  F._resetFeelingsCaches();
+  const enrolledNow = () => ({ day: 1, via: 'birth', lessons: 0, right: 0, recent: '', graduated: null });
+  const tr = person('tv1', 'neura', { enrolled: enrolledNow(), occupation: 'student' });
+  const old = person('tv2', 'neura', { occupation: 'student' });
+  const adult = person('tv3', 'neura');
+  const S = { ...republic([tr, old, adult]), day: 30, academy: { rooms: [] }, police: { incidents: [], deploys: [], nextId: 1, crimes: 0 } };
+  const ctx = context(S);
+  const offeredDays = a => { let n = 0; for (let d = 0; d < 16; d++) { S.day = 30 + d; if (daily.menu(ctx, a).items.some(([id]) => id === 'voice')) n++; } S.day = 30; return n; };
+  const tN = offeredDays(tr), oN = offeredDays(old), aN = offeredDays(adult);
+  check('trainee voice: a citizen still in training is never offered "voice" (16 days); an adult student of before and an adult are, about 1 day in 4', tN === 0 && oN >= 1 && aN >= 1, JSON.stringify({ tN, oN, aN }));
+  const asp0 = JSON.stringify(S.aspirations || null);
+  await daily.doAct(ctx, tr, { act: 'voice', opinion: { topic: 'housing', scope: 'city', text: 'We need more homes near the university please' } }, 'test', ['voice'], { apply: [], run: [] });
+  await daily.doAct(ctx, tr, { act: 'voice', aspiration: 'asp-1' }, 'test', ['voice'], { apply: [], run: [] });
+  check('trainee voice: a reply asking to voice or back (also from a moment) rests: no aspiration voiced or backed', JSON.stringify(S.aspirations?.list || []) === JSON.stringify(JSON.parse(asp0 || 'null')?.list || []) && /could not right now/.test(tr.diary.at(-1)?.line || ''), JSON.stringify({ diary: tr.diary.at(-1), asp: S.aspirations }));
+  tr.enrolled.graduated = 30;
+  check('trainee voice: once graduated, "voice" is offered again like anyone (about 1 day in 4)', offeredDays(tr) >= 1, String(offeredDays(tr)));
 }
 
 // (28 Dec) 7 days like production day 49: ~240 crushes, 60 new crushes a day; the moment as the real code offers it

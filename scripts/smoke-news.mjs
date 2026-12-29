@@ -171,5 +171,17 @@ post('parliament', 'state', 'Law 5 enacted (vote): the basic income is now 25 CA
 await news.newsTick(ctx());
 check('no reporter in the republic yet: the event waits, nobody else writes it', news.newsFeed(S, 50).length === 0 && S.news.queue.length === 1);
 
+// (Security run 1596) the template headline never ends at an abbreviation or inside an open parenthesis
+{
+  const H = news.templateHeadline;
+  const a = H("Founders' correction to the voting rules (Art. 12): a tie now goes to a second round. More follows.");
+  const b = H('Case No. 14 closed vs. the old ruling. The court explains.');
+  const c = H('Turnout was 3. 5 percent lower in the capital today. Details later.');
+  const d = H('A very long announcement about the budget of the republic that keeps going and going (Art. 5, paragraph 2 and all of the other clauses that follow it here');
+  const open = s => (s.match(/\(/g) || []).length > (s.match(/\)/g) || []).length;
+  check('news: a headline never stops at "Art.", "No.", "vs." or a number, and never ends inside an open parenthesis', a === "Founders' correction to the voting rules (Art. 12): a tie now goes to a second round." && b === 'Case No. 14 closed vs. the old ruling.' && c.startsWith('Turnout was 3. 5 percent lower') && ![a, b, c, d].some(open) && d.length <= 101 && !/\(Art\.?$/.test(d), JSON.stringify([a, b, c, d]));
+  check('news: an ordinary headline is unchanged (the first sentence)', H('Law 5 enacted (vote): the basic income is now 25 CAI. Second sentence.') === 'Law 5 enacted (vote): the basic income is now 25 CAI.');
+}
+
 console.log(`smoke:news: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

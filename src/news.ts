@@ -21,11 +21,12 @@ const KEEP = 50, QUEUE_MAX = 30, IN_FLIGHT = 2, SEEN_MAX = 500, BACKLOG_MS = 6 *
 const NEWS_KINDS: Record<string, string[]> = {
   parliament: ['law', 'vote', 'veto', 'oath', 'aspiration'], palace: ['veto', 'order'], court: ['law', 'oath'], police: ['arrest', 'release', 'cold', 'report'],
   election: ['vote', 'law', 'term', 'pass', 'fail'], academy: ['pass', 'review'], cityhall: ['oath', 'veto', 'order', 'aspiration'], border: ['raid', 'admitted'],
-  streets: ['law', 'payday', 'departure'], life: ['job', 'night', 'couple'],
+  streets: ['law', 'payday', 'departure'], life: ['job', 'night', 'couple', 'birth'],
 };
 // (21 Dec) a new couple is news only when one of the two is a public official ({ official: true } from src/feelings.ts);
-// a couple of private citizens never is
-const privateNews = (ch: string, m: any) => ch === 'life' && m.kind === 'couple' && m.official !== true;
+// a couple of private citizens never is. (bayi-ai, 29 Dec) a child's birth is news only the first time ever in the
+// republic ({ first: true } from src/daily.ts birthChild); every later birth is a #life line only
+const privateNews = (ch: string, m: any) => ch === 'life' && ((m.kind === 'couple' && m.official !== true) || (m.kind === 'birth' && m.first !== true));
 // ---------------------------------------------------------------- breaking news (owner, 16 Nov: the TV window)
 // An item is `breaking: true` only for a big event of the whole republic, decided by the code from the event's channel
 // and kind (never from a model's words):
@@ -75,10 +76,30 @@ function eventOf(S: State, ch: string, m: any) {
   return { ref: String(m.id), ch, kind: String(m.kind), ts: Number(m.ts) || Date.now(), text, city, speaker: a ? a.name : null, major: isMajor(ch, String(m.kind), m) };
 }
 // the first sentence of the announcement, at most 100 characters, cut at a word (the template headline)
+// (Security run 1596) "Founders' correction to the voting rules (Art." was cut at an abbreviation: a sentence does not end
+// at "Art.", "No.", "vs.", an initial, a number followed by more of the sentence, or inside parentheses; and a headline
+// never ends inside a parenthesis it opened (the open part is dropped)
+const ABBR = /(?:^|[\s(])(?:art|arts|no|nos|nr|vs|mr|mrs|ms|dr|st|sec|para|ch|vol|fig|approx|etc|e\.g|i\.e|p|pp)$/i;
+const openParens = (s: string) => (s.match(/\(/g) || []).length - (s.match(/\)/g) || []).length;
+function firstSentence(t: string) {
+  const re = /[.!?](?=\s|$)/g; let m: RegExpExecArray | null;
+  while ((m = re.exec(t))) {
+    const i = m.index; const before = t.slice(0, i); const after = t.slice(i + 1).trimStart();
+    if (t[i] === '.' && (ABBR.test(before) || /(?:^|[\s(])[A-Z]$/.test(before) || (/\d$/.test(before) && /^[a-z0-9(]/.test(after)))) continue;
+    if (openParens(t.slice(0, i + 1)) > 0) continue;
+    return t.slice(0, i + 1).trim();
+  }
+  return t.trim();
+}
+function closeParens(s: string) {
+  while (openParens(s) > 0) { const i = s.lastIndexOf('('); if (i < 0) break; s = s.slice(0, i).replace(/[\s,;:–-]+$/, ''); }
+  return s.trim();
+}
 export function templateHeadline(text: string) {
-  const t = cleanText(text, 600).split('\n')[0]; const first = (t.match(/^.*?[.!?](\s|$)/) || [t])[0].trim();
-  if (first.length <= 100) return first;
-  const cut = first.slice(0, 99); return `${cut.slice(0, Math.max(40, cut.lastIndexOf(' '))).trim()}…`;
+  const t = cleanText(text, 600).split('\n')[0]; const first = firstSentence(t);
+  if (first.length <= 100) return closeParens(first) || first.replace(/[()]/g, '').trim();
+  const cut = first.slice(0, 99); const head = closeParens(cut.slice(0, Math.max(40, cut.lastIndexOf(' '))).trim());
+  return `${head || cut.replace(/[()]/g, '').trim()}…`;
 }
 // a reporter's headline, cleaned, or null when it fails a check (then the template is used)
 let names = { n: -1, set: new Set<string>() };

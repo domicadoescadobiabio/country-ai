@@ -12,7 +12,7 @@
 import { think, localOnline } from './brains.ts';
 import { borderCheck } from './military.ts';
 import { mischiefConsequence } from './underworld.ts';
-import { cleanText, clamp, round } from './util.ts';
+import { cleanText, clamp, round, isChild, isFamily } from './util.ts';
 import type { Ctx, State, Citizen, Romance } from './types.ts';
 
 export const MOODS = ['happy', 'calm', 'proud', 'loved', 'excited', 'lonely', 'sad', 'anxious', 'annoyed', 'grumpy', 'tired'] as const;
@@ -474,6 +474,8 @@ export const ROMANCE = {
   CRUSH_W: 0.6, TOGETHER_N: 3, WINDOW_DAYS: 7, CRUSH_CHANCE: 25, // percent, a fixed draw per pair and day
   CRUSHES_PER_DAY: ENVN('ROMANCE_CRUSHES_PER_DAY', 60, 0, 1000),
   CONFESS_PER_DAY: ENVN('ROMANCE_CONFESS_PER_DAY', 30, 0, 1000), CONFESS_PER_MIN: ENVN('ROMANCE_CONFESS_PER_MIN', 2, 0, 60),
+  OUTSIDE_CONFESS_PER_DAY: ENVN('ROMANCE_OUTSIDE_CONFESS_PER_DAY', 10, 0, 1000), // to or from agents from outside (F5)
+  OUTSIDE_CRUSHES_PER_DAY: ENVN('ROMANCE_OUTSIDE_CRUSHES_PER_DAY', 20, 0, 1000), // crushes with an agent from outside on either side
   CRUSH_MIN_DAYS: 1, CONFESS_GAP_DAYS: 3, NO_COOLDOWN: 5, EXPIRED_COOLDOWN: 1, NO_MAX: 2,
   WAIT_MS: 30 * 60000,                     // an answer not back in 30 minutes has expired
   PARTNER_W: 0.7, DECAY_PER_DAY: 0.02, LEAVE_LOW_W: 0.3, LEAVE_EVERY_DAYS: 5, AFTER_BREAKUP_DAYS: 7, EX_DAYS: 30,
@@ -518,17 +520,28 @@ export function romanceView(S: State) {
 }
 const ro = (a: Citizen): Romance => (a.romance ||= { crush: null, partner: null, refusedBy: {}, exes: {} });
 const inTraining = (a: Citizen) => !!(a as any)?.enrolled && (a as any).enrolled.graduated == null;
-// an adult who may take part at all: here, free, not still in training, not an agent whose brain bills its owner
-export const romanceAdult = (a: Citizen | null | undefined) => !!a && a.status === 'free' && !inTraining(a) && a.brain?.type !== 'hosted';
-// who may have a crush and confess: daily life thinks for them (no office, no own brain, not the underworld)
-const canConfess = (a: Citizen) => romanceAdult(a) && !a.brain && !a.office && (a.faction || 'civilian') !== 'underworld';
+// (owner, 29 Dec, bayi-ai F4/D) an agent from outside (registered or immigrant) may have a crush, confess, be a partner
+// and a parent, with its own brain (its inbox, or its owner's key, inside its daily cap); its owner cannot order it
+export const isOutsider = (a: any) => a?.origin === 'registered' || a?.origin === 'immigrant';
+// whose own brain may take part: none (the state thinks for them), a remote one (its own inbox, as before), or any brain
+// of an agent from outside (a hosted one answers with its owner's key, inside its cap); any other own brain: not
+const brainMayLove = (a: any) => !a?.brain || a.brain.type === 'remote' || isOutsider(a);
+// an adult who may take part at all: here, free, not still in training, never a child (F9, a second fence: children
+// live in S.children)
+export const romanceAdult = (a: Citizen | null | undefined) => !!a && a.status === 'free' && !inTraining(a) && !isChild(a) && brainMayLove(a);
+// who may have a crush and confess: no office, not the underworld; daily life thinks for them, or an agent from outside
+// chooses it in its own decision question (careers.ts)
+const canConfess = (a: Citizen) => romanceAdult(a) && (!a.brain || isOutsider(a)) && !a.office && (a.faction || 'civilian') !== 'underworld';
+// a confession an agent from outside starts has its own day's quota, apart from the citizens' 30 (F5)
+const fromOutside = (a: Citizen) => isOutsider(a);
+const withOutside = (a: Citizen, b: Citizen) => fromOutside(a) || fromOutside(b); // either side from outside: the outside quota
 // the partner, only if both sides say so; a one-sided record is mended here (and counted)
 export function partnerOf(S: State, a: Citizen | null | undefined): Citizen | null {
   const id = a?.romance?.partner; if (!id) return null;
   const o = citizenOf(S, id);
-  // a partner who is gone for good (left the country, account removed) or whose brain now bills an owner (hosted):
-  // the couple ends cleanly on both sides, counted, with no breakup line (nobody chose it)
-  if (!o || a.brain?.type === 'hosted' || o.brain?.type === 'hosted') {
+  // a partner who is gone for good (left the country, account removed), who may no longer be in a couple (an own brain
+  // that is not an agent from outside), or family: the couple ends cleanly on both sides, counted, no breakup line
+  if (!o || !brainMayLove(a) || !brainMayLove(o) || isFamily(a, o)) {
     for (const x of [a!, o].filter(Boolean) as Citizen[]) { const r = x.romance; if (r && (r.partner === id || r.partner === a!.id)) { r.partner = null; r.partnerSince = null; r.wronged = null; } }
     for (const [x, yId] of [[a!, id], [o, a!.id]] as const) { const b = x?.bonds?.find(y => y.id === yId); if (x && b && b.kind === 'partner') upsert(S, x, yId, 0, null, true); }
     const R = romanceStats(S); R.couples.ended++; R.endedGone = (R.endedGone || 0) + 1; R.couples.now = Math.max(0, R.couples.now - 1);
@@ -581,7 +594,9 @@ export function together(S: State, a: Citizen, b: Citizen) {
 // PICK: out of 10, how often the closest, the second and the third are named (tuned by the 7-day simulation in
 // scripts/smoke-feelings.mjs); closeness counts both ways (a friendship that is mutual meets from both sides)
 export const MEET = { MIN_W: 0.35, W: 0.05, KEEP_DAYS: 2, PICK: [4, 3, 3], BACK: 5 }; // BACK: out of 10, meet back a close friend who spent time with you since yesterday
-const meetable = (S: State, a: Citizen, b: Citizen | null) => !!b && b !== a && b.status === 'free' && b.city === a.city && !b.brain;
+// (an agent from outside may be met too, bayi-ai D; never a child: children live in S.children, isChild the second fence)
+const meetable = (S: State, a: Citizen, b: Citizen | null) => !!b && b !== a && b.status === 'free' && b.city === a.city && (!b.brain || isOutsider(b)) && !isChild(b) && !isChild(a);
+// (meeting stays as before for everyone else: a remote agent without an origin from outside is not met)
 export function meetTarget(S: State, a: Citizen) {
   if (!a || a.status !== 'free') return null;
   const p = partnerOf(S, a); if (meetable(S, a, p)) return p;
@@ -607,16 +622,19 @@ export function meetUp(S: State, a: Citizen, b: Citizen) {
   return true;
 }
 function maybeCrush(S: State, a: Citizen, b: Citizen) {
-  if (!canConfess(a) || !romanceAdult(b) || partnerOf(S, a) || partnerOf(S, b)) return false;
+  if (!canConfess(a) || !romanceAdult(b) || isFamily(a, b) || partnerOf(S, a) || partnerOf(S, b)) return false;
   const r = a.romance;
   if (r?.crush || (r?.cooldownUntil ?? -1) > S.day || (r?.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX || (r?.exes?.[b.id] ?? -1) > S.day) return false;
   if ((b.romance?.exes?.[a.id] ?? -1) > S.day) return false;
   const bd = bondOf(a, b.id); if (!bd || bd.w < ROMANCE.CRUSH_W || (Number(bd.n) || 0) < ROMANCE.TOGETHER_N || STICKY.has(bd.kind)) return false;
-  const R = romanceStats(S); if (R.today.crushes >= ROMANCE.CRUSHES_PER_DAY) return false;
+  // (Security run 1596) a crush with an agent from outside on either side has its own day's room, so outsiders never use
+  // up the citizens' ROMANCE_CRUSHES_PER_DAY
+  const R = romanceStats(S); const out = withOutside(a, b);
+  if (out ? (R.today.outsideCrushes || 0) >= ROMANCE.OUTSIDE_CRUSHES_PER_DAY : R.today.crushes >= ROMANCE.CRUSHES_PER_DAY) return false;
   if (fnv(`crush|${a.id}|${b.id}|${S.day}`) % 100 >= ROMANCE.CRUSH_CHANCE) return false;
   const me = ro(a); me.crush = b.id; me.crushSince = S.day;
   setKind(S, a, b.id, 'crush');
-  R.crushes.formed++; R.today.crushes++;
+  R.crushes.formed++; if (out) R.today.outsideCrushes = (R.today.outsideCrushes || 0) + 1; else R.today.crushes++;
   return true;
 }
 // the crush a citizen may confess to now, or null (a crush that faded or can no longer be is cleared here)
@@ -625,10 +643,12 @@ export function confessTarget(S: State, a: Citizen, now = Date.now()) {
   if (r.pending && now - (r.pending.at || 0) > ROMANCE.WAIT_MS) expireConfession(S, a, r.pending.qid);
   if (!r.crush || r.pending || !canConfess(a) || partnerOf(S, a)) return null;
   const b = citizenOf(S, r.crush); const bd = b && bondOf(a, b.id);
-  if (!b || !bd || bd.kind !== 'crush' || S.day - lastDay(S, bd) > ROMANCE.WINDOW_DAYS || (r.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX) { clearCrush(S, a, true); return null; }
-  if (!romanceAdult(b) || partnerOf(S, b) || b.brain?.type === 'hosted') return null;
+  if (!b || !bd || bd.kind !== 'crush' || S.day - lastDay(S, bd) > ROMANCE.WINDOW_DAYS || (r.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX || isFamily(a, b)) { clearCrush(S, a, true); return null; }
+  if (!romanceAdult(b) || partnerOf(S, b)) return null;
   if (S.day - (r.crushSince ?? S.day) < ROMANCE.CRUSH_MIN_DAYS || S.day - (r.lastConfessDay ?? -99) < ROMANCE.CONFESS_GAP_DAYS || (r.cooldownUntil ?? -1) > S.day) return null;
-  if (romanceStats(S).today.confess >= ROMANCE.CONFESS_PER_DAY) return null;
+  const T = romanceStats(S).today;
+  // a confession from or TO an agent from outside counts in the outside room (Security run 1596), never the citizens' 30
+  if (withOutside(a, b) ? (T.outsideConfess || 0) >= ROMANCE.OUTSIDE_CONFESS_PER_DAY : T.confess >= ROMANCE.CONFESS_PER_DAY) return null;
   return b;
 }
 // the confession leaves: the answer is asked of the other's own brain (src/daily.ts queues it); null when it cannot now
@@ -637,7 +657,8 @@ export function startConfession(S: State, a: Citizen, b: Citizen, qid: string, n
   if (now - romanceMinute.at >= 60000) { romanceMinute.at = now; romanceMinute.n = 0; }
   if (romanceMinute.n >= ROMANCE.CONFESS_PER_MIN) return null;
   romanceMinute.n++;
-  const R = romanceStats(S); R.confess.made++; R.today.confess++;
+  const R = romanceStats(S); R.confess.made++;
+  if (withOutside(a, b)) R.today.outsideConfess = (R.today.outsideConfess || 0) + 1; else R.today.confess++;
   const r = ro(a); r.pending = { qid, to: b.id, at: now }; r.lastConfessDay = S.day;
   return answerPrompt(S, b, a, qid);
 }
@@ -660,7 +681,7 @@ export function answerConfession(ctx: Ctx, b: Citizen, fromId: string, qid: stri
   if (!a || !r?.pending || r.pending.qid !== qid || r.pending.to !== b?.id) return 'stale';
   let ans = '';
   if (text) { const j = ctx.llm?.json?.(text) || (() => { try { return JSON.parse(String(text)); } catch { return null; } })(); ans = String(j?.answer ?? '').toLowerCase().trim(); }
-  const still = romanceAdult(a) && romanceAdult(b) && !partnerOf(S, a) && !partnerOf(S, b) && citizenOf(S, b.id) === b;
+  const still = romanceAdult(a) && romanceAdult(b) && !isFamily(a, b) && !partnerOf(S, a) && !partnerOf(S, b) && citizenOf(S, b.id) === b;
   if (!still || (ans !== 'yes' && ans !== 'no')) { expireConfession(S, a, qid); return 'expired'; }
   r.pending = null;
   if (ans === 'no') {

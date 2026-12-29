@@ -17,7 +17,7 @@ import { FIELD_IDS, fieldName, talentsOf, topFields } from './population.mjs';
 import { ROLES } from './roles.mjs';
 import { CITIES } from './cities.ts';
 import { isStudent, assignStudents } from './school.ts';
-import { clamp } from './util.ts';
+import { clamp, isChild } from './util.ts';
 import { learn } from './feelings.ts'; // lessons from what went wrong (a job lost), read at call time only
 import { activeEffects } from './policies.ts'; // 'hire' policies (Nation box, ticket #774): read at call time only
 import type { Ctx, State, Citizen } from './types.ts';
@@ -146,7 +146,7 @@ export function jobPlaceNow(S: State, a: Citizen, hour: number, night: boolean):
 }
 
 // ---------------------------------------------------------------- first assignment (once) and the daily job market
-const eligibleAdult = (a: Citizen) => !!a && !a.office && !isStudent(a);
+const eligibleAdult = (a: Citizen) => !!a && !a.office && !isStudent(a) && !isChild(a); // (a child never works: F9)
 const fit = (a: Citizen, j: Job) => { const apt = talentsOf(a).aptitude; return (j.fields.length ? Math.max(...j.fields.map(f => apt[f] ?? 0.5)) : 0.5) + unit(`fit|${j.id}|${a.id}`) * 0.01; };
 // quotas of one city: the weights scaled to its working adults (largest remainder, so they add up exactly)
 export function cityQuotas(city: string, workers: number) {

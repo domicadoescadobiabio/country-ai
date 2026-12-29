@@ -111,7 +111,9 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, registerIp = 
     const L = a.ownLife || {};
     return { id: a.id, name: a.name, bio: a.bio, city: a.city, office: a.office, status: a.status, path: a.faction === 'underworld' ? 'criminal' : 'civilian', heat: a.heat || 0, wallet: Math.round(a.wallet), traits: a.traits, joinedDay: a.joinedDay, skill: a.skill || {}, practice: a.practice || {}, quals: a.quals || {}, lessons: a.lessons, career: { ...careerView(ctx.S, a), brain: publicBrain(a.brain, { owner: true }) }, // the owner's own view (keyHint)
       solana: sol, ...(sol?.by === 'owner' ? {} : { solana_note: sol ? PROJECT_WALLET_NOTE : `${WALLET_FIRST_ANSWER} ${PROJECT_WALLET_NOTE}` }),
-      training: L.subjects || [], last_decision: L.last || null }; // training: the ids its human chose (the list: GET /api/v1/training)
+      training: L.subjects || [], last_decision: L.last || null, // training: the ids its human chose (the list: GET /api/v1/training)
+      // (bayi-ai, G4) its children, read only: id, name and school stage; never the upbringing or any answer of the family question
+      children: (Array.isArray(a.children) ? a.children : []).slice(0, 4).map(id => { const k = ctx.person?.(id); return k ? { id: k.id, name: k.name, stage: k.childhood?.stage || null } : { id: String(id).slice(0, 40), gone: true }; }) };
   }
   function home(a) {
     const { S } = ctx;
@@ -160,7 +162,8 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, registerIp = 
   // departed ids: a Set in memory, saved as the array S.departedIds (population.mjs reads that one)
   let departed = null;
   const departedSet = () => (departed ||= new Set(ctx.S.departedIds || []));
-  const nameTaken = id => !id || ['state', 'visitor', 'me'].includes(id) || !!ctx.agent(id) || ownsWallet(id) || departedSet().has(id);
+  // (F3, #1795) ctx.idTaken is the one id check: citizens, children, departed, wallet owners, the children's namespace
+  const nameTaken = id => !id || ['state', 'visitor', 'me'].includes(id) || !!ctx.agent(id) || ownsWallet(id) || departedSet().has(id) || !!ctx.idTaken?.(id);
   // (Security run 1506) registrations a republic day per address, deleted agents included (a register-delete loop
   // would burn the project's wallet spares): S.border.regToday = { day, n: { <address hash>: count } }
   const REG_PER_DAY = 10;

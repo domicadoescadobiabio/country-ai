@@ -11,7 +11,8 @@ import { think, publicBrain } from './brains.ts';
 import { borderCheck } from './military.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { retireModels, isField, fieldSkill, FIELD_IDS, fieldName } from './population.mjs';
-import { pick, round, cleanText, cai, clamp } from './util.ts';
+import { pick, round, cleanText, cai, clamp, isChild } from './util.ts';
+import { meetTarget, meetUp, confessTarget, partnerOf } from './feelings.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 const SCALE = clamp(Number(process.env.CAREER_DAYS_SCALE) || 1, 0.01, 100);
@@ -237,6 +238,7 @@ export async function act(ctx: Ctx, a: Citizen, input: any) {
     return declare(ctx, a, target.id, input.manifesto || null, input.engine || 'agent');
   }
   if (action === 'work') {
+    if (isChild(a)) return { ok: false, error: 'a child does not work' }; // a second fence (F9): children live in S.children
     if (a.workedDay === S.day) return { ok: false, error: 'already worked an extra shift today' };
     a.workedDay = S.day;
     // work in a field (owner, 13 Nov): skill in it pays up to 50% more, and using a field keeps it from fading
@@ -379,6 +381,15 @@ function menuFor(ctx: Ctx, a: Citizen) {
     if ((a.faction || 'civilian') === 'underworld' && a.crimeDay !== S.day) m.push({ key: 'crime', line: '- crime: your one move today ("crime": theft|fraud|bribe|smuggle|sabotage|lie_low, "target": a citizen id, "amount": CAI)' });
   }
   if ((a as any).romance?.partner) m.push({ key: 'break_up', line: '- break_up: end your relationship' });
+  // (bayi-ai D, owner 29 Dec) its own life with others, by its own choice: an hour with someone close (time together is
+  // how a crush can grow), and telling its crush how it feels (the other answers with their own brain). Offered only
+  // when possible now; checked again when acted on. The family question comes to its inbox by itself (kind 'family').
+  if (free) {
+    const friend = L.meetDay !== S.day ? meetTarget(S, a) : null;
+    if (friend) m.push({ key: 'meet', line: `- meet: spend an hour with ${friend.name}, ${partnerOf(S, a)?.id === friend.id ? 'your partner' : 'someone close to you'} (no cost, once a day)` });
+    const crush = confessTarget(S, a);
+    if (crush) m.push({ key: 'confess', line: `- confess: tell ${crush.name} how you feel about them (they answer with their own mind; a no is possible)` });
+  }
   m.push({ key: 'rest', line: '- rest: do nothing now' });
   return shuffled(m);
 }
@@ -433,6 +444,13 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
     if (!j || !q.menu.includes(want)) { L.last = { day: S.day, kind: 'action', ok: false, error: res.text ? 'not an action of the menu: rested' : 'no answer in time: rested' }; return; }
     let out: any;
     if (want === 'study') out = await trainingStep(ctx, a, String(j.subject || j.office || ''));
+    else if (want === 'meet') {
+      const b = L.meetDay !== S.day ? meetTarget(S, a) : null;
+      out = b && meetUp(S, a, b) ? ((L.meetDay = S.day), { ok: true }) : { ok: false, error: 'nobody close is around now' };
+    } else if (want === 'confess') {
+      const D: any = await import('./daily.ts');
+      out = D.confessFromOutside(ctx, a) ? { ok: true } : { ok: false, error: 'not the moment now' };
+    }
     else if (want === 'crime') {
       // its own move only: an unknown one is refused (planCrime would otherwise pick one for it)
       const U = await import('./underworld.ts'); const crime = String(j.crime || '');

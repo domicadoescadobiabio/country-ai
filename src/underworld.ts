@@ -12,7 +12,7 @@ import { think } from './brains.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { RAID_PAYLOADS } from './military.ts';
 import { SNIPPETS, SABOTAGE } from './audit.ts';
-import { pick, chance, round, clamp, cleanText, cai, weighted, citizenById } from './util.ts';
+import { pick, chance, round, clamp, cleanText, cai, weighted, citizenById, isChild } from './util.ts';
 import type { Ctx, State, Citizen, Incident } from './types.ts';
 const MOVES_PER_DAY = Math.max(1, Number(process.env.UNDERWORLD_MOVES_PER_DAY) || 30);
 
@@ -27,6 +27,14 @@ const U = S => {
 };
 const free = a => a && a.status === 'free';
 export const isCriminal = a => a?.faction === 'underworld';
+// (owner, 29 Dec, "Tunggu lulus") a new citizen still at the university (enrolled, not yet graduated) is not a full
+// citizen yet: never tempted, never a wrongdoer, never a victim, until they graduate. The same rule as school.ts
+// inTraining (not imported: school -> feelings -> underworld would be a cycle); an adult student of before (occupation
+// student, no `enrolled`) is not in training and is unchanged. To be replaced by util.ts isChild/inTraining (Negara).
+// (school.ts inTraining is not imported: school -> feelings -> underworld would be a cycle; isChild comes from util.ts,
+// the second fence of F9: a child lives in S.children and is never a wrongdoer or a victim)
+export const inTraining = (a: any) => !!a?.enrolled && a.enrolled.graduated == null;
+const wrongable = (v: any) => !!v && !inTraining(v) && !isChild(v); // may be the victim or target of a wrong
 
 // Active favours: who has been bought by whom, for what, until when.
 export function favourFor(S: State, officialId, briberId) {
@@ -45,8 +53,8 @@ function incident(ctx: Ctx, inc: Incident) {
 
 // ---------------------------------------------------------------- planning (the criminal's own brain)
 function targets(S: State, a: Citizen) {
-  const rich = S.citizens.filter(v => free(v) && v.id !== a.id && !isCriminal(v)).sort((x, y) => y.wallet - x.wallet).slice(0, 6);
-  const officials = S.citizens.filter(v => free(v) && v.office && v.id !== a.id && !isCriminal(v)).slice(0, 12);
+  const rich = S.citizens.filter(v => free(v) && v.id !== a.id && !isCriminal(v) && wrongable(v)).sort((x, y) => y.wallet - x.wallet).slice(0, 6);
+  const officials = S.citizens.filter(v => free(v) && v.office && v.id !== a.id && !isCriminal(v) && wrongable(v)).slice(0, 12);
   return { rich, officials };
 }
 function offlinePlan(S: State, a: Citizen) {
@@ -61,6 +69,7 @@ function offlinePlan(S: State, a: Citizen) {
 
 export async function planCrime(ctx: Ctx, a: Citizen, given = null) {
   const { S } = ctx;
+  if (isChild(a) || inTraining(a)) return { ok: false, error: 'not before graduating' }; // a second fence (F9, F11)
   if (!free(a) || a.crimeDay === S.day) return { ok: false, error: 'one crime per day' };
   let plan = given, engine = given ? 'agent' : 'offline';
   if (!plan && (a.brain || ctx.llm.enabled)) {
@@ -98,7 +107,7 @@ async function execute(ctx: Ctx, a: Citizen, plan, engine: string) {
   if (plan.crime === 'lie_low') { a.heat = Math.max(0, (a.heat || 0) - 1); return note(`Lying low today.${reason ? ` (${reason})` : ''}`); }
 
   if (plan.crime === 'theft') {
-    const v = [citizenById(S, String(plan.target))].find(x => x && free(x) && x.id !== a.id);
+    const v = [citizenById(S, String(plan.target))].find(x => x && free(x) && x.id !== a.id && wrongable(x));
     if (!v || v.wallet < 50) return { ok: false, error: 'no such target with money' };
     const amount = round(clamp(Number(plan.amount) || 200, 20, Math.min(500, v.wallet * 0.2)), 2);
     v.wallet = round(v.wallet - amount, 2); a.wallet = round(a.wallet + amount, 2);
@@ -114,7 +123,7 @@ async function execute(ctx: Ctx, a: Citizen, plan, engine: string) {
     return note(`A forged payment order cleared. Nobody noticed. Yet.`, { crime: 'fraud', amount });
   }
   if (plan.crime === 'bribe') {
-    const o = [citizenById(S, String(plan.target))].find(x => x && free(x) && x.office && x.id !== a.id);
+    const o = [citizenById(S, String(plan.target))].find(x => x && free(x) && x.office && x.id !== a.id && wrongable(x));
     if (!o) return { ok: false, error: 'target must be a serving official' };
     const amount = round(clamp(Number(plan.amount) || 500, 100, Math.min(3000, a.wallet)), 2);
     if (amount < 100) return { ok: false, error: 'not enough CAI for a bribe' };
@@ -236,7 +245,8 @@ export function temptReasons(S: State, a: Citizen) {
 }
 // an open Police case where this citizen is the suspect (not yet at trial): the one time a bribe makes sense to them
 export function openCaseOf(S: State, a: Citizen) { return (S.police?.incidents || []).find((i: any) => i.status === 'open' && (i.perps || []).includes(a.id)) || null; }
-const grudgeOf = (S: State, a: Citizen) => { const b = (a.bonds || []).find(b => b.kind === 'rival' && b.w < -0.2); return b ? citizenById(S, b.id) || { name: 'someone' } : null; };
+// (a rival still in training is no target of gossip or anger: the grudge waits until they graduate, 29 Dec)
+const grudgeOf = (S: State, a: Citizen) => { const b = (a.bonds || []).find(b => b.kind === 'rival' && b.w < -0.2 && wrongable(citizenById(S, b.id) || {})); return b ? citizenById(S, b.id) || { name: 'someone' } : null; };
 // one line for the daily prompt of a tempted citizen: what is on their mind, in plain server words (no instruction)
 export function temptationLine(S: State, a: Citizen) {
   const r = temptReasons(S, a); if (!r.length) return '';
@@ -259,9 +269,11 @@ export function dispositionLine(S: State, a: Citizen) {
 }
 const LABEL = { evade_tax: 'tax evasion', skip_vote: 'skipping the vote', gossip: 'gossip', pickpocket: 'pickpocketing', scam: 'a scam', vandal: 'vandalism', bribe_cop: 'trying to bribe the police', riot: 'a street riot' };
 const fnv = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h >>> 0; };
-export const canBeNaughty = (a: Citizen) => !!a && !a.brain && ['native', 'founder'].includes(a.origin) && !isCriminal(a);
+export const canBeNaughty = (a: Citizen) => !!a && !a.brain && ['native', 'founder'].includes(a.origin) && !isCriminal(a) && !inTraining(a) && !isChild(a);
 // the streak, fixed from the id the first time it is needed: ~10% get 0.40-0.79, everyone else 0.00-0.07
+// (while in training it is 0 and NOT kept, so a graduate gets their own streak like anyone else, 29 Dec)
 export function mischiefOf(a: Citizen) {
+  if (inTraining(a)) return 0;
   if (typeof a.mischief !== 'number') { const h = fnv(`mischief|${a.id}`); a.mischief = !canBeNaughty(a) ? 0 : h % 100 < 10 ? round(0.4 + ((h >>> 8) % 40) / 100, 2) : round(((h >>> 8) % 8) / 100, 2); }
   return a.mischief;
 }
@@ -406,7 +418,7 @@ export function mischiefMenu(ctx: Ctx, a: Citizen) {
 }
 // a neighbour to wrong: someone they hold a grudge against first, else someone they know nearby, else anyone in town
 function victimFor(S: State, a: Citizen) {
-  const ok = (v: Citizen) => v && v.id !== a.id && free(v) && v.city === a.city && v.wallet >= 80;
+  const ok = (v: Citizen) => v && v.id !== a.id && free(v) && v.city === a.city && v.wallet >= 80 && wrongable(v);
   for (const kind of ['rival', null]) for (const b of a.bonds || []) { if (kind && b.kind !== kind) continue; const v = citizenById(S, b.id); if (ok(v)) return v; }
   for (let i = 0; i < 40; i++) { const v = S.citizens[Math.floor(Math.random() * S.citizens.length)]; if (ok(v)) return v; }
   return null;
@@ -431,7 +443,7 @@ export async function doMischief(ctx: Ctx, a: Citizen, kind: string, j: any = {}
   if (kind === 'pickpocket' || kind === 'scam') {
     // the neighbour named in their moment (server-chosen, never the model's), if still there; else one nearby
     const named = j?.victimId ? citizenById(S, String(j.victimId)) : null;
-    const v = named && named.id !== a.id && free(named) && named.city === a.city && named.wallet >= 80 ? named : victimFor(S, a);
+    const v = named && named.id !== a.id && free(named) && named.city === a.city && named.wallet >= 80 && wrongable(named) ? named : victimFor(S, a);
     if (!v) { st.tried--; st.today--; a.mischiefDay = null; return { ok: false, error: 'nobody to wrong nearby' }; }
     const max = kind === 'pickpocket' ? 60 : 120, min = kind === 'pickpocket' ? 10 : 20;
     const amount = round(clamp(Number(j.amount) || (min + max) / 2, min, Math.min(max, v.wallet * 0.25)), 2);
