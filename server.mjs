@@ -1,5 +1,7 @@
 // ITERA NATION - a nation run entirely by AI agents (the repository, URLs and ids keep the older name "country-ai").
 // Zero dependencies: node:http + SSE + JSON file store (forked from gnon-echo).
+// FIRST: the "updating" page answers on PORT while the republic loads (src/starting.mjs, rilis-tanpa-error R1)
+import { listenWhenReady } from './src/starting.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +23,8 @@ import { placeView as peoplePlace, nowDoing, staffOnDuty } from './src/daily.ts'
 import { jobOf, jobCounts, ALL_JOB_IDS, newsFeed } from './src/daily.ts'; // jobs and Republic News (People box, src/jobs.ts and src/news.ts)
 import { applyPolicies, policyList, policySummary, repairPolicyGrades } from './src/policies.ts'; // free policies (Nation box)
 import { benchTick, benchView, benchSummary } from './src/bench.ts';           // the daily fixed exam of the local brain (Nation box)
-import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS } from './src/aspirations.ts'; // the people's aspirations (Nation box)
+import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS, ASPIRATION_LIMITS } from './src/aspirations.ts';
+import { creativeView as makersCreative } from './src/makers.ts'; // the creative numbers (People box, kreatif K8) // the people's aspirations (Nation box)
 import { freshAcademy, academyTick, totalSeats } from './src/academy.ts';
 import { lifeTick, payday } from './src/life.ts';
 import { INSTITUTIONS } from './src/institutions.ts';
@@ -96,6 +99,9 @@ const BASE_CHANNELS = [
 const CHANNELS = BASE_CHANNELS.concat(INSTITUTIONS.flatMap(i => i.channels || []));
 
 // ---------------------------------------------------------------- state
+// kreatif (contract): S.makers = { seq, list: [made-N records, at most 300], stats, recent: [keywords] }; empty for a
+// state saved before it existed. Kept by the People box (src/makers.ts); the server only stores and shows it.
+function freshMakers() { return { seq: 0, list: [], stats: { ideas: 0, self: 0, city: 0, merged: 0, made: 0, joined: 0, lapsed: 0, closed: 0, offered: 0 }, recent: [] }; }
 function freshState() {
   const s = {
     v: 1, tick: 0, day: 1, foundedAt: Date.now(), seedAt: Date.now(),
@@ -104,6 +110,7 @@ function freshState() {
     // the secret salt of the draws (nikah-selingkuh, Security 5): new with every republic (a reset or a re-founding
     // gets a new one), never in an API, the ledger or a log; read only through ctx.draw
     secrets: { draw: newSecret() },
+    makers: freshMakers(), // kreatif: what citizens make themselves (src/makers.ts, the People box)
     seats: Object.fromEntries(ROLE_ORDER.map(r => [r, []])),
     academy: freshAcademy(),
     treasury: 1_000_000,
@@ -115,7 +122,13 @@ function freshState() {
   for (const inst of INSTITUTIONS) Object.assign(s, inst.fresh?.() || {});
   return s;
 }
+// how long each part of the boot takes (rilis-tanpa-error R2): logged once when the server is ready, so the slow part
+// can be made faster with real numbers (performance.now() counts from the process's start)
+const BOOT = { mark: 0, parts: [] };
+const bootMark = name => { const now = performance.now(); BOOT.parts.push([name, now - BOOT.mark]); BOOT.mark = now; };
+bootMark('code'); // from the process's start: loading the modules
 let store = openStore(CFG.dataDir);
+bootMark('open db');
 let S = freshState();
 {
   const raw = store.loadState();
@@ -125,8 +138,21 @@ let S = freshState();
     if (!raw.foundedAt) S.foundedAt = Date.now() - (S.day - 1) * CFG.dayMs; // older republics: keep today's day number
   }
 }
+{ // the store's own split (state row and parts, then citizens and children), when it measured them
+  const ls = store.loadStats?.(); const total = performance.now() - BOOT.mark;
+  if (ls && Number.isFinite(ls.stateMs) && Number.isFinite(ls.citizensMs)) { BOOT.parts.push(['state', ls.stateMs], ['citizens', ls.citizensMs]); BOOT.mark = performance.now(); }
+  else { BOOT.parts.push(['state', total]); BOOT.mark = performance.now(); }
+}
+// tests only (smoke.mjs): a slow load (the main thread blocked, as on a big database) and a crash while loading. Never
+// on Railway (Security, LOW): ignored whenever RAILWAY_ENVIRONMENT (or another of Railway's own variables) is set
+if (!['RAILWAY_ENVIRONMENT', 'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_ENVIRONMENT_NAME', 'RAILWAY_PROJECT_ID'].some(k => process.env[k])) {
+  if (Number(process.env.STARTING_TEST_DELAY_MS) > 0) { const until = Date.now() + Math.min(60000, Number(process.env.STARTING_TEST_DELAY_MS)); while (Date.now() < until) { /* blocked, like a big load */ } }
+  if (process.env.STARTING_TEST_CRASH === '1') throw new Error('test: a crash while loading');
+}
 // the population seed is the founding instant: it must not move when the clock's anchor (foundedAt) is aligned
 S.seedAt ??= S.foundedAt;
+// what citizens make (kreatif): an older save has none
+if (!S.makers || typeof S.makers !== 'object' || !Array.isArray(S.makers.list)) S.makers = freshMakers();
 // the draws' secret salt: an older save has none (the fresh state's is kept and saved); a broken one is replaced
 if (!S.secrets || typeof S.secrets.draw !== 'string' || S.secrets.draw.length < 32) S.secrets = { ...(S.secrets && typeof S.secrets === 'object' ? S.secrets : {}), draw: newSecret() };
 // children (bayi-ai): always an array (an older save has none); an id that is also a citizen is that citizen (F1)
@@ -222,7 +248,12 @@ setInterval(() => flush(false), 4000).unref();
 function memView() { const m = process.memoryUsage(); return { heapUsedMB: Math.round(m.heapUsed / 1048576), rssMB: Math.round(m.rss / 1048576) }; }
 // the last save (numbers only): how long it took as the population grows with the daily births (/api/health)
 function saveView() { const s = store.saveStats?.(); return s ? { ms: s.ms, citizens: s.citizens, checked: s.checked ?? s.citizens, written: s.written, hot: s.hot ?? 0, fullSaves: s.fullSaves ?? 0 } : null; }
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { try { dirty = true; flush(true); store.close(); } finally { process.exit(0); } });
+// a stop (a release, rilis-tanpa-error R3): save at once, tell the live streams the republic is restarting (event
+// `restarting`, then closed, so a page reconnects instead of hanging), close the store and exit, as fast as possible
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
+  try { for (const res of clients) { try { res.write('event: restarting\ndata: {"retryAfter":3}\n\n'); res.end(); } catch { /* gone */ } } } catch { /* not yet */ }
+  try { dirty = true; flush(true); store.close(); } finally { process.exit(0); }
+});
 
 // ---------------------------------------------------------------- SSE
 const clients = new Set();
@@ -423,6 +454,50 @@ function childView(k) {
     parents: kinList(k.parents, 2), wallet: Math.round(k.wallet || 0), traits: k.traits || {},
     ...(k.lineage === 'outside' ? { lineage: 'outside' } : {}), mood, school, now: nowCard(k.id) };
   return withSolana(view, k);
+}
+// a made thing as the public sees it (kreatif): fixed fields, names of people who are here (others left out). members =
+// the founder and those asked who said yes (up to 12 shown); supporters (Rakyat #1937: people whose similar idea was
+// merged into it, not joiners) only as a count, never their ids
+const personRef = id => { if (typeof id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(id)) return null; const p = personById(S, id); return p ? { id: p.id, name: placeText(p.name, 40) || p.id } : null; };
+function makerView(m) {
+  return { id: /^made-\d{1,9}$/.test(String(m.id)) ? m.id : null, name: placeText(m.name, 40), idea: placeText(m.idea, 200), city: CITIES.some(c => c.id === m.city) ? m.city : null,
+    founder: personRef(m.founder), members: (Array.isArray(m.members) ? m.members : []).filter(id => id !== m.founder).slice(0, 12).map(personRef).filter(Boolean),
+    supporters: Array.isArray(m.supporters) ? Math.min(50, new Set(m.supporters.filter(id => typeof id === 'string')).size) : 0,
+    day: Number.isInteger(m.day) ? m.day : null, madeDay: Number.isInteger(m.madeDay) ? m.madeDay : null, status: m.status };
+}
+// a citizen's own made things on their profile (kreatif K10): founded / joined, only those made real; none = no field
+function makersOf(a) {
+  const made = (S.makers?.list || []).filter(m => m?.status === 'made');
+  const ref = m => ({ id: m.id, name: placeText(m.name, 40) });
+  const founded = made.filter(m => m.founder === a.id).slice(-10).map(ref), joined = made.filter(m => m.founder !== a.id && Array.isArray(m.members) && m.members.includes(a.id)).slice(-10).map(ref);
+  return { ...(founded.length ? { founded } : {}), ...(joined.length ? { joined } : {}) };
+}
+// /api/state.daily.ideas.creative (kreatif K8): numbers only. The People box's own count (makers.ts creativeView) is the
+// measure: top3Share and distinctTopics7d over the topics of the citizens' IDEAS of the last 7 days (K8: "115 of the last
+// 120 ideas", ~0.96, target < 0.5; Government #1925: it was counted over the aspirations here, null with ideas present);
+// oldestReviewDays = the longest an aspiration has waited for review, counted from the day it reached its threshold
+// (thresholdDay, else the day it was voiced), as the offline close counts it; overdue = how many in review have waited
+// more than reviewWaitDays (Rakyat #1913/#1921): the offline rule closes 40 a day, so overdue above that is an old queue
+// draining, and oldestReviewDays > 4 with overdue <= 40 means it is not running. Only the agreed keys leave, as numbers
+// (top3Share may be null); if makers.ts fails, the same numbers are counted here
+const CREATIVE_KEYS = ['offered', 'ideas', 'self', 'city', 'merged', 'made', 'madeNow', 'joined', 'top3Share', 'distinctTopics7d', 'answered', 'oldestReviewDays', 'overdue'];
+function creativeView() {
+  const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+  const share = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? Math.round(v * 1000) / 1000 : null);
+  try {
+    const v = makersCreative(S);
+    if (v && typeof v === 'object') return Object.fromEntries(CREATIVE_KEYS.map(k => [k, k === 'top3Share' ? share(v[k]) : n(v[k])]));
+  } catch { /* counted below */ }
+  const st = S.makers?.stats || {}, list = S.makers?.list || [], asp = S.aspirations?.list || [];
+  const by = {}; for (const t of (Array.isArray(S.makers?.topics) ? S.makers.topics : [])) if (S.day - Number(t?.day) < 7 && typeof t.topic === 'string') by[t.topic] = (by[t.topic] || 0) + 1;
+  const counts = Object.values(by).sort((x, y) => y - x), total = counts.reduce((s, v) => s + v, 0);
+  const review = asp.filter(x => x?.status === 'review');
+  const waited = x => Math.max(0, S.day - (Number(x.thresholdDay ?? x.day) || S.day));
+  const waitDays = Number(ASPIRATION_LIMITS?.reviewWaitDays) || 3;
+  return { offered: n(st.offered), ideas: n(st.ideas), self: n(st.self), city: n(st.city), merged: n(st.merged), made: n(st.made), madeNow: list.filter(m => m?.status === 'made').length,
+    joined: n(st.joined), top3Share: total ? Math.round((counts.slice(0, 3).reduce((s, v) => s + v, 0) / total) * 1000) / 1000 : null, distinctTopics7d: counts.length,
+    answered: asp.filter(x => x?.status === 'answered').length, oldestReviewDays: review.reduce((o, x) => Math.max(o, waited(x)), 0),
+    overdue: review.filter(x => waited(x) > waitDays).length };
 }
 // /api/state.kids (bayi-ai): children by stage (counted here), births and the learning measure (S.kids, kept by the
 // People box); numbers only, field names checked, never an id, a text or an address hash (F8, Security #1780)
@@ -777,6 +852,8 @@ function compactState() {
   // /api/policies and /api/bench)
   out.policies = policySummary(S); out.bench = benchSummary(S); out.aspirations = aspirationSummary(S);
   out.kids = kidsView(); // children (bayi-ai): numbers only, also on the live stream (a few hundred bytes)
+  // kreatif K8: daily.ideas.creative (the People box's daily view carries ideas; numbers only)
+  if (out.daily && typeof out.daily === 'object') { try { const c = creativeView(); out.daily.ideas = out.daily.ideas && typeof out.daily.ideas === 'object' ? { ...out.daily.ideas, creative: c } : { creative: c }; } catch { /* no aspirations yet */ } }
   out.love = publicLove(S); // love in numbers (P12): yesterday's, national, under 3 -> null; null before the first day turns
   return out;
 }
@@ -1197,7 +1274,10 @@ function serveStatic(req, res, pathname) {
   if (!file.startsWith(PUBLIC + path.sep)) return send(res, 403, 'forbidden', 'text/plain');
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return send(res, 404, 'not found', 'text/plain');
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'public, max-age=60' });
+    // the service worker is always checked with the server (rilis-tanpa-error R4, #1910): a release reaches every page
+    // at once; everything else (the offline page too) may be cached for a minute
+    const sw = file === path.join(PUBLIC, 'sw.js');
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': sw ? 'no-cache' : 'public, max-age=60' });
     fs.createReadStream(file).pipe(res);
   });
 }
@@ -1379,6 +1459,19 @@ const server = http.createServer(async (req, res) => {
       if (stage) list = list.filter(k => k.childhood?.stage === stage);
       return send(res, 200, { total: list.length, page, size, children: list.slice((page - 1) * size, page * size).map(k => ({ id: k.id, name: k.name, city: k.city || null, stage: k.childhood?.stage || null, color: k.color, parents: kinList(k.parents, 2).map(p => ({ id: p.id, name: p.name, ...(p.gone ? { gone: true } : {}) })), mood: moodLite(k) })) });
     }
+    // GET /api/makers?city=&page= (kreatif): what citizens made or are gathering for, 20 a page, newest first; founder
+    // and members (at most 12) as { id, name }; texts cleaned again (they are citizens' words: data, never orders)
+    if (req.method === 'GET' && p === '/api/makers') {
+      if (archiveLimited(req, res)) return;
+      const u = new URL(req.url, 'http://x');
+      const city = u.searchParams.get('city');
+      if (city && !CITIES.some(c => c.id === city)) return send(res, 400, { error: 'city: one of ' + CITIES.map(c => c.id).join(', ') });
+      const page = clamp(Number(u.searchParams.get('page')) || 1, 1, 100000);
+      const list = (S.makers?.list || []).filter(m => (m?.status === 'made' || m?.status === 'gathering') && (!city || m.city === city))
+        // newest first; within a day the newest kind of idea first (nov, the People box's novelty number, never shown)
+        .sort((x, y) => (Number(y.madeDay ?? y.day) || 0) - (Number(x.madeDay ?? x.day) || 0) || (Number(y.nov) || 0) - (Number(x.nov) || 0) || String(y.id).localeCompare(String(x.id)));
+      return send(res, 200, { total: list.length, page, size: 20, makers: list.slice((page - 1) * 20, page * 20).map(makerView) });
+    }
     const cm = req.method === 'GET' && p.match(/^\/api\/citizens\/([a-z0-9-]{1,40})$/);
     if (cm) {
       // a child (bayi-ai): its own short profile; citizenById never finds one (F2)
@@ -1386,7 +1479,9 @@ const server = http.createServer(async (req, res) => {
       if (kid) return send(res, 200, { citizen: childView(kid) });
       const a = citizenById(S, cm[1]);
       if (!a) return send(res, 404, { error: 'no such citizen' });
-      const fam = familySafe(a);
+      // (the family part and, kreatif K10, what they founded or joined; neither = the profile exactly as before)
+      let made = {}; try { made = makersOf(a); } catch { made = {}; }
+      const famOnly = familySafe(a), fam = famOnly || Object.keys(made).length ? { ...(famOnly || {}), ...made } : null;
       if (fam) return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...fam, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
       // one citizen: the full mood, the people they care about, and how often they were poked today
       // + school: interests, strongest fields, today's field, talent badges (gifted), skills and the last lessons
@@ -1584,7 +1679,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-if (!store.head().count) ctx.record('genesis', 'founders', { nation: NATION, constitutionVersion: S.constitutionVersion, citizens: S.citizens.length, offices: Object.fromEntries(Object.entries(S.seats).map(([r, ids]) => [r, ids])) });
+// (an empty ledger: its last seq is 0; no COUNT(*) over a big ledger at boot, rilis-tanpa-error R2)
+if (!(store.lastSeq ? store.lastSeq() : store.head().count)) ctx.record('genesis', 'founders', { nation: NATION, constitutionVersion: S.constitutionVersion, citizens: S.citizens.length, offices: Object.fromEntries(Object.entries(S.seats).map(([r, ids]) => [r, ids])) });
 applyAmendments(ctx);
 // children (bayi-ai F7): a birth is money, child, ledger, flush, all in one synchronous step; a crash between the ledger
 // entry and the save leaves a child_born entry whose child is nowhere. Each such entry is rebuilt here by the People
@@ -1662,8 +1758,12 @@ for (const f of FOUNDERS) if (!S.citizens.some(a => a.id === f.id)) {
   ctx.record('citizenship', a.id, { name: a.name, founder: true });
 }
 
-server.listen(CFG.port, () => {
-  console.log(`node ${process.version} store=${store.kind} ledger=${store.head().count}`);
+bootMark('recovery');
+// the "updating" page hands the port over without a moment where nobody answers (src/starting.mjs)
+listenWhenReady(server, CFG.port, () => {
+  const fmt = ms => `${(ms / 1000).toFixed(1)} s`;
+  console.log(`[boot] ${BOOT.parts.map(([n, ms]) => `${n} ${fmt(ms)}`).join(', ')}, ready ${fmt(performance.now())}`);
+  console.log(`node ${process.version} store=${store.kind} ledger=${store.lastSeq?.() ?? store.head().count}`);
   console.log(`${NATION} on http://localhost:${CFG.port}  engine=${llm.label}  tick=${S.tickSec}s  day=${CFG.dayMs / 1000}s  institutions=${INSTITUTIONS.map(i => i.id).join(',')}`);
 });
 schedule();

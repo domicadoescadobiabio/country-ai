@@ -87,6 +87,14 @@ export interface Romance {
 export interface Adoption { by: [string, string]; day: number; stage: 'trial' | 'family' | 'left'; trialUntil?: number; outside?: boolean;
   /** private (Rakyat #1878): the second ask, the trial's lessons, the "may leave" question asked */
   again?: any; lessons?: any; leaveAsked?: any }
+/** a thing citizens make themselves (kreatif K3): name <= 40, idea <= 200, noticed <= 140 (citizens' words: data) */
+/** members = the founder and the asked people who said yes (<= 50); supporters (Rakyat #1937) = up to 50 ids of people
+ *  whose similar idea was merged into it (not joiners): published only as a count. Made at founder + 2 asked yes with
+ *  3 or more distinct owners */
+export interface Maker { id: string; name: string; idea: string; noticed?: string; city: string; founder: string; members: string[]; asked: string[]; supporters?: string[];
+  day: number; madeDay: number | null; lastDay: number | null; status: 'gathering' | 'made' | 'closed' | 'lapsed';
+  /** private (Rakyat #1903): novelty (sorts /api/makers within a day), the idea's topic, who came; never published */
+  nov?: number; topic?: string; came?: any }
 /** the love counters (all whole numbers, running totals; affairs.active is the number of affairs at the day's turn) */
 export interface LoveCounts {
   reasons: Record<CrushReason, number>;
@@ -264,6 +272,11 @@ export interface State {
   /** secret salts for the draws (tempted, caught, guilt, adoption matching, question schedule): made at the founding,
    *  never in an API, the ledger or a log (Security condition 5). Read through ctx.draw(key) */
   secrets?: { draw: string };
+  /** kreatif (contract): what citizens make themselves (src/makers.ts, the People box); at most 300 records, made and
+   *  gathering are never dropped. Public through GET /api/makers (made, gathering) and profiles (founded, joined) */
+  makers?: { seq: number; list: Maker[]; stats: { ideas: number; self: number; city: number; merged: number; made: number; joined: number; lapsed: number; closed: number; offered: number }; recent: string[];
+    /** private (Rakyat #1903, #1937): the topics' counts and today's counters (byCity, outside, byOwner); never published */
+    topics?: any; today?: any };
   /** the border for outside agents (src/registry.mjs, server.mjs). PRIVATE except open (config.outside): the salt, the
    *  banned address hashes, the day's registrations per address hash, and childAddr = { <address hash>: day } of the
    *  last birth or adoption with an outside parent from that address (Rakyat #1849); never in an API, ledger or log */

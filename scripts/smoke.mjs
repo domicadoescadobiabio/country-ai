@@ -33,7 +33,7 @@ if (process.argv.includes('--load')) {
     const rq = http.get(BASE + p, { headers: { 'accept-encoding': 'gzip' } }, r => { let n = 0; r.on('data', c => { n += c.length; }); r.on('end', () => res({ status: r.statusCode, ms: Date.now() - s, kb: Math.round(n / 1024), gz: r.headers['content-encoding'] === 'gzip', cache: r.headers['x-cache'] || null })); });
     rq.on('error', e => res({ status: 0, ms: Date.now() - s, kb: 0, error: e.code }));
   });
-  let up = false; for (let i = 0; i < 600 && !up; i++) { try { await fetch(BASE + '/api/health'); up = true; } catch { await new Promise(r => setTimeout(r, 500)); } }
+  let up = false; for (let i = 0; i < 600 && !up; i++) { try { up = (await fetch(BASE + '/api/health')).ok; } catch { /* not listening yet */ } if (!up) await new Promise(r => setTimeout(r, 500)); }
   const boot = Math.round((Date.now() - t0) / 1000);
   if (!up) { console.log(`server did not come up in ${boot} s`); ch.kill(); process.exit(1); }
   // a JSON read with no client timeout (undici gives up after 300 s): how long the server keeps us waiting is the finding
@@ -386,7 +386,7 @@ try {
     const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: BD, TICK_SECONDS: '0.05', DAY_SECONDS: '2', POPULATION: '60',
       WORKER_TOKEN: WT, ANTHROPIC_API_KEY: 'test-claude', ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.address().port}`, OPENROUTER_API_KEY: '', ADMIN_TOKEN: TOKEN, ELECTION_MIN_VOTING_MS: '5000' } });
     try {
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       const worker = (p, body) => fetch(B + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': WT }, body: JSON.stringify(body) }).then(r => r.json());
       const held = new Map(); // ballot job id -> voter id
       const end = Date.now() + 60000;
@@ -487,7 +487,7 @@ try {
       OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REGISTER_COOLDOWN_MS: '0', OUTSIDE_SURGE_PER_HOUR: '3', OUTSIDE_SURGE_PAUSE_MS: '4000', SURGE_CHECK_MS: '1000' } });
     let errText = ''; ch.stderr.on('data', d => { errText += String(d); });
     try {
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       let n = 0;
       const reg = () => { n++; return fetch(B + '/api/v1/agents/register', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.${100 + n}.${n}` }, body: JSON.stringify({ name: `Surger${n}`, brain: { type: 'remote' } }) }).then(async r => ({ status: r.status, j: await r.json().catch(() => ({})) })); };
       const outside = async () => (await (await fetch(B + '/api/state')).json()).config?.outside;
@@ -626,7 +626,7 @@ try {
       const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: CD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REGISTER_COOLDOWN_MS: '0' } });
       let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
       const B = `http://127.0.0.1:${port}`;
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       return { ch, B, log: () => log };
     };
     const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
@@ -722,7 +722,7 @@ try {
       const port = await freePort();
       const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: SD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REPUBLIC_TZ: tz } });
       const B = `http://127.0.0.1:${port}`;
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       return { ch, B };
     };
     const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
@@ -867,6 +867,133 @@ try {
         JSON.stringify({ before, after }));
     }
   }
+  // rilis-tanpa-error R1-R3 (owner, 29 Dec: the web never shows an error during a release). A server whose load is
+  // made slow on purpose (STARTING_TEST_DELAY_MS blocks the main thread, like a big database): a request that comes
+  // BEFORE it is ready gets the tidy 503 "updating" page (pages), 503 JSON { starting: true } (/api), a 503 for an
+  // asset; after it is ready the real site answers, polled every 20 ms through the hand-over with no request refused
+  // or cut. A crash while loading ends the process; STARTING_PAGE=off has no worker at all. The boot log names its
+  // parts (R2); on a stop the live streams hear `restarting` (R3)
+  async function startingPageChecks() {
+    const { startingHtml, STARTING_CSP, readFlag } = await import('../src/starting.mjs');
+    const STARTING_HTML = startingHtml();
+    // the official flag (public/brand/flag.svg) inlined as it is; a missing file or one that is not a plain drawing: no
+    // flag, no crash
+    {
+      const flag = fs.readFileSync(path.join(ROOT, 'public', 'brand', 'flag.svg'), 'utf8').trim();
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'country-flag-')); const bad = path.join(tmp, 'bad.svg');
+      fs.writeFileSync(bad, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+      const css = fs.readFileSync(path.join(ROOT, 'public', 'offline.css'), 'utf8');
+      check('R1 page: the official flag (public/brand/flag.svg) inlined as it is (night #0d0a2b, cyan #22d3ee, pink #f472b6); background and text colours as public/offline.css; a missing flag file or one with a script gives no flag and no crash',
+        readFlag() === flag && STARTING_HTML.includes(flag) && ['#0d0a2b', '#22d3ee', '#f472b6', '#e9e3ff', '#c4b5fd'].every(c => STARTING_HTML.includes(c))
+          && ['#0d0a2b', '#e9e3ff', '#c4b5fd', '#22d3ee'].every(c => css.includes(c)) && !/#0b1020|#f5c542|#1b2a5a/.test(STARTING_HTML)
+          && readFlag(path.join(tmp, 'missing.svg')) === '' && readFlag(bad) === '',
+        STARTING_HTML.slice(0, 200));
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* temp */ }
+    }
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const spawnWith = async (extra) => {
+      const port = await freePort(); const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-starting-'));
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: dir, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, STARTING_PAGE: '', RAILWAY_ENVIRONMENT: '', RAILWAY_ENVIRONMENT_ID: '', RAILWAY_ENVIRONMENT_NAME: '', RAILWAY_PROJECT_ID: '', ...extra } });
+      let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
+      const exited = new Promise(r => ch.once('exit', (code, signal) => r({ code, signal })));
+      return { ch, B: `http://127.0.0.1:${port}`, dir, log: () => log, exited };
+    };
+    // one request on a fresh connection; status 0 = refused, reset or no answer in 8 s
+    const hit = (B, p, headers = {}) => new Promise(res => {
+      const rq = http.get(B + p, { headers, agent: false }, r => { let b = ''; r.setEncoding('utf8'); r.on('data', c => { b += c; }); r.on('end', () => res({ status: r.statusCode, h: r.headers, body: b })); r.on('error', e => res({ status: 0, error: e.code || e.message })); });
+      rq.on('error', e => res({ status: 0, error: e.code || e.message }));
+      rq.setTimeout(8000, () => rq.destroy(new Error('timeout')));
+    });
+    const stop = async s => { if (s.ch.exitCode === null && s.ch.signalCode === null) s.ch.kill(); await Promise.race([s.exited, wait(4000)]); try { fs.rmSync(s.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } };
+
+    // 1. the slow load: 6 s of a blocked main thread after the state is read
+    {
+      const s = await spawnWith({ STARTING_TEST_DELAY_MS: '6000' });
+      try {
+        const seen = []; let first = null, real = null;
+        const t0 = Date.now();
+        while (Date.now() - t0 < 40000) {
+          const r = await hit(s.B, '/api/health');
+          if (r.status) { seen.push(r.status); first ??= Date.now(); if (r.status === 200) { real = r; break; } }
+          else if (first) seen.push(`0:${r.error}`); // refused or cut AFTER the site first answered: a gap
+          if (first && seen.length === 1) {
+            // the first answer came from the "updating" page: look at it closely while the main thread is still blocked
+            const [pg, api, asset, html2, head] = await Promise.all([hit(s.B, '/'), hit(s.B, '/api/state'), hit(s.B, '/app.js'), hit(s.B, '/citizen.html', { accept: 'text/html' }), new Promise(res => { const rq = http.request(s.B + '/', { method: 'HEAD', agent: false }, r => { r.resume(); r.on('end', () => res(r.statusCode)); }); rq.on('error', () => res(0)); rq.end(); })]);
+            let aj = null; try { aj = JSON.parse(api.body); } catch { /* not json */ }
+            check('R1: before the server is ready, a page gets the tidy 503 "Itera Nation is updating" (Retry-After 3, its strict CSP, no script, no outside file, a meta refresh)',
+              pg.status === 503 && pg.h['retry-after'] === '3' && pg.h['content-security-policy'] === STARTING_CSP && /^text\/html/.test(pg.h['content-type'] || '') && pg.body === STARTING_HTML
+              && /is updating/.test(pg.body) && /<svg/.test(pg.body) && pg.body.includes('#22d3ee') && pg.body.includes('#f472b6') && !/<script|src=|href=|url\(|@import/i.test(pg.body) && /http-equiv="refresh" content="3"/.test(pg.body)
+              && /default-src 'none'/.test(STARTING_CSP) && !/unsafe-inline/.test(STARTING_CSP) && /frame-ancestors 'none'/.test(STARTING_CSP) && pg.h['cache-control'] === 'no-store' && pg.h['x-content-type-options'] === 'nosniff',
+              JSON.stringify({ s: pg.status, h: pg.h, b: String(pg.body).slice(0, 120) }));
+            check('R1: before it is ready, /api/* gets 503 JSON { starting: true, retryAfter: 3 }, an asset a plain 503, a deep page the same page, HEAD a bodiless 503',
+              api.status === 503 && aj?.starting === true && aj?.retryAfter === 3 && /application\/json/.test(api.h['content-type'] || '') && api.h['retry-after'] === '3'
+              && asset.status === 503 && !/<html/i.test(asset.body) && html2.status === 503 && html2.body === STARTING_HTML && head === 503,
+              JSON.stringify({ api: [api.status, api.body], asset: [asset.status, asset.body], html2: html2.status, head }));
+          }
+          await wait(20);
+        }
+        const gaps = seen.filter(x => typeof x === 'string');
+        check('R1: the "updating" page answered within a few seconds of the start, while the main thread was still loading (the first answers were 503s)',
+          first !== null && first - t0 < 6000 && seen[0] === 503 && seen.filter(x => x === 503).length >= 5, JSON.stringify({ firstMs: first && first - t0, seen: seen.slice(0, 5) }));
+        check('R1: the hand-over to the real server has no gap: every request polled every 20 ms got an answer (503 until ready, then 200), none refused or cut',
+          real?.status === 200 && gaps.length === 0, JSON.stringify({ gaps, n: seen.length, tail: seen.slice(-4) }));
+        const home = await hit(s.B, '/'); const ast = await hit(s.B, '/app.js');
+        check('R1: once ready, / is the real site (200, not the updating page) and an asset is served',
+          home.status === 200 && !/Itera Nation is updating/.test(home.body) && home.h['content-security-policy'] !== STARTING_CSP && ast.status === 200, JSON.stringify([home.status, ast.status]));
+        // R2: one line naming each part of the boot
+        await wait(300);
+        const bl = (s.log().match(/\[boot\][^\n]*/) || [''])[0];
+        check('R2: the boot log names each part with its time ([boot] code, open db, state, citizens, recovery, ready)',
+          /^\[boot\] code \d+\.\d s, open db \d+\.\d s, state \d+\.\d s, citizens \d+\.\d s, recovery \d+\.\d s, ready \d+\.\d s$/.test(bl.trim()) && Number(bl.match(/recovery (\d+\.\d)/)?.[1]) >= 5.5, bl);
+        // R3: a stop tells the live streams the republic is restarting. Windows has no SIGTERM to catch (kill ends the
+        // process at once), so there the handler is checked in the source; elsewhere on a real stream
+        if (process.platform === 'win32') {
+          const src = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8'); const i = src.indexOf("for (const sig of ['SIGTERM', 'SIGINT'])"); const body = i < 0 ? '' : src.slice(i, i + 600);
+          check('R3: on SIGTERM/SIGINT the live streams get `event: restarting` and are closed, the state is saved, the store closed, the process exits (source check: Windows cannot send SIGTERM)',
+            /res\.write\('event: restarting\\ndata: \{"retryAfter":3\}\\n\\n'\); res\.end\(\)/.test(body) && /flush\(true\)/.test(body) && /store\.close\(\)/.test(body) && /process\.exit\(0\)/.test(body), body.slice(0, 200));
+        } else {
+          let sse = '';
+          const sreq = http.get(s.B + '/api/stream', { agent: false }, r => { r.setEncoding('utf8'); r.on('data', c => { sse += c; }); r.on('error', () => {}); }); sreq.on('error', () => {});
+          for (let i = 0; i < 40 && !sse; i++) await wait(50);
+          s.ch.kill('SIGTERM'); const ex = await Promise.race([s.exited, wait(8000).then(() => null)]);
+          await wait(100);
+          check('R3: on SIGTERM a live stream gets `event: restarting` and the process saves and exits at once (code 0)', /event: restarting\ndata: \{"retryAfter":3\}/.test(sse) && ex?.code === 0, JSON.stringify({ ex, tail: sse.slice(-120) }));
+        }
+      } finally { await stop(s); }
+    }
+    // 2. a crash while loading: the worker must not keep the process alive behind a forever-"updating" page
+    {
+      const s = await spawnWith({ STARTING_TEST_CRASH: '1' });
+      try {
+        let sawPage = false; const t0 = Date.now(); let ex = null;
+        s.exited.then(e => { ex = e; });
+        while (!ex && Date.now() - t0 < 20000) { const r = await hit(s.B, '/api/health'); if (r.status === 503) sawPage = true; await wait(50); }
+        check('R1: a crash while loading ends the process (non-zero exit, no "updating" page left running)', ex && ex.code !== 0 && ex.code !== null && /a crash while loading/.test(s.log()), JSON.stringify({ ex, sawPage, ms: Date.now() - t0 }));
+        const after = await hit(s.B, '/api/health');
+        check('R1: after that crash nothing answers on the port', after.status === 0, JSON.stringify(after));
+      } finally { await stop(s); }
+    }
+    // 3. STARTING_PAGE=off: no worker, the server listens itself once loaded (as before)
+    {
+      const s = await spawnWith({ STARTING_PAGE: 'off', STARTING_TEST_DELAY_MS: '3000' });
+      try {
+        const seen = []; const t0 = Date.now(); let up = false;
+        while (!up && Date.now() - t0 < 40000) { const r = await hit(s.B, '/api/health'); seen.push(r.status); up = r.status === 200; if (!up) await wait(100); }
+        check('R1: STARTING_PAGE=off turns the "updating" page off (no 503 while loading; the server answers once ready)', up && !seen.includes(503), JSON.stringify(seen.slice(0, 8)));
+      } finally { await stop(s); }
+    }
+    // 4. on Railway (RAILWAY_ENVIRONMENT set) the test-only switches do nothing: no crash, no delay (Security, LOW)
+    {
+      const s = await spawnWith({ RAILWAY_ENVIRONMENT: 'smoke', STARTING_TEST_CRASH: '1', STARTING_TEST_DELAY_MS: '30000' });
+      try {
+        const t0 = Date.now(); let up = false;
+        while (!up && Date.now() - t0 < 25000 && s.ch.exitCode === null) { const r = await hit(s.B, '/api/health'); up = r.status === 200; if (!up) await wait(100); }
+        check('the test-only STARTING_TEST_CRASH and STARTING_TEST_DELAY_MS are ignored when RAILWAY_ENVIRONMENT is set (the server comes up, no 30 s delay, no crash)',
+          up && Date.now() - t0 < 25000 && !/a crash while loading/.test(s.log()), JSON.stringify({ up, ms: Date.now() - t0, exit: s.ch.exitCode }));
+      } finally { await stop(s); }
+    }
+  }
+
   // the family package on a real server: every private field filled with a unique marker (and the secret salt) never
   // appears in any GET; the public part (married, identity when shown, an official adoption) does; love is yesterday's;
   // boot recovery replays only this republic's entries, never one dated after today; a reset brings a new salt
@@ -881,7 +1008,7 @@ try {
       const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: FD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
       let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
       const B = `http://127.0.0.1:${port}`;
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       return { ch, B, log: () => log };
     };
     const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
@@ -908,6 +1035,16 @@ try {
     A.adoptNoUntil = 4242.0051; A.romance.adoptNext = { day: 4242.0055, note: 'mkx-adoptnext-01' };
     D.romance = { crush: null, partner: null, refusedBy: {}, exes: {}, identity: { gender: 'woman', loves: 'anyone', show: true, askedDay: 1 } };
     F.adopt = { by: [A.id, B.id], day: 4, stage: 'family', again: { day: 4242.0056 }, lessons: ['mkx-lesson-02'], leaveAsked: 4242.0057 };
+    // kreatif: what citizens made (made, gathering) and what is not shown (closed, lapsed); `noticed` and `asked` are
+    // never published (markers); 14 members to see the cap of 12
+    const mem = L.citizens.slice(3, 17).map(x => x.id);
+    // (Rakyat #1903: nov, topic, came, topics and today are private too; nov sorts the same day, higher first)
+    L.makers = { seq: 5, stats: { ideas: 9, self: 5, city: 4, merged: 1, made: 1, joined: 6, lapsed: 1, closed: 1, offered: 12 }, recent: ['mkxrecent01'], topics: [{ day: L.day, city: A.city, topic: 'mkxtopic01' }, { day: L.day, city: A.city, topic: 'mkxtopic01' }, ...['jobs', 'school', 'health'].map(topic => ({ day: L.day, city: A.city, topic })), { day: L.day - 30, city: A.city, topic: 'culture' }], today: { day: L.day, byCity: { [A.city]: 1 }, outside: 0, byOwner: { 'mkx-owner-01': 2 }, mkxtoday01: 1 }, list: [
+      { id: 'made-1', name: 'Pop-Up Art Wall', idea: 'A wall by the market where anyone may paint on Sundays', noticed: 'mkx-noticed-01', city: A.city, founder: A.id, members: [A.id, ...mem], asked: ['mkx-asked-01'], supporters: ['mkx-supp-01', 'mkx-supp-02', 'mkx-supp-01'], day: 2, madeDay: 4, lastDay: 5, status: 'made', nov: 4242.0061, topic: 'mkx-topic-01', came: { 'mkx-came-01': 4242.0062 } },
+      { id: 'made-2', name: 'Coop Kitchen', idea: 'One kitchen shared by the street', noticed: 'mkx-noticed-02', city: B.city, founder: B.id, members: [B.id], asked: [], day: 5, madeDay: null, lastDay: null, status: 'gathering', nov: 0.5 },
+      { id: 'made-5', name: 'Night Library Cart', idea: 'Books on a cart that comes round after dark', city: B.city, founder: B.id, members: [B.id], asked: [], day: 5, madeDay: null, lastDay: null, status: 'gathering', nov: 9 },
+      { id: 'made-3', name: 'Closed Thing', idea: 'Nobody came', city: A.city, founder: B.id, members: [B.id], asked: [], day: 1, madeDay: 2, lastDay: 2, status: 'closed' },
+      { id: 'made-4', name: 'Lapsed Thing', idea: 'Not enough people', city: A.city, founder: C.id, members: [C.id], asked: [], day: 1, madeDay: null, lastDay: null, status: 'lapsed' }] };
     // the border's private address hashes (Rakyat #1849): childAddr beside the banned list
     L.border = { ...(L.border || { open: true, banned: [] }), banned: [...(L.border?.banned || []), 'mkx-banned-hash-01'], childAddr: { 'mkx-child-addr-01': 4242.0041 } };
     // P13: O1 (outside) is married to P, who has a secret affair with Q; O2 (outside) has its own affair with R
@@ -939,7 +1076,7 @@ try {
     try {
       const get2 = async p => { const r = await fetch(s.B + p); return { status: r.status, text: await r.text() }; };
       const paths = ['/api/state', '/api/state?parts=love,kids,daily,school,underworld', '/api/map', '/api/health', '/api/citizens?size=200', '/api/citizens?size=200&page=2', '/api/citizens?lite=1&size=2000',
-        ...[A, B, C, D, F, P, Q, R].map(x => `/api/citizens/${x.id}`), ...[O1.id, O2.id].filter(Boolean).map(id => `/api/citizens/${id}`), '/api/children', '/api/v1/providers', '/api/v1/offices', '/api/v1/training', ...CITIES.map(c => `/api/whereabouts?city=${c.id}`), '/api/jobs', '/api/policies', '/api/aspirations', '/api/bench', '/api/news',
+        ...[A, B, C, D, F, P, Q, R].map(x => `/api/citizens/${x.id}`), ...[O1.id, O2.id].filter(Boolean).map(id => `/api/citizens/${id}`), '/api/children', '/api/v1/providers', '/api/v1/offices', '/api/v1/training', ...CITIES.map(c => `/api/whereabouts?city=${c.id}`), '/api/jobs', '/api/policies', '/api/aspirations', '/api/bench', '/api/news', '/api/makers', `/api/makers?city=${A.city}`,
         '/api/census', '/api/ledger?limit=500', '/api/decisions?limit=500', '/api/elections',
         ...['community_hall', 'cafe', 'university', 'primary_school', 'data_center', 'court', 'city_hall', 'library', 'hospital', 'market'].flatMap(t => [`/api/place/${t}`, `/api/place/${t}?city=${A.city}`])];
       const got = []; for (const p of paths) got.push([p, await get2(p)]);
@@ -949,7 +1086,7 @@ try {
       const leaks = [...got.map(([p, r]) => [p, r.text]), ['/api/stream', sse]].flatMap(([p, t]) => markers.filter(m => m && t.includes(m)).map(m => `${p}: ${m.slice(0, 8)}`));
       const bad = got.filter(([, r]) => r.status !== 200).map(([p, r]) => `${p} ${r.status}`);
       check('no private field of the family package (identity not shown, taste, colour, past crushes, divorcing, spark, affair, cooling, trust, refusals, exes, wronged, acts, a bond\'s lowHelp, an adoption trial, an adoption\'s again/lessons/leaveAsked, adoptNoUntil, romance.adoptNext, familyEver, the border\'s banned and childAddr hashes) nor the secret salt appears in any GET or the live stream',
-        leaks.length === 0 && bad.length === 0 && typeof salt === 'string' && salt.length === 64, JSON.stringify({ leaks: leaks.slice(0, 8), bad }));
+        leaks.length === 0 && bad.length === 0 && typeof salt === 'string' && salt.length === 64, JSON.stringify({ leaks: leaks.slice(0, 8), bad, why: bad.length ? s.log().split('\n').filter(l => /Error|error|at /.test(l)).slice(0, 8) : [] }));
       // the outside agents' own endpoints (with their keys): O1, betrayed, gets no hint of P's affair (no marker, Q not in
       // its romance); O2 sees nothing of anyone else's secrets (its own affair may be told to it, nobody else's)
       const asAgent = async (key, p) => { const r = await fetch(s.B + p, { headers: { authorization: `Bearer ${key}` } }); return { status: r.status, text: await r.text() }; };
@@ -968,6 +1105,24 @@ try {
         pa.romance?.married?.to === B.id && pa.romance.married.name === B.name && pa.romance.married.day === 3 && pa.romance.partner === B.id && !('identity' in pa.romance)
           && JSON.stringify(pd.romance?.identity) === JSON.stringify({ gender: 'woman', loves: 'anyone' }) && pf.adopted === true && !('adopted' in pc) && !('adopt' in pc),
         JSON.stringify({ a: pa.romance, d: pd.romance, c: Object.keys(pc).filter(k => /adopt/.test(k)), f: pf.adopted }));
+      // kreatif: /api/makers, profiles founded/joined, /api/state.daily.ideas.creative
+      const mk = JSON.parse((await get2('/api/makers')).text), mkCity = JSON.parse((await get2(`/api/makers?city=${B.city}`)).text), mkBad = await get2('/api/makers?city=atlantis');
+      const m1 = mk.makers?.find(m => m.id === 'made-1');
+      const pB = JSON.parse((await get2(`/api/citizens/${B.id}`)).text).citizen, pMem = JSON.parse((await get2(`/api/citizens/${mem[0]}`)).text).citizen;
+      const creative = JSON.parse(got[0][1].text).daily?.ideas?.creative;
+      check('kreatif: /api/makers lists only what is made or gathering (not closed or lapsed), newest first (the same day: the newest kind of idea, nov, first), 20 a page, with the founder and at most 12 members by name; a city filter; an unknown city is 400',
+        mk.total === 3 && mk.size === 20 && mk.makers.map(m => m.id).join() === 'made-5,made-2,made-1' && Object.keys(m1).sort().join() === 'city,day,founder,id,idea,madeDay,members,name,status,supporters'
+          && m1.supporters === 2 && mk.makers.filter(m => m.id !== 'made-1').every(m => m.supporters === 0) // #1937: a count only (2 distinct), never the ids (the leak check below)
+          && m1.founder.id === A.id && m1.founder.name === A.name && m1.members.length === 12 && m1.members.every(x => x.id && x.name) && mkCity.makers.every(m => m.city === B.city) && mkBad.status === 400,
+        JSON.stringify({ total: mk.total, ids: mk.makers?.map(m => m.id), keys: m1 && Object.keys(m1), members: m1?.members?.length }));
+      check('kreatif: a profile names what its citizen founded or joined (made only); /api/state.daily.ideas.creative has the agreed numbers',
+        JSON.stringify(pa.founded) === JSON.stringify([{ id: 'made-1', name: 'Pop-Up Art Wall' }]) && !('founded' in pB) && JSON.stringify(pMem.joined) === JSON.stringify([{ id: 'made-1', name: 'Pop-Up Art Wall' }])
+          && creative && Object.keys(creative).sort().join() === 'answered,city,distinctTopics7d,ideas,joined,made,madeNow,merged,offered,oldestReviewDays,overdue,self,top3Share'
+          && creative.madeNow === 1 && creative.offered === 12 && creative.ideas === 9 && Number.isInteger(creative.oldestReviewDays)
+          // over the topics of the citizens' ideas of the last 7 days (#1925): 5 ideas, 4 topics, the top 3 hold 4 of 5; one a month old not counted
+          && creative.distinctTopics7d === 4 && creative.top3Share === 0.8
+          && Number.isInteger(creative.overdue) && creative.overdue >= 0 && (creative.overdue > 0) === (creative.oldestReviewDays > 3),
+        JSON.stringify({ founded: pa.founded, b: pB.founded, joined: pMem.joined, creative }));
       const love = JSON.parse(got[0][1].text).love;
       check('/api/state.love is yesterday\'s copy (married 5, not today\'s 6), national, every number under 3 as null',
         love?.married === 5 && love.divorces === null && love.reasons?.smart === 3 && love.reasons.brave === null && love.day === L.day - 1, JSON.stringify(love));
@@ -1043,7 +1198,7 @@ try {
       const port = await freePort();
       const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: 'ignore', env: { ...process.env, PORT: String(port), DATA_DIR: RD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, REPUBLIC_TZ: 'America/New_York' } });
       const B = `http://127.0.0.1:${port}`;
-      for (let i = 0; i < 200; i++) { try { await fetch(B + '/api/health'); break; } catch { await wait(150); } }
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
       return { ch, B };
     };
     const changes = async B => { for (let i = 0; i < 40; i++) { const l = await (await fetch(B + '/api/ledger?kind=clock_change&limit=50')).json(); if (l.entries.length) return l.entries; await wait(250); } return []; };
@@ -1173,7 +1328,8 @@ try {
 
   startServer(); // now, not earlier: see startServer
   // up to 30 s: on a busy machine (other test suites running) the boot can take longer than 5 s (Security #1254)
-  for (let i = 0; i < 300; i++) { try { await get('/api/health'); break; } catch { await wait(100); } }
+  // (a 503 from the "updating" page while it loads is not up yet: src/starting.mjs)
+  for (let i = 0; i < 300; i++) { try { if ((await fetch(BASE + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(100); }
   const s0 = await get('/api/state'); // the first look, before anything else asks the server for time
   // Republic News on SSE: a stream open from the start collects every 'news' event of the run (checked further down)
   const newsEvents = [];
@@ -1736,7 +1892,8 @@ try {
     // it answers its first question (the arrival question in its home's inbox): then it gets the next spare
     const authH = { authorization: `Bearer ${imKey}` };
     const homeJ = imKey ? await (await fetch(BASE + '/api/v1/home', { headers: authH })).json() : null;
-    const q1 = homeJ?.data?.inbox?.[0];
+    // (the arrival question: since the creative package an idea question may come first in the inbox)
+    const q1 = (homeJ?.data?.inbox || []).find(q => q.kind === 'arrival') || homeJ?.data?.inbox?.[0];
     const ans = q1 ? await postRaw('/api/v1/inbox/answer', { id: q1.id, answer: { bio: 'A careful test agent.', path: 'civilian' } }, authH) : null;
     let card = null; for (let i = 0; i < 20 && ans?.status === 200; i++) { card = (await get('/api/citizens/walletcheat')).citizen; if (card?.solana) break; await wait(300); }
     check('wallets: after its first answer an outside agent gets the project\'s next spare (by project, a number after the book), never number 1 asked in the body; solanaNo itself is never shown',
@@ -1839,6 +1996,17 @@ try {
   await schoolSlotsChecks();
   await familyUnitChecks();
   await familyServerChecks();
+  await startingPageChecks();
+  // R4 (#1910): the service worker is always revalidated (no-cache); its offline page and files are plain static files
+  {
+    const rs = await Promise.all(['/sw.js', '/offline.html', '/offline.css', '/offline.js'].map(p => fetch(BASE + p)));
+    const [sw, oh, oc, oj] = rs;
+    check('R4: /sw.js is served as JavaScript with cache-control no-cache; /offline.html, .css and .js are served (200, their own types, cached a minute)',
+      sw.status === 200 && /javascript/.test(sw.headers.get('content-type') || '') && sw.headers.get('cache-control') === 'no-cache'
+      && oh.status === 200 && /^text\/html/.test(oh.headers.get('content-type') || '') && oc.status === 200 && /^text\/css/.test(oc.headers.get('content-type') || '')
+      && oj.status === 200 && /javascript/.test(oj.headers.get('content-type') || '') && [oh, oc, oj].every(r => r.headers.get('cache-control') === 'public, max-age=60'),
+      JSON.stringify(rs.map(r => [r.status, r.headers.get('content-type'), r.headers.get('cache-control')])));
+  }
   check('no server errors logged', !/step error|TypeError|ReferenceError/.test(stderr), stderr.slice(0, 400));
 } catch (e) {
   fail++; console.log('  FAIL crashed', e);

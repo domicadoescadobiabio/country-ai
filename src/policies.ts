@@ -26,7 +26,8 @@ import { borderCheck } from './military.ts';
 import { CITIES } from './cities.ts';
 import { jobById } from './jobs.ts';
 import { FIELD_IDS } from './population.mjs';
-import { ROLES, fieldLevelOf } from './roles.mjs';
+import { ROLES, fieldLevelOf, REPLACE_MIN_DAYS } from './roles.mjs';
+import { feel } from './feelings.ts'; // (only inside functions: a community place's lift)
 import type { Ctx, State, Citizen } from './types.ts';
 
 // (module-level code uses no imported binding: cities.ts -> policies.ts -> jobs.ts -> cities.ts is an import cycle,
@@ -51,7 +52,36 @@ export const LEVERS: Record<string, Record<string, [number, number] | 'group' | 
   school_focus: { field: 'field', weight: [1, 3] },
   project: { kind: 'kind', cost: [500, 50000] },
 };
-export const PROJECT_KINDS = ['repair', 'park', 'clinic', 'market', 'housing', 'transit'];
+// community (kreatif K7): a place the citizens thought of themselves (an art wall, a shared kitchen...), named from
+// their idea through the same filter as every public text, costing COMMUNITY_COST (500..5000), with a small, bounded
+// lift of mood in its city when it opens; the city's budget limits hold as for any project
+export const PROJECT_KINDS = ['repair', 'park', 'clinic', 'market', 'housing', 'transit', 'community'];
+export const COMMUNITY_COST: [number, number] = [500, 5000];
+export const COMMUNITY_MOOD = 0.04; // once, to the free citizens of its city, when it opens complete
+
+// A policy check's code in people's words (kreatif K6): officials sometimes pass the check's message as the reason a
+// citizen reads ("params.job: a job of the catalog"); this turns each such code into a sentence. Text that is not a
+// check's message is kept as it is.
+const HUMAN_REASONS: [RegExp, string][] = [
+  [/^duplicate\b/i, 'The same policy is already in force, so this is already being done.'],
+  [/^one at a time\b/i, 'A policy on the same thing is already running; only one at a time is allowed.'],
+  [/^cost\b/i, 'The money is not there right now: the policies already in force use what may be spent.'],
+  [/^active\b/i, 'As many policies as allowed are already running; it can be raised again when one of them ends.'],
+  [/^drafts\b/i, 'As many new policies as allowed were written today; it can be raised again.'],
+  [/^params\.job\b/i, 'No job in the republic matches what was asked, so it could not be written as a policy.'],
+  [/^params\.field\b/i, 'No field of study matches what was asked, so it could not be written as a policy.'],
+  [/^params\.kind\b/i, 'The city cannot build that kind of project yet.'],
+  [/^params\.cost\b/i, 'It would cost more (or less) than a project of that kind may.'],
+  [/^params\.group\b/i, 'The group of citizens it was meant for could not be named that way.'],
+  [/^params\./i, 'It could not be written as a policy with the tools the republic has.'],
+  [/^(title|why|name)\b/i, 'The wording could not be used in a public policy.'],
+  [/^(scope|city|lever|days|author|origin|ideaFrom|aspirationId|maxCostPerDay)\b\s*:/i, 'It could not be written as a policy with the tools the republic has.'],
+];
+export function humanReason(reason: unknown): string {
+  const t = cleanText(reason, 300);
+  for (const [re, text] of HUMAN_REASONS) if (re.test(t)) return text;
+  return t;
+}
 // levers whose policies add up on one target: the total of those that can apply together keeps one policy's range
 const STACKS: Record<string, { target: string; value: string }> = {
   wage: { target: 'job', value: 'percent' }, hire: { target: 'job', value: 'seats' },
@@ -59,7 +89,7 @@ const STACKS: Record<string, { target: string; value: string }> = {
 };
 const ONE_AT_A_TIME = ['wage', 'tax_delta'];
 const GROUPS = ['all', 'unemployed', 'students', 'poor'];
-const STATUS_DONE = ['rejected', 'expired', 'done'];
+const STATUS_DONE = ['rejected', 'expired', 'done', 'ended'];
 
 // ---------------------------------------------------------------- state
 export function P(S: State) {
@@ -116,11 +146,11 @@ function costOf(S: State, lever: string, params: any, city: string | null, days:
   return 0;
 }
 const sameKey = (p: any) => JSON.stringify([p.lever, p.scope, p.city || null, Object.keys(p.params).sort().map(k => [k, p.params[k]])]);
-const live = (p: any) => p.status === 'active' || p.status === 'proposed';
+const liveAny = (p: any) => p.status === 'active' || p.status === 'proposed';
 
 // ---------------------------------------------------------------- the checks
 // { ok, errors, costPerDay, clean }: clean is the draft as it would be kept (texts cleaned, params whole numbers)
-export function validateDraft(S: State, draft: any) {
+export function validateDraft(S: State, draft: any, opts: { enacting?: boolean } = {}) {
   const errors: string[] = [];
   const d = draft && typeof draft === 'object' && !Array.isArray(draft) ? draft : {};
   const title = cleanText(d.title, 80), why = cleanText(d.why, 300);
@@ -150,10 +180,18 @@ export function validateDraft(S: State, draft: any) {
         else if (rule === 'field') { if (!fieldOk(v)) errors.push('params.field: a field of study'); else params[k] = v; }
         else if (rule === 'kind') { if (!PROJECT_KINDS.includes(v)) errors.push(`params.kind: one of ${PROJECT_KINDS.join(', ')}`); else params[k] = v; }
       }
+      if (lever === 'project' && params.kind === 'community' && Number.isInteger(params.cost) && (params.cost < COMMUNITY_COST[0] || params.cost > COMMUNITY_COST[1])) errors.push(`params.cost: a community project costs ${COMMUNITY_COST[0]}..${COMMUNITY_COST[1]}`);
       if (lever === 'tax_delta' && params.points === 0) errors.push('params.points: not 0');
       if (lever === 'wage' && params.percent === 0) errors.push('params.percent: not 0');
       if (scope === 'city' && typeof params.group === 'string' && params.group.startsWith('city:') && params.group.slice(5) !== city) errors.push('params.group: another city');
     }
+  }
+  // a community project's name, from the citizens' idea (d.name, else the title), through the same filter (K7)
+  let name: string | null = null;
+  if (lever === 'project' && params.kind === 'community') {
+    name = cleanText(d.name ?? title, 40);
+    if (name.length < 3) errors.push('name: 3 to 40 characters');
+    else if (borderCheck({ text: name }, 2)) errors.push('name: refused by the border rules');
   }
   const days = Number.isInteger(d.days) && d.days >= 1 && d.days <= 30 ? d.days : null;
   if (!days) errors.push('days: a whole number 1..30');
@@ -165,6 +203,21 @@ export function validateDraft(S: State, draft: any) {
   let ideaFrom: string | null = null;
   if (d.ideaFrom != null && d.ideaFrom !== '') { if (typeof d.ideaFrom === 'string' && (S.citizens || []).some((a: Citizen) => a.id === d.ideaFrom)) ideaFrom = d.ideaFrom; else errors.push('ideaFrom: a citizen of the republic'); }
   const s = P(S);
+  // replaces (Security #1710 d): the failing policy in force this one takes the place of. Named when it is proposed: an
+  // ACTIVE policy of the same scope (and city), graded D or E, in force for REPLACE_MIN_DAYS days or more. It goes on
+  // until this one is enacted, and ends in that same step (enactPolicy); refused = it simply goes on. While this draft
+  // is checked, the old one's place, cost and target are counted as free (it ends as this one starts). At enactment
+  // only "still active, same scope and city" is asked again: the vote was on replacing it
+  let replaces: string | null = null;
+  if (d.replaces != null && d.replaces !== '') {
+    const old: any = typeof d.replaces === 'string' ? s.list.find((p: any) => p.id === d.replaces) : null;
+    if (!old || old.status !== 'active') errors.push('replaces: an active policy');
+    else if (!scope || old.scope !== scope || (old.city || null) !== (scope === 'city' ? city : null)) errors.push('replaces: a policy of the same scope and city');
+    else if (!opts.enacting && !['D', 'E'].includes(String(old.grade || '').toUpperCase())) errors.push('replaces: only a policy graded D or E may be replaced');
+    else if (!opts.enacting && (!Number.isFinite(Number(old.enactedDay)) || S.day - Number(old.enactedDay) < REPLACE_MIN_DAYS)) errors.push(`replaces: in force for fewer than ${REPLACE_MIN_DAYS} days`);
+    else replaces = old.id;
+  }
+  const live = (p: any) => liveAny(p) && p.id !== replaces;
   let costPerDay = 0;
   if (!errors.length) {
     costPerDay = costOf(S, lever!, params, scope === 'city' ? city : null, days!);
@@ -175,7 +228,7 @@ export function validateDraft(S: State, draft: any) {
       if (!Number.isFinite(want) || want < 0) errors.push('maxCostPerDay: a number of CAI, 0 or more');
       else if (costPerDay > want) errors.push(`cost: ${costPerDay} CAI a day is more than the ${Math.round(want)} expected${params.group ? ` (group ${params.group}: ${groupMembers(S, params.group, scope === 'city' ? city : null).length} citizens)` : ''}`);
     }
-    const mine = s.list.filter((p: any) => p.status === 'active' && (scope === 'nation' ? p.scope === 'nation' : p.scope === 'city' && p.city === city));
+    const mine = s.list.filter((p: any) => p.status === 'active' && p.id !== replaces && (scope === 'nation' ? p.scope === 'nation' : p.scope === 'city' && p.city === city));
     const spent = mine.reduce((n: number, p: any) => n + (p.costPerDay || 0), 0);
     const cap = scope === 'nation' ? Math.max(0, Number(S.treasury) || 0) * POLICY_LIMITS.nationShare : Math.max(0, Number(S.cities?.[city!]?.budget) || 0) * POLICY_LIMITS.cityShare;
     if (spent + costPerDay > cap) errors.push(`cost: ${costPerDay} CAI a day with ${Math.round(spent)} already active is over the limit of ${Math.floor(cap)} (${scope === 'nation' ? '5% of the treasury' : "20% of the city's budget"})`);
@@ -205,7 +258,7 @@ export function validateDraft(S: State, draft: any) {
   // the people's aspiration this policy answers (src/aspirations.ts), when an official adopts one
   let aspirationId: string | null = null;
   if (d.aspirationId != null && d.aspirationId !== '') { if (typeof d.aspirationId === 'string' && /^asp-\d{1,9}$/.test(d.aspirationId)) aspirationId = d.aspirationId; else errors.push('aspirationId: asp-<number>'); }
-  return { ok: errors.length === 0, errors, costPerDay, clean: errors.length ? null : { title, why, scope, city, lever, params, days, author: author!.id, origin, ideaFrom, aspirationId } };
+  return { ok: errors.length === 0, errors, costPerDay, clean: errors.length ? null : { title, why, scope, city, lever, params, days, author: author!.id, origin, ideaFrom, aspirationId, ...(name ? { name } : {}), ...(replaces ? { replaces } : {}) } };
 }
 
 // ---------------------------------------------------------------- the path of a policy
@@ -228,7 +281,7 @@ export function proposePolicy(ctx: Ctx, draft: any): { id: string } | { error: s
   p.pre = snapshot(S, p); // the number before: a nation policy's grade takes off the trend from here to its start
   s.list.push(p); if (s.list.length > POLICY_LIMITS.keep) s.list.splice(0, s.list.length - POLICY_LIMITS.keep);
   s.stats.proposed++;
-  ctx.record?.('policy_proposed', p.author, { id: p.id, title: p.title, scope: p.scope, city: p.city, lever: p.lever, params: p.params, days: p.days, costPerDay: p.costPerDay, origin: p.origin, ideaFrom: p.ideaFrom });
+  ctx.record?.('policy_proposed', p.author, { id: p.id, title: p.title, scope: p.scope, city: p.city, lever: p.lever, params: p.params, days: p.days, costPerDay: p.costPerDay, origin: p.origin, ideaFrom: p.ideaFrom, ...(p.replaces ? { replaces: p.replaces } : {}) });
   if (p.scope === 'nation' && hooks.nation) { try { p.billId = hooks.nation(ctx, p) ?? null; } catch { p.billId = null; } }
   return { id: p.id };
 }
@@ -240,13 +293,26 @@ export function enactPolicy(ctx: Ctx, id: string, by: string, votes: { yes: numb
   const { S } = ctx; const s = P(S); const p = find(S, id);
   if (!p || p.status !== 'proposed') return { error: 'not a proposed policy' };
   p.status = 'checking';
-  const v = validateDraft(S, { ...p, params: { ...p.params } });
+  // the policy it replaces (Security #1710 d): if that one has meanwhile ended by itself, there is nothing to replace
+  const old: any = p.replaces ? find(S, p.replaces) : null;
+  if (p.replaces && old?.status !== 'active') delete p.replaces;
+  const v = validateDraft(S, { ...p, params: { ...p.params } }, { enacting: true });
   if (!v.ok) { p.status = 'proposed'; return rejectPolicy(ctx, id, by, v.errors[0]); }
+  // one step: the old one ends exactly as this one starts (no day with both, no day with neither)
+  if (p.replaces && old) closeEarly(ctx, old, by || 'state', `replaced by ${p.id}`, { replacedBy: p.id });
   // paid on each new day after it starts, `days` times: the last payment is on endsDay
   Object.assign(p, { status: 'active', enactedDay: S.day, endsDay: S.day + p.days, costPerDay: v.costPerDay, decidedBy: by, votes: votes || p.votes, base: snapshot(S, p) });
   s.stats.enacted++;
-  ctx.record?.('policy_enacted', by || 'state', { id: p.id, lever: p.lever, params: p.params, scope: p.scope, city: p.city, days: p.days, costPerDay: p.costPerDay, endsDay: p.endsDay, votes: p.votes });
-  return { ok: true };
+  ctx.record?.('policy_enacted', by || 'state', { id: p.id, lever: p.lever, params: p.params, scope: p.scope, city: p.city, days: p.days, costPerDay: p.costPerDay, endsDay: p.endsDay, votes: p.votes, ...(p.replaces ? { replaces: p.replaces } : {}) });
+  return { ok: true, ...(p.replaces ? { replaced: p.replaces } : {}) };
+}
+// the end of an active policy before its days (endPolicy, or a replacement enacted): status 'ended', nothing more paid
+function closeEarly(ctx: Ctx, p: any, by: string, why: string, extra: Record<string, unknown> = {}) {
+  const { S } = ctx; const s = P(S);
+  Object.assign(p, { status: 'ended', endedDay: S.day, endedBy: by, endReason: why, ...extra });
+  s.stats.ended = (s.stats.ended || 0) + 1;
+  ctx.record?.('policy_ended', by, { id: p.id, reason: why, day: S.day, grade: p.grade ?? null, paid: p.paid, ...extra });
+  (ctx as any).say?.(p.scope === 'city' ? 'cityhall' : 'parliament', by, `Policy ${p.id}${p.grade ? ` (graded ${p.grade})` : ''} ends early: ${why}.`, { kind: 'law' });
 }
 // The Court's review of a nation policy (the Government box's court.ts, between the Council's timelock and enactPolicy):
 // the code's checks run again now, nothing changes. { ok, reasons, costPerDay, facts }: reasons are the rules it would
@@ -271,6 +337,29 @@ export function rejectPolicy(ctx: Ctx, id: string, by: string, reason = 'refused
   Object.assign(p, { status: 'rejected', decidedBy: by, votes: votes || p.votes, lesson: cleanText(reason, 200) || 'refused' });
   s.stats.rejected++;
   ctx.record?.('policy_rejected', by || 'state', { id: p.id, reason: p.lesson, votes: p.votes });
+  return { ok: true };
+}
+
+// End an active policy before its days are over (kreatif K6, Government #1900: a Mayor or the Council replaces a policy
+// graded D/E to make room): status 'ended' from today, nothing more is paid, a project ended early is not "done" and
+// lifts no mood. The reason is public (cleaned, border-checked); one ledger entry (policy_ended).
+// Every caller goes through the same checks here (Rakyat #1913): only a policy graded D or E, in force for
+// REPLACE_MIN_DAYS days or more, and only by an official of the right reach: the city's own Mayor for a city policy,
+// the President, Vice President, a Minister or a Council member for a nation policy (never the police, the military,
+// a judge, a plain citizen or a missing id)
+const NATION_ENDERS = ['president', 'vice_president', 'minister', 'council'];
+export function endPolicy(ctx: Ctx, id: string, by: string, reason: string) {
+  const { S } = ctx; const s = P(S); const p = find(S, id);
+  if (!p || p.status !== 'active') return { error: 'not an active policy' };
+  if (!['D', 'E'].includes(String(p.grade || '').toUpperCase())) return { error: 'only a policy graded D or E may be ended early' };
+  if (!Number.isFinite(Number(p.enactedDay)) || S.day - Number(p.enactedDay) < REPLACE_MIN_DAYS) return { error: `in force for fewer than ${REPLACE_MIN_DAYS} days` };
+  const who: any = typeof by === 'string' && by ? (S.citizens || []).find((a: Citizen) => a && a.id === by) : null;
+  const may = !!who?.office && (p.scope === 'city' ? who.office === 'mayor' && who.city === p.city : NATION_ENDERS.includes(who.office));
+  if (!may) return { error: 'not an official who may end this policy' };
+  const why = cleanText(reason, 200);
+  if (why.length < 4) return { error: 'reason: a public reason, 4 to 200 characters' };
+  if (borderCheck({ text: why }, 2)) return { error: 'reason: refused by the border rules' };
+  closeEarly(ctx, p, by, why);
   return { ok: true };
 }
 
@@ -307,7 +396,13 @@ export function applyPolicies(ctx: Ctx) {
     if (p.status !== 'active') continue;
     if (S.day > p.endsDay) {
       p.status = p.lever === 'project' ? 'done' : 'expired'; s.stats.expired++;
-      if (p.lever === 'project') { p.complete = p.shortfall <= p.params.cost * 0.1; if (p.complete) s.projectsDone.push({ id: p.id, city: p.city, kind: p.params.kind, day: S.day }); if (s.projectsDone.length > 100) s.projectsDone.splice(0, s.projectsDone.length - 100); }
+      if (p.lever === 'project') { p.complete = p.shortfall <= p.params.cost * 0.1; if (p.complete) s.projectsDone.push({ id: p.id, city: p.city, kind: p.params.kind, day: S.day, ...(p.name ? { name: p.name } : {}) }); if (s.projectsDone.length > 100) s.projectsDone.splice(0, s.projectsDone.length - 100); }
+      // a community place that opens complete lifts its city a little, once (K7): bounded by COMMUNITY_MOOD, never twice
+      if (p.lever === 'project' && p.params.kind === 'community' && p.complete && !p.lifted) {
+        p.lifted = true;
+        const why = cleanText(`${p.name || p.title} opened in my city`, 80);
+        for (const a of free(S)) if (a.city === p.city) { try { feel(S, a, COMMUNITY_MOOD, null, why); } catch { /* the People box's feelings */ } }
+      }
       ctx.record?.('policy_expired', 'state', { id: p.id, paid: p.paid, shortfall: p.shortfall, complete: p.lever === 'project' ? p.complete : undefined });
       continue;
     }

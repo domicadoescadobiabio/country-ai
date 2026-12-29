@@ -154,7 +154,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     // one key of the saved state row, as JSON text (the -> operator always returns JSON); NULL when absent
     rowKey: db.prepare('SELECT json -> ? AS v FROM state WHERE id = 1'),
     partKeys: db.prepare('SELECT key FROM state_parts'),
-    partCount: db.prepare('SELECT COUNT(*) AS n FROM state_parts'),
+    // (is there any row: LIMIT 1, not a COUNT(*) over the table at every boot; rilis-tanpa-error R2)
+    partCount: db.prepare('SELECT 1 AS n FROM state_parts LIMIT 1'),
     partPut: db.prepare('INSERT INTO state_parts (key, json, saved_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, saved_at = excluded.saved_at'),
     partDel: db.prepare('DELETE FROM state_parts WHERE key = ?'),
     citPut: db.prepare('INSERT INTO citizens (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
@@ -162,7 +163,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     hotPut: db.prepare('INSERT INTO citizen_hot (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
     hotDel: db.prepare('DELETE FROM citizen_hot WHERE id = ?'),
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
-    citCount: db.prepare('SELECT COUNT(*) AS n FROM citizens'),
+    citCount: db.prepare('SELECT 1 AS n FROM citizens LIMIT 1'), // any citizen row (see partCount)
     // children (bayi-ai F1): their own table, written whole when changed
     kidAll: db.prepare('SELECT json FROM children ORDER BY pos'),
     kidPut: db.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
@@ -217,9 +218,12 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   let citCursor = 0; // where the next routine save's share of citizens starts
   let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
+  // how long the last load took: the state row and its parts, then the citizens and children (the boot log, R2)
+  let loadStats: { stateMs: number; citizensMs: number } | null = null;
   function loadState() {
+    const t0 = performance.now();
     const row = q.load.get();
-    const parts = q.partCount.get().n;
+    const parts = q.partCount.get()?.n;
     if (row || parts) {
       const s = row ? JSON.parse(row.json) : {};
       // the large keys have rows of their own; one that cannot be read is left out (its subsystem starts fresh). The
@@ -237,7 +241,8 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       }
       // citizens live in their own table (10,000 of them would make the snapshot huge); older saves kept them inline.
       // One row at a time (no array of 10,000 strings), and only a fingerprint of each is kept
-      if (!Array.isArray(s.citizens) || q.citCount.get().n > 0) {
+      const t1 = performance.now();
+      if (!Array.isArray(s.citizens) || q.citCount.get()?.n > 0) {
         s.citizens = [];
         // the small, often-changing fields live in citizen_hot (23 Dec) and win over the large row; a row saved before
         // the split still holds them itself and is rewritten without them the first time its citizen is checked
@@ -265,18 +270,24 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
         }
         if (both) console.error(`[state] ${both} id(s) were both a child and a citizen: kept as citizens, the child row(s) are removed at the next save`);
       }
+      loadStats = { stateMs: t1 - t0, citizensMs: performance.now() - t1 };
       return s;
     }
-    // one-time migration from the old JSON file
+    // one-time migration from the old JSON file (or a new republic: nothing to read)
+    loadStats = { stateMs: performance.now() - t0, citizensMs: 0 };
     try {
       const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
       fs.renameSync(jsonFile, jsonFile + '.migrated');
+      loadStats = { stateMs: performance.now() - t0, citizensMs: 0 };
       return raw;
     } catch { return null; }
   }
   return {
     kind: 'sqlite',
     loadState,
+    loadStats: () => loadStats,
+    // the last ledger position (0 = an empty ledger), read once at open: no COUNT(*) over the ledger at boot
+    lastSeq: () => head.seq,
     // returns true when saved; never throws (a failed save is logged and the last good save stays on disk)
     // opts.full: check every citizen (shutdown, one-off flags, amendments); otherwise a rolling share and the new ones
     saveState(S, opts: { full?: boolean } = {}) {
@@ -480,6 +491,8 @@ function jsonStore(file: string) {
     },
     stateSizes(S) { const { citizens, children, ...rest } = S || {}; return stateParts(rest).sizes; },
     saveStats: () => null,
+    loadStats: () => null,
+    lastSeq: () => head.seq,
     append(e) {
       const row = { seq: head.seq + 1, ts: Date.now(), day: e.day ?? 0, kind: String(e.kind), actor: String(e.actor || 'state'), data: JSON.parse(canon(e.data ?? {})) };
       const hash = entryHash(head.hash, row);
