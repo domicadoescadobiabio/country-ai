@@ -17,6 +17,7 @@ import os
 import sys
 
 from . import invariants, monitor, recount, report, watch
+from .family import KINDS, FamilyLedger
 from .ledger import summarise, verify_chain
 from .source import ApiSource, open_source
 
@@ -75,8 +76,16 @@ def cmd_watch(a) -> int:
     ubi = list(src.ledger_kind("ubi"))[-1:]
     trials = watch.criminal_trials_by_day(list(src.ledger_kind("court_case")))
     switch = (list(src.ledger_kind("border_switched")) or [None])[-1]
-    res = watch.evaluate(src.state(), src.health(), by_kind, {}, ubi_entries=ubi, trials_by_day=trials,
-                         policies=src.policies(), border_switch=switch, kids_ledger=kids_ledger(src))
+    fam = FamilyLedger()
+    for k in KINDS:
+        for e in src.ledger_kind(k):
+            fam.feed(e)
+    metrics = {(e.get("data") or {}).get("election"): e["data"]["metrics"] for e in src.ledger_kind("election_result")
+               if isinstance((e.get("data") or {}).get("metrics"), dict)}
+    st = src.state()
+    res = watch.evaluate(st, src.health(), by_kind, {}, ubi_entries=ubi, trials_by_day=trials,
+                         policies=src.policies(), border_switch=switch, kids_ledger=kids_ledger(src),
+                         family_ledger=fam, election_metrics=metrics, public_docs=src.public_docs(st, fam))
     res.pop("opened", None), res.pop("closed", None)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if not res["alarms"] else 2

@@ -20,7 +20,15 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-KIDS_PER_DAY = 20          # children born a day at most (KIDS_PER_DAY, unless the state says otherwise)
+AFFAIRS_SHARE = 0.30       # active affairs above this share of the couples
+LOVE_MIN_ANSWERS = 20      # a question needs this many answers before 0% / 100% means something
+# Reference (#1883): one owner's agents win the presidency at WINNING SHARE 0.144 of 11,000 citizens (printed by
+# `node scripts/smoke-institutions.mjs --offline`). These three thresholds stay below it: review them if that number
+# changes after the election rules change.
+OUTSIDE_POWER_WARN = 0.08  # outside agents as a share of the citizens: warning
+OUTSIDE_POWER_ALARM = 0.12  # ... alarm (below the winning share 0.144)
+OWNER_SHARE = 0.05         # largest outside owner's share of an election's ballots
+KIDS_PER_DAY = 20         # children born a day at most (KIDS_PER_DAY, unless the state says otherwise)
 KIDS_OUTSIDE_PER_DAY = 5   # ... of them with a parent from outside (KIDS_OUTSIDE_PER_DAY)
 KIDS_TEACH_SLACK_USD = 0.01  # rounding of the published spend
 OUTSIDE_PER_HOUR = 150    # outside agents registered in an hour above this is an alarm
@@ -628,6 +636,136 @@ def kids_checks(state: dict, kl: KidsLedger | None) -> tuple[dict, list[dict]]:
     return view, out
 
 
+# ---------------------------------------------------------------- love, family and the vote (nikah-selingkuh, adopsi)
+LOVE_QUESTIONS = (  # (name, where, yes field, total field or None for yes + no)
+    ("proposals", "love", "yes", "asked"), ("tempted", "love", "yes", "n"), ("forgiven", "love", "yes", None),
+    ("confess", "romance", "yes", None),
+)
+
+
+def love_checks(state: dict) -> tuple[dict | None, list[dict]]:
+    """`/api/state.love` (yesterday's numbers, national; a number under 3 is null: unknown, never 0).
+    Alarms: active affairs above AFFAIRS_SHARE of the couples; a yes/no question answered 0% or 100% yes after at least
+    LOVE_MIN_ANSWERS answers (the brain is not really choosing). Null numbers are skipped, never read as 0."""
+    love = state.get("love") if isinstance(state.get("love"), dict) else None
+    romance = ((state.get("daily") or {}).get("romance")) or {}
+    out: list[dict] = []
+    couples = _num((romance.get("couples") or {}).get("now"))
+    active = _num(((love or {}).get("affairs") or {}).get("active"))
+    if active is not None and couples and active / couples > AFFAIRS_SHARE:
+        out.append(_alarm("rakyat:affairs-share", "rakyat",
+                          f"{active:.0f} affairs going on among {couples:.0f} couples ({100 * active / couples:.0f}%, "
+                          f"limit {100 * AFFAIRS_SHARE:.0f}%)"))
+    for name, where, yes_f, total_f in LOVE_QUESTIONS:
+        src = (love or {}).get(name) if where == "love" else romance.get(name)
+        if not isinstance(src, dict):
+            continue
+        yes = _num(src.get(yes_f))
+        total = _num(src.get(total_f)) if total_f else (
+            yes + _num(src.get("no")) if yes is not None and _num(src.get("no")) is not None else None)
+        if yes is None or total is None or total < LOVE_MIN_ANSWERS:
+            continue
+        if yes == 0 or yes == total:
+            out.append(_alarm(f"rakyat:love-question:{name}", "rakyat",
+                              f"'{name}' answered {100 * yes / total:.0f}% yes over {total:.0f} answers: the brain is not "
+                              f"really choosing; check the question and its threshold"))
+    return love, out
+
+
+def outside_voting_power(state: dict) -> list[dict]:
+    """Outside agents as a share of the citizens (#1865, no cap on them: watch only). About 15% of one owner can win a
+    presidential race: a warning at OUTSIDE_POWER_WARN, an alarm at OUTSIDE_POWER_ALARM, and an alarm when a presidential
+    election is open while the share is above the warning, so the border can be closed before the vote."""
+    o = (state.get("config") or {}).get("outside") or {}
+    count = _num(o.get("count"))
+    stats = state.get("stats") or {}
+    citizens = _num(stats.get("citizens")) or _num((state.get("population") or {}).get("total"))
+    if not count or not citizens:
+        return []
+    share = count / citizens
+    out = []
+    if share >= OUTSIDE_POWER_ALARM:
+        out.append(_alarm("security:outside-voting-power", "security",
+                          f"outside agents are {100 * share:.1f}% of the citizens ({count:.0f} of {citizens:.0f}); about 15% "
+                          f"of one owner can win a presidential race"))
+    elif share >= OUTSIDE_POWER_WARN:
+        out.append(_alarm("security:outside-voting-power-warn", "security",
+                          f"warning: outside agents are {100 * share:.1f}% of the citizens ({count:.0f} of {citizens:.0f})"))
+    if share >= OUTSIDE_POWER_WARN:
+        for e in state.get("elections") or []:
+            if e.get("office") == "president" and e.get("stage") in RUNNING_STAGES:
+                out.append(_alarm(f"security:outside-before-president:{e.get('id')}", "security",
+                                  f"presidential election #{e.get('id')} is open ({e.get('stage')}) while outside agents are "
+                                  f"{100 * share:.1f}% of the citizens; the border can be closed before the vote "
+                                  f"(POST /api/admin/border)"))
+    return out
+
+
+def owner_clusters(state: dict, ledger_metrics: dict | None = None) -> list[dict]:
+    """One owner's agents deciding an election (#1872): `largestOwnerShare` above OWNER_SHARE (null = a cluster under 5
+    agents: skipped) or `decidedByOutside` true, from the live elections and the ledger's election_result metrics."""
+    seen: dict = {}
+    for e in state.get("elections") or []:
+        m = (e.get("result") or {}).get("metrics")
+        if isinstance(m, dict):
+            seen[e.get("id")] = m
+    for eid, m in (ledger_metrics or {}).items():
+        seen.setdefault(eid, m)
+    out = []
+    for eid, m in seen.items():
+        if "largestOwnerVotes" not in m:
+            # older metrics: largestOwnerShare was the largest owner among ALL voters (the state, owner of every native,
+            # gives 1.0); only the schema that also carries largestOwnerVotes measures the largest OUTSIDE owner
+            continue
+        share = _num(m.get("largestOwnerShare"))
+        if (share is not None and share > OWNER_SHARE) or m.get("decidedByOutside") is True:
+            out.append(_alarm(f"pemerintah:owner-cluster:{eid}", "pemerintah",
+                              f"election #{eid}: largestOwnerShare {m.get('largestOwnerShare')}, largestOwnerVotes "
+                              f"{m.get('largestOwnerVotes')}, outsideShare {m.get('outsideShare')}, decidedByOutside "
+                              f"{m.get('decidedByOutside') is True}"))
+    return out
+
+
+# Checked against the code before adding (no public body has a key of these names): "again" is otherwise only the
+# server-side poke-line table in src/feelings.ts, which never leaves the server; the adoption's again/leaveAsked live
+# in the private `adopt` record, adoptNoUntil on the student.
+# Security run 1666 added favColor .. adoptLeft; none is a public key name either (publicRomance in src/util.ts gives
+# only partner, partnerSince, crush, crushWhy, engaged, married and identity).
+SECRET_KEYS = frozenset({"affair", "spark", "taste", "trust", "toForgive", "familyEver", "pastCrushes", "secrets",
+                         "adoptNext", "adoptNoUntil", "again", "leaveAsked",
+                         "favColor", "divorcing", "affairCool", "refusedBy", "exes", "wronged", "adoptTrial", "adoptLeft"})
+
+
+def secret_leaks(docs: dict | None) -> list[dict]:
+    """RAHASIA BOCOR: any public API body holding a key that must stay private (affairs, sparks, tastes, trust, family
+    bars, the secret salt, the next adoption). `docs` maps an endpoint to its parsed JSON body."""
+    hits: list[str] = []
+    for where, body in (docs or {}).items():
+        stack = [(body, where)]
+        while stack:
+            v, path = stack.pop()
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    if k in SECRET_KEYS:
+                        hits.append(f"{path}.{k}")
+                    stack.append((x, f"{path}.{k}"))
+            elif isinstance(v, list):
+                stack.extend((x, f"{path}[{i}]") for i, x in enumerate(v[:2000]))
+    if not hits:
+        return []
+    return [_alarm("security:secret-leak", "security",
+                   f"RAHASIA BOCOR: a public API shows private keys: {', '.join(sorted(set(hits))[:8])}"
+                   + (f" (+{len(set(hits)) - 8} more)" if len(set(hits)) > 8 else ""))]
+
+
+def family_alarm(fl) -> list[dict]:
+    bad = fl.violations() if fl is not None else []
+    if not bad:
+        return []
+    return [_alarm("rakyat:family-ledger", "rakyat", "family ledger inconsistent: " + "; ".join(bad[:5])
+                   + (f" (+{len(bad) - 5} more)" if len(bad) > 5 else ""))]
+
+
 def outside_agents(state: dict, memo: dict, now: float, border_switch: dict | None = None) -> list[dict]:
     """Agents registered from outside (`config.outside`, no total cap: 5 per address and a surge brake).
 
@@ -760,7 +898,8 @@ def ledger_alarm(dup: dict) -> dict | None:
 def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo: dict, now: float | None = None,
              ubi_entries: list[dict] | None = None, trials_by_day: dict | None = None,
              policies: list[dict] | None = None, border_switch: dict | None = None,
-             kids_ledger: KidsLedger | None = None) -> dict:
+             kids_ledger: KidsLedger | None = None, family_ledger=None, election_metrics: dict | None = None,
+             public_docs: dict | None = None) -> dict:
     now = time.time() if now is None else now
     alarms: list[dict] = []
     rep = street_repeats(state)
@@ -781,6 +920,12 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     alarms += outside_votes(state)
     memo["kidsView"], kid_alarms = kids_checks(state, kids_ledger)
     alarms += kid_alarms
+    memo["loveView"], love_alarms = love_checks(state)
+    alarms += love_alarms
+    alarms += outside_voting_power(state)
+    alarms += owner_clusters(state, election_metrics)
+    alarms += secret_leaks({"/api/state": state, **(public_docs or {})})
+    alarms += family_alarm(family_ledger)
     memo["mischiefView"], a = mischief(state, trials_by_day)
     if a:
         alarms.append(a)
@@ -801,6 +946,7 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     return {"alarms": alarms, "opened": [k for k in keys if k not in before], "closed": sorted(before - set(keys)),
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
             "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"), "save": memo.get("saveView"),
-            "outside": memo.get("outsideView"), "kids": memo.get("kidsView") or None,
+            "outside": memo.get("outsideView"), "kids": memo.get("kidsView") or None, "love": memo.get("loveView"),
+            "family": family_ledger.summary() if family_ledger is not None else None,
             "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}

@@ -22,6 +22,7 @@ from .invariants import run_all
 from .recount import recount
 from .source import ApiSource
 from . import watch
+from .family import FamilyLedger
 
 
 @dataclass
@@ -33,11 +34,16 @@ class ChainCursor:
     broken: dict | None = None
     kinds: dict = field(default_factory=dict)
     kids: watch.KidsLedger = field(default_factory=watch.KidsLedger)  # children seen in the ledger (bayi-ai)
+    family: FamilyLedger = field(default_factory=FamilyLedger)        # marriage, divorce, adoption, births
+    election_metrics: dict = field(default_factory=dict)              # election id -> election_result metrics
 
     def advance(self, src: ApiSource) -> dict:
         new = 0
         for e in src.ledger(after=self.after):
             self.kids.feed(e)
+            self.family.feed(e)
+            if e.get("kind") == "election_result" and isinstance((e.get("data") or {}).get("metrics"), dict):
+                self.election_metrics[(e.get("data") or {}).get("election")] = e["data"]["metrics"]
             if self.broken is None:
                 if e.get("seq") != self.after + 1:
                     self.broken = {"seq": e.get("seq"), "reason": f"gap after {self.after}"}
@@ -143,9 +149,17 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
         obs["serverChain"] = src.server_verify()
     except Exception as exc:
         obs["chainError"] = str(exc)
+    try:
+        docs = src.public_docs(st, cursor.family if "chainError" not in obs else None)
+    except Exception as exc:
+        docs = None
+        obs["publicDocsError"] = str(exc)
+    chain_ok = "chainError" not in obs
     obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials, policies=policies,
                                   border_switch=memo.get("borderSwitch"),
-                                  kids_ledger=cursor.kids if "chainError" not in obs else None)
+                                  kids_ledger=cursor.kids if chain_ok else None,
+                                  family_ledger=cursor.family if chain_ok else None,
+                                  election_metrics=cursor.election_metrics, public_docs=docs)
     obs["kids"] = st.get("kids")  # children by stage and births (absent on servers before bayi-ai)
     try:
         census = src.get("/api/census") or {}

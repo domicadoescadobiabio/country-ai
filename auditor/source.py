@@ -138,6 +138,33 @@ class ApiSource:
             st = {**st, "citizens": [*(st.get("citizens") or []), *extra], "_unverifiedHolders": unverified}
         return st
 
+    def public_docs(self, st: dict, family=None, profiles: int = 8) -> dict:
+        """Public bodies to scan for private keys (besides /api/state): the citizens and children lists and a few
+        profiles: first the people of the latest marriages and adoptions (FamilyLedger), then the seat holders. The
+        state's citizen list (publicCitizen) carries no romance, so it cannot tell who has one. Each read is optional."""
+        docs: dict = {}
+        for path in ("/api/citizens", "/api/children"):
+            try:
+                body = self.get(path)
+                if body is not None:
+                    docs[path] = body
+            except ConnectionError:
+                pass
+        ids: list[str] = []
+        holders = [i for office in ("president", "vice_president", "minister", "council", "mayor", "judge")
+                   for i in (st.get("seats") or {}).get(office) or []]
+        for cid in [*(family.recent_ids(profiles) if family is not None else []), *holders]:
+            if isinstance(cid, str) and cid not in ids:
+                ids.append(cid)
+        for cid in ids[:profiles]:
+            try:
+                c = self.citizen(cid)
+                if c:
+                    docs[f"/api/citizens/{cid}"] = c
+            except ConnectionError:
+                pass
+        return docs
+
     def policies(self) -> list[dict]:
         body = self.get("/api/policies")
         return body if isinstance(body, list) else []
