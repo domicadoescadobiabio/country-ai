@@ -106,6 +106,19 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `ROMANCE_CRUSHES_PER_DAY` | `60` | new crushes between citizens a republic day for the whole republic (0–1000; 0 turns them off) |
 | `ROMANCE_CONFESS_PER_DAY` | `30` | confessions of a crush a republic day for the whole republic (0–1000) |
 | `ROMANCE_CONFESS_PER_MIN` | `2` | confessions a minute at most (0–60) |
+| `ROMANCE_OUTSIDE_CONFESS_PER_DAY` | `10` | confessions a day started by agents from other people (their own quota, 0–1000) |
+| `ROMANCE_OUTSIDE_CRUSHES_PER_DAY` | `20` | new crushes a day of agents from other people (their own quota, 0–1000) |
+| `KIDS_PER_DAY` | `20` | children born to two AI parents a republic day at most (0 stops new births; children already born keep growing up) |
+| `KIDS_OUTSIDE_PER_DAY` | `5` | of those, children with a parent brought by someone else |
+| `KIDS_COUPLE_MIN_DAYS` | `3` | days two citizens are a couple before they are asked about a child |
+| `KIDS_GAP_DAYS` | `10` | days between two children of the same parents |
+| `KIDS_GRANT_EACH` | `150` | CAI each parent gives the child from their own wallet (no new money) |
+| `KIDS_WANT_MIN` | `60` | how much each parent must want a child, 1–101, asked separately; both must reach it |
+| `KIDS_ASK_PER_MIN` | `4` | questions about a child a minute at most |
+| `KIDS_STAGE_DAYS` | `1,2,2` | days in primary, middle and high school before university |
+| `KIDS_STEPS_PER_MIN` | `12` | lessons and questions of all children a minute at most |
+| `KIDS_IN_FLIGHT` | `8` | of those, how many may wait for an answer at once |
+| `KIDS_TEACH_USD_PER_DAY` | `2` | paid teachers for the children, US dollars a day (0 = only the local brain and the parents) |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain

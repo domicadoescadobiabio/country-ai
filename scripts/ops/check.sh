@@ -20,10 +20,11 @@ ok "auditor"
 # Run one Node suite: print every FAIL line (so a flaky check is named) and the summary,
 # keep going after a failure, and remember it for the end.
 failed=()
-suite() { # suite "<title>" <script>
+suite() { # suite "<title>" <script> [args...]
   local title="$1" script="$2" out rc=0
+  shift 2
   say "$title"
-  out="$(node "$script" 2>&1)" || rc=$?
+  out="$(node "$script" "$@" 2>&1)" || rc=$?
   printf '%s\n' "$out" | grep -E '^[[:space:]]*FAIL' || true
   # on failure show the last lines too, so a crash (a stack trace, not a FAIL line) is readable
   if (( rc != 0 )); then printf '%s\n' "$out" | tail -n 8; failed+=("$script"); else printf '%s\n' "$out" | tail -n 1; fi
@@ -36,6 +37,7 @@ suite "smoke: brains and model routing (Node, mocked providers)" scripts/smoke-b
 suite "smoke: citizens' feelings and nudges (Node)" scripts/smoke-feelings.mjs
 suite "smoke: the underworld and mischievous citizens (Node)" scripts/smoke-underworld.mjs
 suite "smoke: the school (Node)" scripts/smoke-school.mjs
+suite "smoke: the children of two AI citizens (Node)" scripts/smoke-school.mjs --kids
 suite "smoke: jobs and the labour market (Node)" scripts/smoke-jobs.mjs
 suite "smoke: the news (Node)" scripts/smoke-news.mjs
 suite "smoke: policies and their grades (Node)" scripts/smoke-policies.mjs
