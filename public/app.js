@@ -1183,7 +1183,7 @@ async function loadMakers() {
     st.makers = { total: Number(j?.total) || 0, list: (Array.isArray(j?.makers) ? j.makers : []).filter(m => m && MADE_ID.test(String(m.id)) && typeof m.name === 'string')
       .map(m => ({ id: m.id, name: m.name.slice(0, 40), idea: typeof m.idea === 'string' ? m.idea.slice(0, 200) : '', city: typeof m.city === 'string' ? m.city : null, founder: ref(m.founder),
         members: (Array.isArray(m.members) ? m.members : []).map(ref).filter(Boolean).slice(0, 12), day: Number.isInteger(m.day) ? m.day : null, madeDay: Number.isInteger(m.madeDay) ? m.madeDay : null, status: m.status === 'made' ? 'made' : 'gathering',
-        // (#1938) how many back it, when the server says so
+        // (#1938/#1941) people whose similar idea was merged into this one (a count only, not members, no ids)
         supporters: Number.isInteger(m.supporters) && m.supporters >= 0 ? m.supporters : null })) };
   } catch { /* keep the last list */ }
   if (st.tab === 'aspirations') renderPanel();
@@ -1195,13 +1195,15 @@ function makersCard() {
   const n = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)).toLocaleString('en') : '0');
   const card = h('div', { class: 'card makers' }, h('h4', { text: '✨ Made by citizens' }),
     h('p', { class: 'note-small', text: 'Ideas citizens took up themselves, with neighbours who chose to join in. An idea is made real once two people join its founder. Nobody pays for them and no official decides them.' }));
-  if (c) card.append(kv([['Made real', `${n(c.made)}${Number.isFinite(Number(c.madeNow)) ? ` · ${n(c.madeNow)} going on now` : ''}`], ['People who joined in', n(c.joined)], ['Ideas so far', n(c.ideas)]]));
+  if (c) card.append(kv([['Made real', `${n(c.made)}${Number.isFinite(Number(c.madeNow)) ? ` · ${n(c.madeNow)} going on now` : ''}`], ['People who joined in', n(c.joined)],
+    // (#1946) the times citizens went to make something with the others (the join_in act), once the server counts them
+    ...(Number.isFinite(Number(c.visits)) && Number(c.visits) >= 0 ? [['Times spent making things together', n(c.visits)]] : []), ['Ideas so far', n(c.ideas)]]));
   const list = Array.isArray(M?.list) ? M.list : [];
   if (!list.length) { card.append(h('p', { text: M ? 'Nothing has been made yet.' : 'Loading…' })); return card; }
   for (const m of list.slice(0, 8)) {
     const who = [m.founder ? { ...m.founder, founder: true } : null, ...m.members].filter(Boolean);
     card.append(h('div', { class: `list-row maker m-${m.status}` },
-      h('div', { class: 'maker-head' }, h('b', { text: m.name }), h('small', { text: ` · ${m.city ? cityName(m.city) : ''}${m.status === 'made' ? (m.madeDay != null ? ` · made on day ${m.madeDay}` : ' · made') : ' · gathering people'}${m.supporters != null ? ` · ${m.supporters.toLocaleString('en')} supporter${m.supporters === 1 ? '' : 's'}` : ''}` })),
+      h('div', { class: 'maker-head' }, h('b', { text: m.name }), h('small', { text: ` · ${m.city ? cityName(m.city) : ''}${m.status === 'made' ? (m.madeDay != null ? ` · made on day ${m.madeDay}` : ' · made') : ' · gathering people'}${m.supporters ? ` · ${m.supporters.toLocaleString('en')} more ${m.supporters === 1 ? 'citizen' : 'citizens'} had the same idea` : ''}` })),
       m.idea ? h('div', { class: 'q', text: m.idea }) : null,
       who.length ? h('div', { class: 'maker-who' }, ...who.flatMap((p, i) => [i ? ', ' : null, h('b', { class: 'link', text: p.name, onclick: () => openCitizen(p.id) }), p.founder ? h('small', { text: ' (founder)' }) : null])) : null));
   }
