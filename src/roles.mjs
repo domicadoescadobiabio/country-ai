@@ -144,6 +144,63 @@ export function fairOrder(options, seed) {
   return (h >>> 0) % 2 ? [...options].reverse() : [...options];
 }
 
+// ---------------------------------------------------------------- the people's ideas in an official's review (kreatif K6)
+// Shared by the Council's review of a nation aspiration (council.ts) and a Mayor's review of a city one (cities.ts,
+// the People box): pure reads of the state, no import, so either may call them.
+// a citizen's idea in full as data: its name and what they noticed (kreatif K1/K4: x.name, x.noticed), when present
+export function ideaExtras(x) {
+  const parts = [];
+  if (x?.name) parts.push(`its name ${asData(x.name, 60)}`);
+  if (x?.noticed) parts.push(`what they noticed ${asData(x.noticed, 160)}`);
+  return parts.join(', ');
+}
+// the active policies a reviewer may replace when the places are full: graded D or E, in force for at least
+// REPLACE_MIN_DAYS days, of the same scope (and city); the worst and oldest first. Empty while a place is free.
+export const REPLACE_MIN_DAYS = 3;
+export function replaceableFor(S, { scope, city = null, limit, day = S?.day }) {
+  const list = (S?.policies?.list || []).filter(p => p && p.status === 'active' && p.scope === scope && (scope === 'nation' || p.city === city));
+  if (!Number.isFinite(limit) || list.length < limit) return [];
+  const rank = g => ({ E: 0, D: 1 })[String(g || '').toUpperCase()] ?? 9;
+  return list.filter(p => rank(p.grade) < 9 && Number.isFinite(p.enactedDay) && day - p.enactedDay >= REPLACE_MIN_DAYS)
+    .sort((x, y) => rank(x.grade) - rank(y.grade) || x.enactedDay - y.enactedDay);
+}
+// A Mayor ends a failing CITY policy early to make room for the residents' one (kreatif K6). Only an ACTIVE city
+// policy graded D or E, in force for REPLACE_MIN_DAYS days or more, and only by the Mayor of that city. A NATION policy
+// is never ended here: its replacement is atomic (the new proposal names it in `replaces`; the policies module ends it
+// in enactPolicy when the Council's replacement is enacted; owner, Security run #1710 / #1930). After these checks the
+// policies module's own endPolicy(ctx, id, by, reason) ends it (registered by council.ts when it loads policies.ts);
+// without that function nothing ends (fails closed, #1931).
+// Contract (#1939): every caller that may need it registers the policies module's endPolicy before use (cities.ts for
+// the Mayors, council.ts when it loads policies.ts); registering the same function again is harmless. null clears it
+// (tests only).
+let POLICY_ENDER = null;
+export function setPolicyEnder(fn) { POLICY_ENDER = typeof fn === 'function' ? fn : null; }
+export const hasPolicyEnder = () => !!POLICY_ENDER;
+export function retirePolicy(ctx, id, byId, reason) {
+  const S = ctx?.S; const s = S?.policies; const p = (s?.list || []).find(x => x && x.id === id);
+  if (!p || p.status !== 'active') return { error: 'not a policy in force' };
+  if (p.scope !== 'city') return { error: 'a nation policy ends only when the Council enacts its replacement' };
+  if (!['D', 'E'].includes(String(p.grade || '').toUpperCase())) return { error: 'only a policy graded D or E may be replaced' };
+  if (!Number.isFinite(p.enactedDay) || S.day - p.enactedDay < REPLACE_MIN_DAYS) return { error: `in force for fewer than ${REPLACE_MIN_DAYS} days` };
+  const by = (S.citizens || []).find(a => a && a.id === byId);
+  if (!(by?.office === 'mayor' && by.city === p.city && by.status === 'free')) return { error: 'only the Mayor of its city may replace it' };
+  if (!POLICY_ENDER) return { error: 'the policies module cannot end a policy right now' };
+  try { const r = POLICY_ENDER(ctx, id, byId, reason); return r && typeof r === 'object' ? r : { error: 'not ended' }; } catch { return { error: 'not ended' }; }
+}
+// a refusal of the policy checks in plain words for the citizens (never "params.job: a job of the catalog")
+export function plainReason(err) {
+  let s = String(err ?? '').replace(/[<>]/g, '').replace(/[\u0000-\u001f]/g, ' ')
+    .replace(/\b(params|lever|days|city|scope|maxCostPerDay|draft|drafts|active|cost|kind|group|job|field|amount|points|percent|seats|weight)(\.\w+)?\s*:\s*/gi, '').replace(/\s+/g, ' ').trim();
+  if (!s) s = 'it did not fit the rules for a policy';
+  return `It could not be done as written (${s.slice(0, 140)}).`;
+}
+// a public answer addressed to the citizens who asked (their number and the idea's name), the reviewer's words after it
+export function answerLine(x, reason) {
+  const n = Array.isArray(x?.supporters) ? x.supporters.length : 0;
+  const name = x?.name ? asData(x.name, 50).slice(2, -2).replace(/[<>"`]/g, '').trim() : '';
+  return `To the ${n} citizen${n === 1 ? '' : 's'} who asked${name ? ` for "${name}"` : ''}: ${String(reason ?? '').trim()}`.slice(0, 300);
+}
+
 // ---------------------------------------------------------------- recusal for a partner (owner, 21 Dec)
 // Citizens can be a couple (src/feelings.ts, Rakyat: arePartners). An official whose decision concerns their own
 // partner steps aside for that one decision, with one plain line on the record; the next eligible person decides,

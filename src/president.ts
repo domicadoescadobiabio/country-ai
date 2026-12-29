@@ -63,11 +63,14 @@ export function policyMenu(S: State | null = null) {
 // an official's draft for proposePolicy: the expected cost a day is required (ticket #850), so a policy never costs far
 // more than its author meant; the policies module refuses one that would, naming the group's size
 // (extra: { origin: 'citizen', ideaFrom, aspirationId } when an official writes the policy that answers an aspiration)
-export function proposeOfficial(ctx: Ctx, j: any, author: string, city: string | null = null, extra: { origin?: string; ideaFrom?: string | null; aspirationId?: string | null } = {}) {
+// (extra.replaces: the failing nation policy this one would take the place of, only once it is enacted: kreatif K6,
+// Security #1930; the policies module checks it and ends the old one in enactPolicy)
+export function proposeOfficial(ctx: Ctx, j: any, author: string, city: string | null = null, extra: { origin?: string; ideaFrom?: string | null; aspirationId?: string | null; replaces?: string | null } = {}) {
   const m = policies(); if (!m) return { error: 'the policies module is not loaded' };
   const want = typeof j?.maxCostPerDay === 'number' ? j.maxCostPerDay : typeof j?.maxCostPerDay === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(j.maxCostPerDay) ? Number(j.maxCostPerDay) : null;
   if (want == null || !Number.isFinite(want) || want < 0) return { error: 'maxCostPerDay: say what you expect the policy to cost a day, in CAI', errors: ['maxCostPerDay: say what you expect the policy to cost a day, in CAI'] };
-  return m.proposePolicy(ctx, { title: j?.title, why: j?.why, scope: 'nation', city, lever: j?.lever, params: j?.params, days: typeof j?.days === 'number' ? Math.round(j.days) : j?.days, author, origin: extra.origin || 'official', ...(extra.ideaFrom ? { ideaFrom: extra.ideaFrom } : {}), ...(extra.aspirationId ? { aspirationId: extra.aspirationId } : {}), maxCostPerDay: want });
+  // (name: a community project's name, kreatif K7; the policies module filters it like the title)
+  return m.proposePolicy(ctx, { title: j?.title, why: j?.why, ...(j?.name != null && j.name !== '' ? { name: j.name } : {}), scope: 'nation', city, lever: j?.lever, params: j?.params, days: typeof j?.days === 'number' ? Math.round(j.days) : j?.days, author, origin: extra.origin || 'official', ...(extra.ideaFrom ? { ideaFrom: extra.ideaFrom } : {}), ...(extra.aspirationId ? { aspirationId: extra.aspirationId } : {}), ...(extra.replaces ? { replaces: extra.replaces } : {}), maxCostPerDay: want });
 }
 // cities known from the state when the list is not loaded yet (names fall back to ids)
 const cityList = (S: State) => (CITIES.length ? CITIES : Object.keys(S.cities || {}).map(id => ({ id, name: id })));

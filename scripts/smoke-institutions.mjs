@@ -735,6 +735,92 @@ async function policyChecks(check) {
       check('aspiration: an aspiration with no answer stays in review until its deadline', xd.status === 'review' && !!xd.takenBy);
       S.day = xd.reviewDue + 1; await council.councilTick(ctx);
       check('aspiration: past the deadline without an answer it is declined in public with that reason (never adopted by a rule)', xd.status === 'declined' && /before the deadline/.test(xd.response.reason) && !pol.P(S).list.some(p => p.aspirationId === xd.id), JSON.stringify(xd.response));
+      // kreatif K6: the reviewer reads the citizens' idea in full with what they noticed, answers them in plain words,
+      // may answer with a 'community' project named after it, and may replace a failing policy when every place is taken
+      {
+        const roles = await import('../src/roles.mjs');
+        // (whoever the Speaker's rule picks for a 'government' aspiration reviews these; it gets a self-run brain here)
+        const sp = council.aspirationReviewer(ctx, 'government').a; sp.brain = { type: 'remote' }; sp.inbox = [];
+        const idea = (text, author, extra) => Object.assign(mk('government', text, author), extra);
+        S.day++;
+        const x1 = idea('paint a big wall by the station together', 'c34', { name: 'Pop-Up Art Wall', noticed: 'the grey wall at the station makes people sad' });
+        await council.councilTick(ctx);
+        const q1 = sp.inbox.find(q => q.id === `aspiration:${x1.id}:${sp.id}`);
+        const hasCommunity = pol.PROJECT_KINDS.includes('community');
+        check('K6: the reviewer reads the idea in full: its name and what the citizens noticed (as data), is told to write the reason to them, and is offered a community project named after it', q1 && /<<Pop-Up Art Wall>>/.test(q1.prompt) && /<<the grey wall at the station makes people sad>>/.test(q1.prompt) && /write it to them/.test(q1.prompt) && (!hasCommunity || (/kind "community"/.test(q1.prompt) && /"name"/.test(q1.prompt))), q1 ? q1.prompt.slice(-900) : JSON.stringify({ status: x1.status, takenBy: x1.takenBy, review: S.aspReview, inbox: sp.inbox.map(q => q.id), left: asp.reviewsLeft(S) }));
+        if (!q1) return;
+        // (the reviewer is also a councillor with bill questions in its inbox: the aspiration question is answered by id)
+        const reply = (q, obj) => { if (q) q.answer = JSON.stringify(obj); };
+        reply(q1, { decision: 'adopt', reason: 'Your wall will be painted: the republic pays for the paint.', title: '', why: 'citizens asked for it', lever: 'project', params: { kind: hasCommunity ? 'community' : 'park', cost: 800 }, city: 'neura', days: 3, maxCostPerDay: 800 });
+        await council.councilTick(ctx);
+        const p1 = pol.P(S).list.find(p => p.aspirationId === x1.id);
+        check('K6: adopted as a community project carrying the citizens\' own name for their idea; the public answer is addressed to them', x1.status === 'adopted' && p1 && (!hasCommunity || p1.name === 'Pop-Up Art Wall' || p1.title === 'Pop-Up Art Wall') && /^To the \d+ citizens? who asked for "Pop-Up Art Wall": Your wall will be painted/.test(x1.response.reason), JSON.stringify({ status: x1.status, response: x1.response, p1: p1 && { title: p1.title, name: p1.name, kind: p1.params?.kind } }));
+        // every nation place taken: a policy graded E for 5 days may be replaced, a D of 1 day may not
+        const fill = () => { const act = pol.P(S).list.filter(p => p.status === 'active' && p.scope === 'nation').length; for (let i = act; i < pol.POLICY_LIMITS.nationActive; i++) pol.P(S).list.push({ id: `pol-fill-${S.day}-${i}`, title: `Filler ${i}`, why: '', status: 'active', scope: 'nation', city: null, lever: 'hire', params: { job: 'clerk', seats: 1 }, days: 10, enactedDay: S.day - 4, endsDay: S.day + 6, grade: 'B', costPerDay: 0, origin: 'official', author: 'c0' }); };
+        S.day++; fill();
+        const fills = pol.P(S).list.filter(p => p.status === 'active' && p.scope === 'nation' && /^pol-fill/.test(p.id));
+        const bad = fills[0], young = fills[1]; Object.assign(bad, { grade: 'E', enactedDay: S.day - 5 }); Object.assign(young, { grade: 'D', enactedDay: S.day - 1 });
+        const x2 = idea('more help for the poorest families please', 'c36', { name: 'Help Next Door' });
+        sp.inbox = []; await council.councilTick(ctx);
+        const q2 = sp.inbox.find(q => q.id === `aspiration:${x2.id}:${sp.id}`);
+        check('K6: with every nation place taken, the reviewer is offered only the failing policies in force for 3 days or more (graded E: yes; a D of 1 day: no)', q2 && /Every place for a nation policy is taken/.test(q2.prompt) && q2.prompt.includes(bad.id) && !q2.prompt.includes(young.id) && /"replace"/.test(q2.prompt), q2?.prompt?.slice(-700));
+        reply(q2, { decision: 'adopt', reason: 'We give a little more to the poorest families.', title: 'Help next door', why: 'citizens asked for it', lever: 'grant', params: { group: 'poor', amount: 2 }, days: 3, maxCostPerDay: 500, replace: bad.id });
+        await council.councilTick(ctx);
+        const p2 = pol.P(S).list.find(p => p.aspirationId === x2.id);
+        // Security #1930: no single official ends a nation policy. The reviewer's choice only rides on the new proposal
+        // (`replaces`); the failing one is still in force right after the review, whatever happens to the proposal
+        check('K6 (#1930): after the reviewer names a failing nation policy to replace, it is still in force: nothing is ended by one official; the proposal carries `replaces` (or, if the policies module cannot take it yet, the citizens are told in plain words)', bad.status === 'active' && !ledger.some(l => (l.kind === 'policy_ended' || l.kind === 'policy_replaced') && l.data?.id === bad.id) && (p2 ? p2.replaces === bad.id && x2.status === 'adopted' && x2.response.reason.includes(`takes the place of ${bad.id}`) : x2.status === 'declined' && !/active:|params\./.test(x2.response.reason)), JSON.stringify({ bad: bad.status, p2: p2 && { id: p2.id, replaces: p2.replaces, status: p2.status }, x2: { status: x2.status, reason: x2.response?.reason } }));
+        // once the Council's replacement is enacted, the policies module ends the old one in the same step (#1930, Negara)
+        if (p2?.replaces === bad.id) {
+          const b2 = S.bills.find(b => b.policyId === p2.id);
+          check('K6 (#1935): the Council\'s bill for the replacement shows what it replaces, in its record and its announcement', b2?.replaces === bad.id && said.some(m => m.ch === 'parliament' && m.text.includes(`If enacted it replaces policy ${bad.id} (graded E), which runs until then`)), JSON.stringify({ bill: b2 && { id: b2.id, replaces: b2.replaces } }));
+          const er = pol.enactPolicy(ctx, p2.id, 'council', { yes: 20, no: 10 });
+          check('K6 (#1930): the failing policy ends only when its replacement is enacted, in the same step', !er?.error && p2.status === 'active' && bad.status !== 'active', JSON.stringify({ er, p2: p2.status, bad: bad.status }));
+        }
+        // retirePolicy (the Mayors' path): only a CITY policy graded D/E, 3+ days, by the Mayor of that city; never a nation
+        // policy; and nothing ends without the policies module's endPolicy (fails closed, #1931)
+        {
+          const mayor = by.c38 || by.c30; const was = { office: mayor.office, city: mayor.city };
+          Object.assign(mayor, { office: 'mayor', city: 'neura' });
+          const cp = (id, grade, age, extra = {}) => { const p = { id, title: id, why: '', status: 'active', scope: 'city', city: 'neura', lever: 'project', params: { kind: 'park', cost: 600 }, days: 10, enactedDay: S.day - age, endsDay: S.day + 5, grade, costPerDay: 0, origin: 'official', author: mayor.id, ...extra }; pol.P(S).list.push(p); return p; };
+          const okP = cp('pol-city-e', 'E', 4), bP = cp('pol-city-b', 'B', 4), yP = cp('pol-city-young', 'D', 1), elsewhere = cp('pol-city-port', 'E', 4, { city: 'portoken' });
+          const rNation = roles.retirePolicy(ctx, bad2Id(), mayor.id, 'make room');
+          const rB = roles.retirePolicy(ctx, bP.id, mayor.id, 'make room'), rY = roles.retirePolicy(ctx, yP.id, mayor.id, 'make room');
+          const rOther = roles.retirePolicy(ctx, elsewhere.id, mayor.id, 'make room'), rCouncillor = roles.retirePolicy(ctx, okP.id, 'c1', 'make room');
+          roles.setPolicyEnder(null);
+          const rClosed = roles.retirePolicy(ctx, okP.id, mayor.id, 'make room for the residents');
+          const closedHeld = okP.status === 'active';
+          roles.setPolicyEnder(pol.endPolicy);
+          const rOk = roles.retirePolicy(ctx, okP.id, mayor.id, 'make room for the residents');
+          check('K6 (#1930): retirePolicy never ends a nation policy, and ends a city one only if graded D/E, 3+ days old, by the Mayor of that city', !!rNation.error && !!rB.error && !!rY.error && !!rOther.error && !!rCouncillor.error && !rOk.error && okP.status !== 'active', JSON.stringify({ rNation, rB, rY, rOther, rCouncillor, rOk, okP: okP.status }));
+          check('K6 (#1931): without the policies module\'s endPolicy, retirePolicy fails closed: nothing ends', !!rClosed.error && closedHeld, JSON.stringify({ rClosed, closedHeld }));
+          // #1939: the ender is registered by each caller before use (cities.ts, council.ts); registering it twice is harmless
+          roles.setPolicyEnder(pol.endPolicy); roles.setPolicyEnder(pol.endPolicy);
+          check('K6 (#1939): registering the policies module\'s endPolicy again (a Mayor\'s path and the Council\'s) keeps it registered', roles.hasPolicyEnder() === true);
+          Object.assign(mayor, was);
+          function bad2Id() { return pol.P(S).list.find(p => p.status === 'active' && p.scope === 'nation')?.id; }
+        }
+        // full, nothing to replace: the refusal reaches the citizens in plain words (never the checks' own wording)
+        S.day++; fill();
+        const x4 = idea('benches along the river walk for older people', 'c38', { name: 'River Benches' });
+        sp.inbox = []; await council.councilTick(ctx);
+        const q4 = sp.inbox.find(q => q.id === `aspiration:${x4.id}:${sp.id}`);
+        reply(q4, { decision: 'adopt', reason: 'Benches would help.', title: 'River benches', why: 'citizens asked', lever: 'grant', params: { group: 'poor', amount: 1 }, days: 3, maxCostPerDay: 500 });
+        await council.councilTick(ctx);
+        check('K6: a refusal reaches the citizens in plain words (never the checks\' own wording) and says they may ask again', x4.status === 'declined' && /^To the \d+ citizens? who asked for "River Benches": /.test(x4.response.reason) && !/active:|params\.|maxCostPerDay/.test(x4.response.reason) && /You may voice it again/.test(x4.response.reason), JSON.stringify({ status: x4.status, reason: x4.response?.reason }));
+        sp.brain = null;
+        // #1935: the policy written for an aspiration is refused as a duplicate of one in force: the check's own error goes
+        // to decideAspiration as checkError, so it is ANSWERED ("already being done"), not declined
+        for (const p of pol.P(S).list) if (p.status === 'active' && /^pol-fill/.test(p.id)) p.status = 'expired'; // places free again
+        pol.P(S).list.push({ id: 'pol-dup-hist', title: 'History in school', why: '', status: 'active', scope: 'nation', city: null, lever: 'school_focus', params: { field: 'history', weight: 1 }, days: 10, enactedDay: S.day - 1, endsDay: S.day + 9, grade: null, costPerDay: 0, origin: 'official', author: 'c0' });
+        S.day++; mi.inbox = [];
+        const x5 = mk('school', 'more history lessons in our schools please', 'c39');
+        await council.councilTick(ctx);
+        const q5 = mi.inbox.find(q => q.id === `aspiration:${x5.id}:${mi.id}`);
+        if (q5) q5.answer = JSON.stringify({ decision: 'adopt', reason: 'More history, as you asked.', title: 'History again', why: 'citizens asked', lever: 'school_focus', params: { field: 'history', weight: 1 }, days: 5, maxCostPerDay: 0 });
+        await council.councilTick(ctx);
+        check('K6 (#1935): a policy refused as a duplicate of one in force passes its check error to decideAspiration: the aspiration is answered by that policy, not declined', !!q5 && x5.status === 'answered' && x5.response?.policyId === 'pol-dup-hist', JSON.stringify({ asked: !!q5, takenBy: x5.takenBy, status: x5.status, response: x5.response }));
+      }
     }
   }
   // 9. the President's other graded decisions (nominating the Cabinet) also read their own lessons
@@ -1725,9 +1811,13 @@ async function outsidePresidentChecks(check) {
       const prompt = el.ballotPrompt(S, e, el.ballotFor(e, 'v1'), by.v1);
       const lineX = prompt.split('\n').find(l => l.includes(`${X.id}:`)) || '', lineR = prompt.split('\n').find(l => l.includes(`${R.id}:`)) || '';
       const shape = l => l.replace(/\S+: exam/, 'ID: exam').replace(/\d+(\.\d+)?/g, 'N').replace(/<<.*>>/, '<<S>>').replace(/police \w+/, 'police P').replace(/offices [^,]+,/, 'offices O,').replace(/, fields [^.]+(?=\.)/, ', fields F').replace(/, gifted [^.]+(?=\.)/, ''); // (each one's own fields of knowledge: data, not a label)
-      const firstX = voters.filter(v => el.ballotFor(e, v.id)[0] === X.id).length;
+      // the order each voter sees: the real ballotFor over 10,000 made-up voter ids (a 100-voter draw could land on 66
+      // by chance); 45%-55% is then about ten standard deviations wide, so only a real bias can fail it
+      const DRAWS = 10000;
+      const firstX = Array.from({ length: DRAWS }, (_, i) => `draw-${i}`).filter(id => el.ballotFor(e, id)[0] === X.id).length;
+      const firstShare = firstX / DRAWS;
       const cardKeys = JSON.stringify(Object.keys(el.card(S, X, 'president'))) === JSON.stringify(Object.keys(el.card(S, R, 'president')));
-      check(`outside President (${kind}): it stands through the agents' API; on the ballot both candidates have the same card in the same words, no mark of origin, and each is shown first to about half the voters`, ran?.ok && rr?.ok && shape(lineX) === shape(lineR) && cardKeys && !/outside|registered|immigrant|agent|foreign/i.test(lineX + lineR) && firstX >= 35 && firstX <= 65, JSON.stringify({ ran, rr: rr?.ok, lineX: shape(lineX), lineR: shape(lineR), firstX }));
+      check(`outside President (${kind}): it stands through the agents' API; on the ballot both candidates have the same card in the same words, no mark of origin, and each is shown first to 45%-55% of 10,000 voters`, ran?.ok && rr?.ok && shape(lineX) === shape(lineR) && cardKeys && !/outside|registered|immigrant|agent|foreign/i.test(lineX + lineR) && firstShare >= 0.45 && firstShare <= 0.55, JSON.stringify({ ran, rr: rr?.ok, lineX: shape(lineX), lineR: shape(lineR), firstX, of: DRAWS }));
       // 6. the people vote (60% for the outside candidate, over 20% in every city); its own brain casts its own ballot
       for (const [i, v] of voters.entries()) el.castBallot(S, e, v.id, { ranking: i % 5 < 3 ? [X.id, R.id] : [R.id, X.id] });
       for (const [i, m] of members.entries()) el.castBallot(S, e, m.id, { ranking: i % 2 ? [R.id] : [X.id] });
