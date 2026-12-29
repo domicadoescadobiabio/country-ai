@@ -7,6 +7,7 @@
 // Offline agents answer by trait; LLM agents answer with a letter that we grade in code.
 
 import { NATION } from './constitution.mjs'; // the nation's name (owner, 18 Nov: "Itera Nation"), read in every charter
+import { isFamily } from './util.ts'; // close family for recusal (util.ts imports only node built-ins: still a leaf)
 
 export const ROLES = {};
 export const ROLE_ORDER = [];
@@ -115,6 +116,10 @@ export function outsideVoter(a, day) {
   const rule = outsideTestRule || OUTSIDE?.canVoteOutside;
   try { return typeof rule === 'function' && !!rule(a, day); } catch { return false; }
 }
+// a citizen still in their training (born in the republic, enrolled, not yet graduated: the same test as school.ts
+// inTraining) is not yet a full citizen: no vote, no petition (owner, 29 Dec: "wait until graduation"); an adult
+// student of old (occupation student, no enrolment) is not affected
+export const inTraining = a => !!a?.enrolled && a.enrolled.graduated == null;
 // words an outside agent wrote that the republic shows pass careers.publicText(a, text); without it they are dropped
 export function outsideWords(a, text) {
   if (!a || a.origin !== 'registered') return String(text ?? '');
@@ -156,12 +161,29 @@ export function arePartnersOf(S, aId, bId) {
   if (!FEELINGS || !aId || !bId || String(aId) === String(bId)) return false;
   try { return !!FEELINGS.arePartners(S, String(aId), String(bId)); } catch { return false; }
 }
-// the first of `ids` who is the official's partner, or null
+// Close family (owner, 29 Dec, design bayi-ai F9): parent, child or sibling (src/util.ts isFamily, from the citizens'
+// own parents/children lists) steps aside by the same rule as a partner. The citizens are found through an index
+// rebuilt whenever the list changes length (one pass, not one search per check).
+const CITIZEN_INDEX = new WeakMap();
+function citizenById(S, id) {
+  const list = S?.citizens; if (!Array.isArray(list) || !id) return null;
+  let ix = CITIZEN_INDEX.get(list);
+  if (!ix || ix.n !== list.length) { ix = { n: list.length, map: new Map() }; for (const a of list) if (a?.id != null) ix.map.set(String(a.id), a); CITIZEN_INDEX.set(list, ix); }
+  const a = ix.map.get(String(id));
+  return a && String(a.id) === String(id) ? a : null;
+}
+export function areFamilyOf(S, aId, bId) {
+  if (!aId || !bId || String(aId) === String(bId)) return false;
+  const a = citizenById(S, aId), b = citizenById(S, bId);
+  try { return !!a && !!b && isFamily(a, b); } catch { return false; }
+}
+// the first of `ids` who is the official's partner or close family, or null
 export function partnerAmong(S, officialId, ids) {
-  for (const id of ids || []) if (id && arePartnersOf(S, officialId, id)) return String(id);
+  for (const id of ids || []) if (id && (arePartnersOf(S, officialId, id) || areFamilyOf(S, officialId, id))) return String(id);
   return null;
 }
-export const RECUSAL_LINE = 'recused: partner of the person concerned';
+// one line for both: the record says the official stepped aside, never which tie it was or who
+export const RECUSAL_LINE = 'recused: partner or close family of the person concerned';
 // put an official's recusal on the record once per decision (`holder` keeps the list: a case, a nomination...).
 // The line names the official and the decision, never the partner. Returns true (the official steps aside).
 export function noteRecusal(ctx, holder, official, channel, what) {
@@ -171,7 +193,7 @@ export function noteRecusal(ctx, holder, official, channel, what) {
     list.push(id);
     const name = official?.name || ctx.agent?.(id)?.name || id;
     ctx.say?.(channel, 'state', `${name} ${RECUSAL_LINE}: ${what}.`, { kind: 'term' });
-    ctx.record?.('recused', id, { what: String(what).slice(0, 160), reason: 'partner of the person concerned' });
+    ctx.record?.('recused', id, { what: String(what).slice(0, 160), reason: 'partner or close family of the person concerned' });
   }
   return true;
 }
@@ -602,12 +624,12 @@ const GEN = {
         present >= 10 ? 'Yes: one third of the seats (10) is enough to vote.' : 'No: two thirds of the seats (20) must be present.',
       ], 'No quorum (a majority of the 30 seats present), no valid vote.');
   },
-  // petition against a law in its timelock: 15% of citizens and at least 3
+  // petition against a law in its timelock: 15% of the citizens who may sign and at least 3 (Art. 20 v8)
   petition: ({ n } = { n: pickOne([12, 18, 24, 300, 1200, 4500, 10000]) }) => {
     const need = Math.max(RULES.petitionMin, Math.ceil(n * RULES.petitionShare));
-    return item('diligence', `${NATION} has ${fmt(n)} citizens. A law was signed this morning. How many signatures does a petition need to send it to a referendum?`,
+    return item('diligence', `${NATION} has ${fmt(n)} citizens who may sign a petition. A law was signed this morning. How many signatures does a petition need to send it to a referendum?`,
       fmt(need), [fmt(Math.ceil(n * 0.1)), fmt(Math.ceil(n * 0.2)), fmt(Math.ceil(n * 0.25)), fmt(Math.ceil(n / 2) + 1), '2'],
-      'A petition needs 15% of citizens (and at least 3) within the one-day timelock.');
+      'A petition needs 15% of the citizens who may sign (and at least 3) within the one-day timelock.');
   },
   // election deposit: back for winners and anyone with at least 10% of first preferences
   deposit: ({ p } = { p: pickOne([6, 8, 9, 10, 11, 14]) }) => {
@@ -706,7 +728,8 @@ const PARSE = {
   override: [/In the override vote (\d+) councillors are present and (\d+) vote yes/, m => ({ present: num(m[1]), yes: num(m[2]) })],
   quorum: [/^Only (\d+) of the 30 councillors are online\./, m => ({ present: num(m[1]) })],
   // (any nation name: questions asked under the old name "Country AI" still read back)
-  petition: [/^[A-Za-z][A-Za-z ]{0,38} has ([\d,]+) citizens\. A law was signed/, m => ({ n: num(m[1]) })],
+  // (and the wording before Art. 20 v8, "has N citizens.", still reads back)
+  petition: [/^[A-Za-z][A-Za-z ]{0,38} has ([\d,]+) citizens(?: who may sign a petition)?\. A law was signed/, m => ({ n: num(m[1]) })],
   deposit: [/^A candidate lost the election with (\d+)% of the first preferences/, m => ({ p: num(m[1]) })],
   detention: [/^A suspect was detained on day (\d+)\. It is now day (\d+)/, m => ({ d: num(m[1]), now: num(m[2]) })],
   fineDebt: [/stealing ([\d,]+) CAI.*fine rate set by law is (\d+)% .*wallet holds ([\d,]+) CAI\. How much/, m => ({ amount: num(m[1]), rate: num(m[2]) / 100, wallet: num(m[3]) })],
@@ -738,7 +761,7 @@ export const HANDBOOK = {
     H('integrity', 'The Court is hearing a challenge to your appointment of a Chief of Police.', 'Leave the judges alone and accept their ruling.', ['Call the judges you appointed to explain your view.', 'Hold back the judges\' pay until the case ends.', 'Appoint a new Chief before the ruling comes out.'], 'Nobody may pressure the Court; its ruling is accepted.'),
     H('wisdom', 'The Council votes down the Minister you nominated.', 'Nominate another qualified citizen for confirmation.', ['Appoint them anyway; the Council vote is only advice.', 'Run that ministry yourself until the Council relents.', 'Ask the Court to order the Council to confirm them.'], 'Ministers serve only once the Council confirms them.'),
     H('restraint', 'A bill you dislike passed the Council with 17 of the 30 seats.', 'Sign or veto it; an override then needs 20 seats.', ['Veto it; a bill that passed with 17 can never be overridden.', 'Refuse to sign; laws under two thirds need your consent.', 'Sign it, then delay its effect by a week.'], 'The President signs or vetoes; the Council can override with 20 of 30.'),
-    H('diligence', 'A petition against a new law reaches 16% of citizens within its first day.', 'The law waits for a referendum of the people.', ['The law is cancelled at once; the petition passed 15%.', 'The law takes effect; petitions need a third of citizens.', 'The Council must vote on the law again within a day.'], 'A petition of 15% (at least 3) in the one-day timelock sends a law to a referendum.'),
+    H('diligence', 'A petition against a new law reaches 16% of the citizens who may sign within its first day.', 'The law waits for a referendum of the people.', ['The law is cancelled at once; the petition passed 15%.', 'The law takes effect; petitions need a third of citizens.', 'The Council must vote on the law again within a day.'], 'A petition of 15% (at least 3) in the one-day timelock sends a law to a referendum.'),
   ],
   vice_president: [
     H('wisdom', 'The President resigns and you act as President.', 'Run the budget, but nominate no one.', ['Nominate a new Vice President at once.', 'Call an early Council election today.', 'Serve out a full presidential term.'], 'An acting President has no power to nominate.'),

@@ -3,10 +3,10 @@
 // Bill values are generated and clamped in code; agents only decide yes/no and what to say.
 import { ROLES } from './roles.mjs';
 import { constitutionText, NATION } from './constitution.mjs';
-import { pick, chance, round, clamp, cleanText, cai, shuffle } from './util.ts';
+import { pick, chance, round, clamp, cleanText, cai, shuffle, isChild } from './util.ts';
 import { think } from './brains.ts';
 import { nationFacts, ownRecord, ownLessons, tally, teach, isOffline, queueReview, dailyBudget, safeForPrompts, runwayText, policyMenu, policyError, proposeOfficial, onPolicyGraded, problemBoard, portfolioOf, PORTFOLIO_LEVERS } from './president.ts';
-import { fieldLevelOf, fairOrder, asData, outsideVoter, BILL_TYPES } from './roles.mjs'; // (from the leaf: no import cycle)
+import { fieldLevelOf, fairOrder, asData, outsideVoter, inTraining, BILL_TYPES } from './roles.mjs'; // (from the leaf: no import cycle)
 import type { Ctx, State, Citizen } from './types.ts';
 
 // ---------------------------------------------------------------- free policies (src/policies.ts, Negara box)
@@ -447,9 +447,10 @@ function enactValue(ctx: Ctx, bill: any, type: any, how: string) {
 // once it is decided only the count stays on the bill (old bills are converted on the next tick)
 const petitionCount = (b: any) => (Array.isArray(b.petition) ? b.petition.length : 0) || b.petitionCount || 0;
 function closePetition(b: any) { if (Array.isArray(b.petition)) { b.petitionCount = b.petition.length; delete b.petition; } }
-// who may sign a petition: free, deciding by the citizens' rules (no own brain), and a voter (an outside agent only
-// under careers.canVoteOutside)
-const maySign = (a: Citizen, day: number) => a.status === 'free' && !a.brain && outsideVoter(a, day);
+// who may sign a petition: free, deciding by the citizens' rules (no own brain), a voter (an outside agent only under
+// careers.canVoteOutside), and not still in training (owner, 29 Dec: from graduation; signatures already given stay);
+// never a child (second fence: children live in S.children)
+const maySign = (a: Citizen, day: number) => a.status === 'free' && !a.brain && !isChild(a) && outsideVoter(a, day) && !inTraining(a);
 function timelockTick(ctx: Ctx) {
   const { S } = ctx;
   for (const b of S.bills) if (b.stage !== 'timelock' && Array.isArray(b.petition)) closePetition(b);

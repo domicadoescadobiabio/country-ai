@@ -4,7 +4,7 @@
 // command (src/command.mjs) appoints from the qualified pool (constitution Art. 2, 10, 11).
 import { ROLES, ROLE_ORDER, ruleQuestions, fieldQuestionFor, topFieldsText, giftedText, giftedFor, OFFICE_FIELDS, examPlan, HANDBOOK, fieldSkillOf } from './roles.mjs';
 import { constitutionText, CONSTITUTION, NATION } from './constitution.mjs';
-import { clamp, chance, pick, shuffle } from './util.ts';
+import { clamp, chance, pick, shuffle, isChild } from './util.ts';
 import { think } from './brains.ts';
 import { candidatesFor, onSworn, silentOutside } from './careers.ts';
 import { outsideWords } from './roles.mjs'; // (a leaf: importing elections.ts here closed an import cycle)
@@ -59,6 +59,7 @@ function suitability(a: Citizen, role: any) {
 export function examEligible(S: State, a: Citizen, roleId: string) {
   const role = ROLES[roleId]; if (!role || !Object.hasOwn(ROLES, roleId)) return false; // unknown office id
   if (a.status !== 'free' || (S.academy.cooldown[a.id]?.[roleId] || 0) > Date.now()) return false;
+  if (isChild(a)) return false; // a child sits no office exam (second fence, design bayi-ai F9)
   // a citizen born in the republic still in training (src/school.ts inTraining: enrolled, not yet graduated) sits no
   // office exam: no short cut to an office before graduation (#1407, #1412)
   if ((a as any).enrolled && (a as any).enrolled.graduated == null) return false;
@@ -70,8 +71,9 @@ export function examEligible(S: State, a: Citizen, roleId: string) {
 // Qualified and available for appointment.
 export function qualifiedPool(S: State, roleId: string) {
   const role = ROLES[roleId]; if (!role || !Object.hasOwn(ROLES, roleId)) return [];
-  // (an outside agent silent for over 24 hours is not offered for an appointment: cabinet, command and court read this)
-  return S.citizens.filter(a => a.quals?.[roleId] && a.status === 'free' && (role.chiefOf ? a.office === role.chiefOf : role.elected ? a.office !== roleId : !a.office) && !silentOutside(a));
+  // (an outside agent silent for over 24 hours is not offered for an appointment: cabinet, command and court read this;
+  // nor is a child, ever: the second fence of design bayi-ai F9)
+  return S.citizens.filter(a => a.quals?.[roleId] && a.status === 'free' && !isChild(a) && (role.chiefOf ? a.office === role.chiefOf : role.elected ? a.office !== roleId : !a.office) && !silentOutside(a));
 }
 const POOL_TARGET = 3;
 // Mayors run in their own city: every city needs at least two qualified residents.

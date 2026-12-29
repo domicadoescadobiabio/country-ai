@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { irv, stv } from './elections.ts';
 import { file, openCase } from './court.ts';
 import { canon } from './db.ts';
-import { round, cai } from './util.ts';
+import { round, cai, moneyOf } from './util.ts';
 import type { Ctx, State, Election } from './types.ts';
 
 const A = S => { S.audit ||= {}; S.audit.reports ||= []; S.audit.recounts ||= 0; S.audit.mismatches ||= 0; return S.audit; };
@@ -57,7 +57,8 @@ function recountPending(ctx: Ctx) {
 }
 
 function moneySupply(S: State) {
-  return round(S.citizens.reduce((n, a) => n + a.wallet, 0) + S.treasury + Object.values(S.cities || {}).reduce((n, c) => n + (c.budget || 0), 0) + (S.police?.budget || 0), 2);
+  // moneyOf (util.ts): the treasury and every wallet, the children's (S.children) included
+  return round(moneyOf(S).supply + Object.values(S.cities || {}).reduce((n, c) => n + (c.budget || 0), 0) + (S.police?.budget || 0), 2);
 }
 
 // Money that the daily births bring in since the last audit (src/daily.ts, ledger kind 'births'): the treasury grant

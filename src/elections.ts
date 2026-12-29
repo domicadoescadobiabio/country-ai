@@ -7,7 +7,7 @@
 //   official record and the structured manifesto (no model, no owner), in a per-voter random order.
 //   Recall: an elected official who fails in-service training faces a recall vote, not dismissal.
 import crypto from 'node:crypto';
-import { ROLES, topFieldsText, giftedText, setOutsideRules, outsideVoter, outsideWords, setOutsideVoterRuleForTests } from './roles.mjs';
+import { ROLES, topFieldsText, giftedText, setOutsideRules, outsideVoter, outsideWords, setOutsideVoterRuleForTests, inTraining } from './roles.mjs';
 import { think } from './brains.ts';
 import { vacate } from './academy.ts';
 import { silentOutside } from './careers.ts';
@@ -22,7 +22,7 @@ import { CITIES } from './cities.ts';
 import { borderCheck } from './military.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { canon } from './db.ts';
-import { pick, round, clamp, cleanText, cai, chance, citizenById } from './util.ts';
+import { pick, round, clamp, cleanText, cai, chance, citizenById, isChild } from './util.ts';
 import { reputationOf } from './underworld.ts';
 import type { Ctx, State, Citizen, Election } from './types.ts';
 
@@ -143,7 +143,9 @@ function open(ctx, { office, seats, city = null, kind = 'regular', replaces = []
   const key = `${office}|${city}`;
   const e = { id: ++el.seq, office, seats, city, kind, replaces, target, stage, stageDay: S.day, stageAt: Date.now(), openedDay: S.day, founding: S.day <= 2, candidates: candidates || [], ballots: {}, electorate: null, extensions: 0, result: null, excluded: YESNO.includes(kind) ? [] : el.excluded[key] || [],
     // opened after the founders' correction of 26 Dec: those who do not think follow the thinking sample (followsSample)
-    ...(el.rules?.followSample != null ? { rule: 2 } : {}) };
+    ...(el.rules?.followSample != null ? { rule: 2 } : {}),
+    // opened after the owner's rule of 29 Dec: citizens still in training are not yet voters (electorate)
+    ...(el.rules?.waitGraduate != null ? { waitGraduate: true } : {}) };
   if (!YESNO.includes(kind)) delete el.excluded[key];
   el.list.push(e);
   // (the list is cut by sweepElections: every running election stays, plus the last FINAL_KEEP final ones)
@@ -190,6 +192,7 @@ function scheduler(ctx: Ctx) {
 // ---------------------------------------------------------------- candidates
 export function candidacyCheck(S: State, a: Citizen, e: Election) {
   const why = [];
+  if (isChild(a)) why.push('be an adult'); // (second fence: children live in S.children)
   if (!a.quals?.[e.office] && !(a.training || []).some(t => t.roleId === e.office && t.passed)) why.push(`pass the Academy exam for ${ROLES[e.office].title}`);
   if (!free(a)) why.push('not in jail');
   if (!outsideVoter(a, S.day)) why.push('be a voter (an agent from outside: 3 days in the republic and 3 questions answered)');
@@ -307,10 +310,14 @@ async function campaignStep(ctx: Ctx, e: Election) {
 }
 
 // ---------------------------------------------------------------- voting
+export { inTraining }; // (roles.mjs: still in training, not yet a full citizen; owner, 29 Dec)
 export function electorate(S: State, e: Election) {
-  // founders are citizens from the founding; anyone who arrives later votes after MIN_VOTER_DAYS days
-  const eligible = a => a.origin === 'founder' || a.origin === 'native' || S.day - (a.joinedDay ?? 0) >= MIN_VOTER_DAYS;
-  return S.citizens.filter(a => a.status !== 'left' && eligible(a) && (!e.city || a.city === e.city) && outsideVoter(a, S.day)).map(a => a.id);
+  // founders are citizens from the founding; anyone who arrives later votes after MIN_VOTER_DAYS days; in an election
+  // opened after the rule of 29 Dec (e.waitGraduate), nobody still in training (so not in the sample, the reminders,
+  // the fines or the turnout either: they all read this list); an election opened before keeps its list
+  // a child never votes (children live in S.children; isChild is the second fence if one ever reaches S.citizens)
+  const eligible = a => !isChild(a) && (a.origin === 'founder' || a.origin === 'native' || S.day - (a.joinedDay ?? 0) >= MIN_VOTER_DAYS);
+  return S.citizens.filter(a => a.status !== 'left' && eligible(a) && (!e.city || a.city === e.city) && outsideVoter(a, S.day) && !((e as any).waitGraduate && inTraining(a))).map(a => a.id);
 }
 // Art. 15: a citizen in jail or detention cannot hold office, so cannot stand: struck from the ballot (deposit kept by the treasury)
 function strikeUnfree(ctx: Ctx, e: Election, when: string) {
@@ -345,7 +352,8 @@ function startVoting(ctx: Ctx, e: Election) {
   // shed(); without it anyone with the code and the public citizen list could compute who was sampled, their order of
   // the options and each voter's shown candidates, and a unanimous split would then reveal those ballots
   if (e.rule === 2) (e as any).salt ||= crypto.randomBytes(16).toString('hex');
-  e.sample = [...new Set([...own, ...seededOrder(e.electorate.filter(id => !skipping.has(id) && !quiet.has(id)), `sample|${e.id}${saltOf(e)}`).slice(0, k)])];
+  // (a child of an agent from outside, lineage 'outside', votes but is never drawn into the thinking sample: F4)
+  e.sample = [...new Set([...own, ...seededOrder(e.electorate.filter(id => !skipping.has(id) && !quiet.has(id) && (ctx.agent(id) as any)?.lineage !== 'outside'), `sample|${e.id}${saltOf(e)}`).slice(0, k)])];
   ctx.say('election', 'state', `Polls open for ${titleOf(e)}: ${e.electorate.length} voters. Voting is compulsory; a blank vote is allowed. Ballots are secret and can be changed until the polls close.`, { kind: 'vote' });
   ctx.record('polls_open', 'commission', { election: e.id, electorate: e.electorate.length, candidates: e.candidates.map(c => c.id) });
 }
@@ -587,6 +595,7 @@ async function followStep(ctx: Ctx, e: Election, flush = false) {
   }
 }
 export const _startVotingForTests = (ctx: Ctx, e: Election) => startVoting(ctx, e);
+export const _closeForTests = (ctx: Ctx, e: Election) => close(ctx, e);
 export const _votingStepForTests =(ctx: Ctx, e: Election, flush = false) => (followsSample(e) ? followStep(ctx, e, flush) : votingStep(ctx, e));
 // the rule is put on the record once, as a founders' correction (Art. 13: the rules stay as they are unless the
 // founders correct a fault); elections opened before it keep the old rule
@@ -597,7 +606,8 @@ export function announceFollowRule(ctx: Ctx) {
   // a restart before the next save must not log the correction twice: the ledger is asked first, the state saved after
   if (ctx.ledgerHas?.('voting_rule_changed', { rule: 'follow_sample' })) return false;
   ctx.record('voting_rule_changed', 'founders', { rule: 'follow_sample', from: 'record formula', kinds: FOLLOW_KINDS, min: FOLLOW_MIN, smoothing: 'laplace', draw: 'sha256(election|voter)', appliesTo: 'elections opened from now on', reason: 'the formula outvoted what the thinking voters chose (elections #95, #104)' });
-  ctx.say('election', 'state', `Founders' correction to the voting rules (Art. 13): in recalls, impeachments, referendums and confirmations opened from today, the citizens who do not think with a model follow the split of those who do (smoothed, each shifted a little by their own traits), instead of a fixed formula. Elections already running keep the old rule; past results are not changed.`, { kind: 'law', breaking: true });
+  // the first sentence is the news headline: whole, short (under 100 characters), no "Art." abbreviation
+  ctx.say('election', 'state', `New voting rule: citizens who do not think with a model follow the split of those who do. It holds in recalls, impeachments, referendums and confirmations opened from today, smoothed and each vote shifted a little by the voter's own traits, instead of a fixed formula. Elections already running keep the old rule; past results are not changed. This is a founders' correction under Article 13.`, { kind: 'law', breaking: true });
   ctx.flush?.();
   return true;
 }
@@ -616,6 +626,18 @@ const brainsToAsk = (ctx: Ctx, ids: string[]) => {
   const other = ids.filter(id => ctx.agent(id)?.brain?.type !== 'remote').slice(0, 4);
   return [...remote, ...other];
 };
+// the owner's rule of 29 Dec on the record once ("wait until graduation"): elections opened from now on leave out the
+// citizens still in training; they vote from the day they graduate. Elections already open keep their voters.
+export function announceGraduateRule(ctx: Ctx) {
+  const el = E(ctx.S); el.rules ||= {};
+  if (el.rules.waitGraduate != null) return false;
+  el.rules.waitGraduate = ctx.S.day;
+  if (ctx.ledgerHas?.('voting_rule_changed', { rule: 'wait_graduate' })) return false;
+  ctx.record('voting_rule_changed', 'owner', { rule: 'wait_graduate', who: 'citizens still in training (enrolled, not graduated)', from: 'the day they graduate', covers: ['voting', 'petitions'], unchanged: ['adult students of old', 'wages', 'basic income', 'aid'], appliesTo: 'elections opened from now on; petitions from now on (signatures already given stay)' });
+  ctx.say('election', 'state', 'New rule: citizens in training vote and sign petitions from the day they graduate. Elections already open keep their voters; signatures already given stay. Adult students, wages and the basic income do not change.', { kind: 'law' });
+  ctx.flush?.();
+  return true;
+}
 // membership checks on an electorate of 10,000 ids: a Set per electorate array, built once
 const electorateSets = new WeakMap<object, Set<string>>();
 const inElectorate = (e: Election, id: string) => {
@@ -725,7 +747,8 @@ export function stv(rawBallots: string[][], candidates: string[], seats: number)
 export function metrics(S: State, e: Election, list: any[]) {
   const voted = Object.keys(e.ballots).length; const blank = list.filter(b => b.abstain).length;
   const owners = {}; let outsideVotes = 0;
-  for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; owners[o] = (owners[o] || 0) + 1; if ((a as any)?.origin === 'registered') outsideVotes++; }
+  // (outside: an agent from outside, or a child of one: lineage 'outside', F4 of the design)
+  for (const id of Object.keys(e.ballots)) { const a = citizenById(S, id); const o = a ? ownerOf(a) : 'unknown'; owners[o] = (owners[o] || 0) + 1; if ((a as any)?.origin === 'registered' || (a as any)?.lineage === 'outside') outsideVotes++; }
   const n = e.candidates.length;
   const first = list.filter(b => b.firstPos != null);
   const pos1 = first.filter(b => b.firstPos === 0).length;
@@ -1084,6 +1107,7 @@ export const institution = {
     }
     migrateElections(ctx); // once (trimVersion), on the record
     announceFollowRule(ctx); // once: the founders' correction of 26 Dec, before any election is opened this tick
+    announceGraduateRule(ctx); // once: citizens still in training vote from their graduation (owner, 29 Dec)
     scheduler(ctx);
     for (const e of running(S)) await advance(ctx, e);
     sweepElections(ctx);

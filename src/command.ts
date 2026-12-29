@@ -14,7 +14,7 @@ import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, gift
 import { think } from './brains.ts';
 import { qualifiedPool } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
-import { pick, shuffle, round, cleanText, citizenById } from './util.ts';
+import { pick, shuffle, round, cleanText, citizenById, isChild } from './util.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 export const FORCES = [
@@ -144,7 +144,7 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
   // at once, the first name on the Council's list is appointed (no rejection)
   if (pres && free(pres) && partnerAmong(S, pres.id, list)) {
     noteRecusal(ctx, proc, pres, 'palace', `appointing the ${role.title}`);
-    choice = list[0]; how = 'silence'; reason = `The President stepped aside (recused: partner of the person concerned): under Art. 10 the first name on the Council's list is appointed.`;
+    choice = list[0]; how = 'silence'; reason = `The President stepped aside (recused: partner or close family of the person concerned): under Art. 10 the first name on the Council's list is appointed.`;
   } else if (pres && free(pres)) {
     // the President's own lessons (reflections on report cards), as data; loaded at call time (president.ts imports this module)
     const { ownLessons } = await import('./president.ts');
@@ -231,9 +231,10 @@ async function headChain(ctx: Ctx, f: any) {
 
 // ---------------------------------------------------------------- Merit Board
 // the board is drawn from those who are neither a candidate nor a candidate's partner (owner, 21 Dec)
-function drawBoard(S: State, excludeIds: string[], concerned: string[] = excludeIds) {
+export function drawBoard(S: State, excludeIds: string[], concerned: string[] = excludeIds) {
   const out = new Set(excludeIds);
-  const ok = (a: Citizen) => free(a) && !out.has(a.id) && !partnerAmong(S, a.id, concerned);
+  // never a child on the Merit Board (second fence, design bayi-ai F9); never a partner or close family of a candidate
+  const ok = (a: Citizen) => free(a) && !isChild(a) && !out.has(a.id) && !partnerAmong(S, a.id, concerned);
   const pool = S.citizens.filter(a => (a.office === 'council' || a.office === 'mayor' || a.rank === 'senior' || a.rank === 'chief') && ok(a));
   const fallback = S.citizens.filter(a => a.office && ok(a));
   return shuffle(pool.length >= 3 ? pool : fallback).slice(0, 3);
@@ -284,7 +285,7 @@ async function appointOfficers(ctx: Ctx, f: any) {
       first.rank = q0.score === q0.total ? 'officer' : 'recruit'; first.rankSince = S.day;
       first.sworn = { day: S.day, roleId: f.force }; first.lastDrillDay = S.day; first.drillFails = 0; first.termEnds = null;
       cmd.officerPicks[f.force] = null;
-      const why = `The appointing authority stepped aside (recused: partner of the person concerned): first on the Merit Board list (${pickProc.scores[first.id]}).`;
+      const why = `The appointing authority stepped aside (recused: partner or close family of the person concerned): first on the Merit Board list (${pickProc.scores[first.id]}).`;
       ctx.say(f.channel, first.id, `Appointed ${RANK_TITLES[f.force][first.rank]} on the Merit Board's list. Oath: "${ROLES[f.force].oath}"`, { kind: 'oath' });
       ctx.decide({ agentId: 'state', role: 'state', type: 'appoint', engine: 'offline', title: `Appoint a new ${ROLES[f.force].title} officer`, inputs: [['Merit Board top three', list.map(id => `${ctx.agent(id).name} ${pickProc.scores[id]}`).join(', ')]], options: list.map(id => `${id}: ${ctx.agent(id).name}`), chosen: `${first.id}: ${first.name}`, reason: why, checks: [['Chosen from the Merit Board top three', true], ['Appointee holds the Academy qualification', !!q0], ['Not appointed by a partner', true]], outcome: `${first.name} joins as ${RANK_TITLES[f.force][first.rank]}` });
       ctx.record('appointed', 'state', { office: f.force, agent: first.id, rank: first.rank, from: list, reason: why });
@@ -356,7 +357,7 @@ function promotions(ctx: Ctx, f: any) {
     options: ranked.map(r => `${r.a.name} ${r.score}`), chosen: winners.map(w => w.a.name).join(', ') || 'nobody',
     reason: winners.length ? 'Fully qualified (score >= 0.55) and best qualified on the record.' : 'No candidate reached 0.55 on the record.',
     checks: [['Quota respected', winners.length <= quota], ['No board member is a candidate', board.every(m => !cands.some(c => c.id === m.id))]],
-    outcome: winners.length ? `${winners[0].a.name} promoted, signed by ${signer ? signer.name : 'the state'}${signer !== head ? ` (${head.name} recused: partner of the person concerned)` : ''}` : 'No promotion',
+    outcome: winners.length ? `${winners[0].a.name} promoted, signed by ${signer ? signer.name : 'the state'}${signer !== head ? ` (${head.name} recused: partner or close family of the person concerned)` : ''}` : 'No promotion',
   });
 }
 
@@ -435,7 +436,7 @@ export function dutyShift(S: State, now = Date.now()): 'day' | 'night' {
 const convicted = (a: Citizen) => (a.record || []).some(r => /convicted of/.test(r) && !/PARDONED/.test(r));
 // university students do not work (owner; same rule as the people's civil roster, isStudent in src/school.ts)
 const student = (a: Citizen) => a.occupation === 'student';
-export const canGuard = (a: Citizen) => !!a && a.status === 'free' && !a.office && !a.brain && !student(a) && (a.faction || 'civilian') !== 'underworld' && !(Number(a.age) < 18) && !convicted(a);
+export const canGuard = (a: Citizen) => !!a && a.status === 'free' && !isChild(a) && !a.office && !a.brain && !student(a) && (a.faction || 'civilian') !== 'underworld' && !(Number(a.age) < 18) && !convicted(a);
 const unfitWhy = (a: Citizen) => !a ? 'left the republic' : a.status !== 'free' ? a.status : a.office ? 'took an office' : a.brain ? 'has an own brain' : student(a) ? 'a university student' : (a.faction || 'civilian') === 'underworld' ? 'joined the underworld' : convicted(a) ? 'convicted' : 'unfit';
 const hashOf = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h >>> 0; };
 const D = (S: State) => { const cmd = C(S); cmd.duty ||= { posts: {}, hired: 0, dismissed: 0 }; cmd.duty.posts ||= {}; cmd.postings ||= {}; return cmd.duty; };

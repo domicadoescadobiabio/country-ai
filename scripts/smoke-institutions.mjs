@@ -791,6 +791,9 @@ async function electionsTrimChecks(check) {
     check('audit office: the money-supply drift names the births (3 born, starting wallets 900, grant 300), not the immigrant, and only once', !/born/.test(dec[0].inputs.find(i => i[0] === 'Change since last audit')[1]) && /3 citizens born brought about 1,?200/.test(line) && /starting wallets about 900/.test(line) && /grant 300/.test(line) && SB.audit.reports.at(-1).births?.born === 3, line);
     SB.day = 26; await ao.institution.day(cb);
     check('audit office: the next day without new births says nothing about births', !/born/.test(dec.at(-1).inputs.find(i => i[0] === 'Change since last audit')[1]) && !SB.audit.reports.at(-1).births);
+    // the children's wallets (S.children) are money too: util.ts moneyOf
+    const s26 = SB.audit.reports.at(-1).supply; SB.children = [{ id: 'child-00000000000000000001', childhood: { stage: 'sd' }, wallet: 40 }]; SB.day = 27; await ao.institution.day(cb);
+    check('audit office: the money supply counts the children\'s wallets (moneyOf), so a child\'s pocket money is no drift out of nowhere', SB.audit.reports.at(-1).supply === Math.round((s26 + 40) * 100) / 100, JSON.stringify({ before: s26, after: SB.audit.reports.at(-1).supply }));
   }
   check('elections: the boot migration runs once, on the record (elections_trimmed with the count and the bytes)', m && m.elections >= 2 && m.bytesAfter < m.bytesBefore && ledger.filter(l => l.kind === 'elections_trimmed').length === 1 && el.migrateElections(ctx) === null && Math.abs(before - m.bytesBefore) < 10, JSON.stringify({ m, before }));
   // the list keeps every running election and the last FINAL_KEEP final ones
@@ -1031,7 +1034,8 @@ async function followChecks(check) {
     const before = el.openVote({ ...ctx, say() {} }, { kind: 'recall', office: 'president', target: 'pax', reason: 'x' });
     const said = []; const first = el.announceFollowRule({ ...ctx, say: (ch, who, t) => said.push(t) }); const again = el.announceFollowRule({ ...ctx, say: (ch, who, t) => said.push(t) });
     const after = el.openVote({ ...ctx, say() {} }, { kind: 'recall', office: 'president', target: 'v7', reason: 'y' });
-    check('follow: the founders\' correction is on the ledger and in #election once; an election opened before keeps the old rule, one opened after follows', first && !again && ledger.filter(l => l.kind === 'voting_rule_changed').length === 1 && said.length === 1 && /Art\. 13/.test(said[0]) && !before.rule && after.rule === 2, JSON.stringify({ before: before.rule ?? null, after: after.rule ?? null }));
+    check('follow: the founders\' correction is on the ledger and in #election once; an election opened before keeps the old rule, one opened after follows', first && !again && ledger.filter(l => l.kind === 'voting_rule_changed').length === 1 && said.length === 1 && /Article 13/.test(said[0]) && !before.rule && after.rule === 2, JSON.stringify({ before: before.rule ?? null, after: after.rule ?? null }));
+    check('headline: the rule\'s first sentence is whole, under 100 characters and has no "Art." (it becomes the news title)', headlineOk(said[0]), said[0]);
   }
   console.log(`  .. follow (impeachment of an A-card President, ${N} voters): sample 40-0 -> yes ${Math.round(share(a.e) * 100)}% now, ${Math.round(share(old.e) * 100)}% under the old formula; sample 20-20 -> yes ${Math.round(share(h.e) * 100)}%; brain down (3 ballots) -> yes ${Math.round(share(dead.e) * 100)}% (old formula, recorded)`);
 }
@@ -1105,6 +1109,8 @@ async function sameGroundsChecks(check) {
     court.startImpeachmentRule(fin.ctx);
     check('impeachment: on the first boot the memory is seeded from a running motion and from finished impeachment elections: no fourth identical motion', !(await steps(run, 150)) && !(await steps(fin, 150)));
     check('impeachment: the rule is on the ledger once, with one plain announcement; not again after a restart (ledger has it)', run.ledger.filter(l => l.kind === 'impeachment_rule_changed').length === 1 && run.said.filter(t => /cannot be brought again on the same record/.test(t)).length === 1 && court.startImpeachmentRule(run.ctx) === false && (() => { const r = world(); r.ctx.ledgerHas = () => true; court.startImpeachmentRule(r.ctx); return !r.ledger.some(l => l.kind === 'impeachment_rule_changed'); })());
+    const imp = run.said.find(t => /cannot be brought again on the same record/.test(t)) || '';
+    check('headline: the impeachment rule\'s first sentence is whole, under 100 characters and has no "Art."', headlineOk(imp), imp);
     check('impeachment: the memory of what was judged is small and not public', JSON.stringify(court.institution.publicState(run.S)).indexOf('judged') < 0 && run.S.court.judged.checks.length <= 200);
   }
 }
@@ -1177,6 +1183,60 @@ async function outsideChecks(check) {
   const b = el.offlineBallot(S, gone, cits[50], ['left-1', ...ev.candidates.map(c => c.id)]);
   check('outside: the offline rules skip a candidate who has left the republic (no crash)', b.abstain || !b.ranking.includes('left-1'), JSON.stringify(b));
   } finally { el.setOutsideVoterRuleForTests(null); }
+}
+
+// ---------------- "wait until graduation" (owner, 29 Dec): citizens still in training vote and sign from graduation
+async function graduateChecks(check) {
+  const el = await import('../src/elections.ts');
+  const council = await import('../src/council.ts');
+  const { recount } = await import('../src/auditoffice.ts');
+  const tr = { integrity: 0.5, wisdom: 0.5, diligence: 0.5, restraint: 0.5 };
+  const mk = (id, extra = {}) => ({ id, name: id, origin: 'native', status: 'free', city: 'neura', joinedDay: 0, wallet: 500, record: [], lessons: {}, traits: tr, ...extra });
+  const cits = [...Array.from({ length: 20 }, (_, i) => mk(`n${i}`)), mk('t1', { enrolled: { day: 10, graduated: null } }), mk('t2', { enrolled: { day: 10, graduated: null } }), mk('s1', { occupation: 'student' }), mk('g1', { enrolled: { day: 3, graduated: 9 } }), mk('kid', { lineage: 'outside' })];
+  const by = Object.fromEntries(cits.map(a => [a.id, a]));
+  const S = { day: 20, citizens: cits, decisions: [], seats: { president: ['n0'] }, policy: { taxRate: 0.15, ubi: 50, wage: 160 }, treasury: 1e5, elections: { list: [], seq: 0, strikes: {}, excluded: {}, intents: {} } };
+  const ledger = [], said = [];
+  const ctx = { S, agent: id => by[id], say: (c, w, t) => said.push(t), record: (kind, actor, data) => ledger.push({ kind, data }), decide: d => d, log() {}, hoursSince: () => 0, hourMs: () => 3600e3, llm: { enabled: false, json: () => null } };
+  const before = el.openVote(ctx, { kind: 'recall', office: 'president', target: 'n0', reason: 'old' });
+  const first = el.announceGraduateRule(ctx), again = el.announceGraduateRule(ctx);
+  const after = el.openVote(ctx, { kind: 'impeachment', office: 'president', target: 'n0', reason: 'new' });
+  check('graduate: the rule is on the ledger once with one plain line; an election already open keeps its trainee voters, one opened after leaves them out', first && !again && ledger.filter(l => l.kind === 'voting_rule_changed' && l.data.rule === 'wait_graduate').length === 1 && said.filter(t => /from the day they graduate/.test(t)).length === 1 && before.electorate.includes('t1') && !after.electorate.includes('t1') && !after.electorate.includes('t2') && after.waitGraduate === true && !before.waitGraduate, JSON.stringify({ before: before.electorate.length, after: after.electorate.length }));
+  { const g = said.find(t => /from the day they graduate/.test(t)) || ''; check('headline: the graduation rule\'s first sentence is whole, under 100 characters and has no "Art."', headlineOk(g), g); }
+  check('graduate: an adult student of old (no enrolment) and a graduate still vote; a trainee is not in the thinking sample', after.electorate.includes('s1') && after.electorate.includes('g1') && !after.sample.includes('t1'));
+  check('graduate (F4): a child of an outside agent (lineage outside) votes but is never in the thinking sample', after.electorate.includes('kid') && !after.sample.includes('kid'));
+  // #1793: what parents taught a child (their values, hopes, teachings) never reaches a ballot, office or court prompt;
+  // the fields the people may use for it carry a marker here, and no such prompt may contain it
+  {
+    const MARK = 'PARENT-TEACHING-7731';
+    const taught = { upbringing: { values: [MARK], hopes: [MARK] }, kidNotes: { civics: [MARK], law: [MARK] }, values: MARK, hopes: MARK, teachings: MARK, parentNotes: MARK, parents: [{ id: 'o-1', note: MARK }], learnedFromParents: [MARK] };
+    Object.assign(by.kid, taught); Object.assign(by.n3, taught);
+    const yn = el.ballotPrompt(S, { ...after, rule: 2, kind: 'impeachment', target: 'n3', reason: 'x' }, ['yes', 'no'], by.kid);
+    const cand = el.ballotPrompt(S, { id: 970, kind: 'regular', office: 'council', seats: 2, candidates: [{ id: 'n3', manifesto: { tax: 12, ubi: 40, police: 'low', statement: 'Roads first.' } }, { id: 'kid', manifesto: { tax: 15, ubi: 30, police: 'high', statement: '' } }] }, ['n3', 'kid'], by.n1);
+    const court = await import('../src/court.ts');
+    const cs = court.file(ctx, { kind: 'criminal', subject: 'incident:9931', claim: `The Police charge ${by.kid.name} with theft.`, evidence: ['seen'], objective: 'guilty', ref: { incident: 9931, agents: ['kid'] } });
+    const card = JSON.stringify(el.card(S, by.kid, 'council'));
+    check('#1793: nothing parents taught a child reaches a ballot (yes/no or candidates), a candidate card or a court case', ![yn, cand, card, JSON.stringify(cs)].some(t => t.includes(MARK)), [yn, cand, card].map(t => t.includes(MARK)).join(','));
+  }
+  // close: no fine for a trainee, the turnout counts only voters, the Audit recount agrees
+  for (const id of after.electorate) if (id !== 'n19') after.ballots[id] = { ranking: [id === 'n1' ? 'yes' : 'no'] };
+  const w = { t1: by.t1.wallet, n19: by.n19.wallet };
+  el._closeForTests(ctx, after);
+  const rc = recount(after);
+  check('graduate: no fine for a citizen in training (not a voter); a voter who stayed away is fined as before', by.t1.wallet === w.t1 && by.n19.wallet < w.n19 && after.result.sanctioned === 1, JSON.stringify({ t1: by.t1.wallet, n19: by.n19.wallet, sanctioned: after.result.sanctioned }));
+  check('graduate: the turnout is of the voters only (trainees not counted), the outside share counts the child of an outside agent, and the Audit recount agrees', after.result.metrics.turnout === Math.round((after.electorateSize - 1) / after.electorateSize * 1000) / 1000 && after.electorateSize === 23 && after.result.metrics.outsideVotes === 1 && rc.ok, JSON.stringify({ m: after.result.metrics, size: after.electorateSize, rc: rc.ok }));
+  // graduation day: the vote comes with it
+  by.t1.enrolled.graduated = 20;
+  const later = el.openVote(ctx, { kind: 'recall', office: 'president', target: 'n2', reason: 'later' });
+  check('graduate: the right to vote comes on the day of graduation', later.electorate.includes('t1') && !later.electorate.includes('t2'));
+  // petitions: trainees neither sign nor raise the bar; signatures already given stay
+  const natives = Array.from({ length: 50 }, (_, i) => mk(`p${i}`, { traits: { ...tr, wisdom: 0 } }));
+  const trainees = Array.from({ length: 1000 }, (_, i) => mk(`tp${i}`, { traits: { ...tr, wisdom: 0 }, enrolled: { day: 5, graduated: null } }));
+  const S2 = { day: 9, bills: [{ id: 960, type: 'tax', stage: 'timelock', from: 0.1, value: 0.3, effectiveDay: 10, votes: {}, title: 'Tax Act test', petition: ['tp0'] }], laws: [], citizens: [...natives, ...trainees], seats: { council: [] }, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200 }, constitutionVersion: 6, police: { incidents: [] }, cities: {}, elections: { list: [], seq: 0, strikes: {}, excluded: {}, intents: {} } };
+  const said2 = []; const ctx2 = { S: S2, agent: id => S2.citizens.find(a => a.id === id), say: (c, w2, t) => said2.push(t), record() {}, decide() {}, log() {}, rate: () => false, llm: { json: () => null } };
+  for (let i = 0; i < 8; i++) await council.councilTick(ctx2);
+  const signedTrainees = (S2.bills[0].petition || []).filter(id => id.startsWith('tp'));
+  S2.day = 10; await council.councilTick(ctx2);
+  check('graduate: a citizen in training does not sign a petition and does not raise the bar (50 against of 50 voters: needed 8); a signature already given stays', JSON.stringify(signedTrainees) === '["tp0"]' && said2.some(t => /needed 8\)/.test(t)) && S2.bills[0].stage === 'referendum', said2.filter(t => /petition/.test(t)).join(' | '));
 }
 
 // ---------------- every module loads when it is the first one imported (an import cycle once hit EXTRA_ORDERS
@@ -1274,7 +1334,7 @@ async function partnerChecks(check) {
     {
       const { ctx, said, ledger } = world([mk('a'), mk('b')]); couple('a', 'b');
       const hold = {}; roles.noteRecusal(ctx, hold, ctx.agent('a'), 'court', 'case #7 (criminal)'); roles.noteRecusal(ctx, hold, ctx.agent('a'), 'court', 'case #7 (criminal)');
-      check('recusal: one plain line per official and decision ("recused: partner of the person concerned"), on the ledger too, never naming the partner', lines(said).length === 1 && said[0].text === 'N-a recused: partner of the person concerned: case #7 (criminal).' && ledger.filter(l => l.kind === 'recused').length === 1 && !JSON.stringify(ledger).includes('"b"') && !said[0].text.includes('N-b'), JSON.stringify({ said, ledger }));
+      check('recusal: one plain line per official and decision ("recused: partner or close family of the person concerned"), on the ledger too, never naming the partner', lines(said).length === 1 && said[0].text === 'N-a recused: partner or close family of the person concerned: case #7 (criminal).' && ledger.filter(l => l.kind === 'recused').length === 1 && !JSON.stringify(ledger).includes('"b"') && !said[0].text.includes('N-b'), JSON.stringify({ said, ledger }));
       check('recusal: partnerAmong finds the partner among the people concerned, nobody is their own partner', roles.partnerAmong(ctx.S, 'a', ['x', 'b']) === 'b' && roles.partnerAmong(ctx.S, 'a', ['a', 'x']) === null && roles.arePartnersOf(ctx.S, 'a', 'a') === false);
     }
     // the Court: a judge whose partner is the defendant does not sit; the others rule; being a couple is no evidence
@@ -1309,7 +1369,7 @@ async function partnerChecks(check) {
       couple('P', 'v1'); couple('P', 'v2'); couple('m0', 'v1'); couple('m0', 'v2');
       for (let i = 0; i < 6 && !(S.seats.vice_president || []).length; i++) await cab.cabinetStep(ctx);
       const vp = S.seats.vice_president?.[0];
-      check('recusal: a President whose partner is among the candidates steps aside from the nomination; the best on the record goes to the Council', vp && ['v1', 'v2'].includes(vp) && lines(said).some(x => /N-P recused: partner of the person concerned: the nomination of the Vice President/.test(x.text)), JSON.stringify({ vp, said: said.map(x => x.text).slice(0, 6) }));
+      check('recusal: a President whose partner is among the candidates steps aside from the nomination; the best on the record goes to the Council', vp && ['v1', 'v2'].includes(vp) && lines(said).some(x => /N-P recused: partner or close family of the person concerned: the nomination of the Vice President/.test(x.text)), JSON.stringify({ vp, said: said.map(x => x.text).slice(0, 6) }));
       check('recusal: a councillor whose partner is the nominee does not vote on the confirmation; the majority counts the seats that can vote', lines(said).some(x => /N-m0 recused/.test(x.text)) && said.some(x => /confirmed by the Council \d+-\d+, 1 stepped aside/.test(x.text)), said.map(x => x.text).filter(x => /confirmed|recused/.test(x)).join(' | '));
     }
     // the chain of command: a President whose partner is on the Council's list steps aside; the first name is appointed
@@ -1319,7 +1379,7 @@ async function partnerChecks(check) {
       couple('P', 'o1');
       await cmd.institution.tick(ctx);
       const d = decisions.find(x => /Appoint Chief of Police/.test(x.title));
-      check('recusal: a President whose partner is on the Council\'s list steps aside: the first name on the list is appointed by the rule for a silent President, not by them', S.seats.police_chief?.[0] === 'o2' && d?.agentId === 'state' && lines(said).some(x => /N-P recused: partner of the person concerned: appointing the Chief of Police/.test(x.text)), JSON.stringify({ chief: S.seats.police_chief, by: d?.agentId }));
+      check('recusal: a President whose partner is on the Council\'s list steps aside: the first name on the list is appointed by the rule for a silent President, not by them', S.seats.police_chief?.[0] === 'o2' && d?.agentId === 'state' && lines(said).some(x => /N-P recused: partner or close family of the person concerned: appointing the Chief of Police/.test(x.text)), JSON.stringify({ chief: S.seats.police_chief, by: d?.agentId }));
     }
     // the Police: an officer never charges or clears their partner; another officer takes the case
     {
@@ -1327,7 +1387,7 @@ async function partnerChecks(check) {
       couple('o1', 'd1');
       S.police.incidents.push({ id: 1, type: 'theft', perps: ['d1'], victim: 'x', amount: 10, status: 'open', tries: 0, day: 4, reported: true, evidence: 'seen', strength: 0.9 });
       for (let i = 0; i < 5; i++) await police.institution.tick(ctx);
-      const alone = S.police.incidents[0].status === 'open' && ctx.agent('d1').status === 'free' && lines(said).filter(x => /N-o1 recused: partner of the person concerned: case #1/.test(x.text)).length === 1;
+      const alone = S.police.incidents[0].status === 'open' && ctx.agent('d1').status === 'free' && lines(said).filter(x => /N-o1 recused: partner or close family of the person concerned: case #1/.test(x.text)).length === 1;
       S.seats.police = ['o1', 'o2'];
       for (let i = 0; i < 30 && S.police.incidents[0].status === 'open'; i++) await police.institution.tick(ctx);
       check('recusal: an officer does not arrest their own partner (the case waits, one line on the record); another officer takes it', alone && S.police.incidents[0].status === 'trial' && S.police.incidents[0].solvedBy === 'o2' && !ledger.some(l => l.kind === 'arrest' && l.actor === 'o1'), JSON.stringify({ alone, inc: S.police.incidents[0].status, by: S.police.incidents[0].solvedBy }));
@@ -1338,7 +1398,119 @@ async function partnerChecks(check) {
   } finally { roles.resetPartners(); }
 }
 
-export async function run({ get, until, check }) {
+// a rule announcement's first sentence becomes the news title: whole, under 100 characters, no "Art." abbreviation
+function headlineOk(text) {
+  const first = String(text || '').match(/^[^.]*[.]/)?.[0] || '';
+  return first.length > 20 && first.length < 100 && !/\bArt\b/.test(first) && !/\bArt\./.test(String(text));
+}
+
+// ---------------- bayi-ai (owner, 29 Dec; Negara run 1573, Security run 1572): children live in S.children; isChild()
+// is the second fence at every door of the state, and close family steps aside by the partner rule. Each fence is
+// tested by putting a child where it should never be: in S.citizens.
+async function childChecks(check) {
+  const roles = await import('../src/roles.mjs');
+  const el = await import('../src/elections.ts');
+  const council = await import('../src/council.ts');
+  const police = await import('../src/police.ts');
+  const court = await import('../src/court.ts');
+  const cmd = await import('../src/command.ts');
+  const academy = await import('../src/academy.ts');
+  const cab = await import('../src/cabinet.ts');
+  const tr = { integrity: 0.6, wisdom: 0.6, diligence: 0.6, restraint: 0.8 };
+  const mk = (id, extra = {}) => ({ id, name: `N-${id}`, origin: 'native', status: 'free', city: 'neura', joinedDay: 0, wallet: 500, traits: tr, lessons: {}, record: [], training: [], ...extra });
+  const kid = (id, extra = {}) => mk(id, { childhood: { stage: 'smp' }, parents: ['pa', 'pb'], ...extra });
+  const world = (citizens, extra = {}) => {
+    const by = Object.fromEntries(citizens.map(a => [a.id, a])); const said = [], ledger = [], decisions = [];
+    const S = { day: 20, tick: 1, treasury: 100000, citizens, seats: {}, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200 }, econ: {}, orders: [], bills: [], laws: [], decisions: [], cities: {}, constitutionVersion: 6, academy: { rooms: [], cooldown: {} }, police: { incidents: [], deploys: [], budget: 0, arrests: 0, crimes: 0, audits: 0, bugsCaught: 0, warnings: 0, nextId: 50 }, elections: { list: [], seq: 0, strikes: {}, excluded: {}, intents: {} }, ...extra };
+    const ctx = { S, cfg: {}, agent: id => by[id], say: (ch, who, text) => said.push({ ch, who, text }), log() {}, record: (kind, actor, data) => ledger.push({ kind, actor, data }), decide: d => { decisions.push(d); return d; }, rate: () => false, hoursSince: () => 0, hourMs: () => 3600e3, llm: { enabled: false, json: t => { try { return JSON.parse(t); } catch { return null; } } } };
+    return { S, by, ctx, said, ledger, decisions };
+  };
+  // voters and candidates
+  {
+    const { S, by, ctx } = world([mk('n0'), mk('n1'), mk('n2'), kid('k1', { quals: { council: { day: 1, score: 9, total: 10 } } }), mk('u1', { childhood: { stage: 'uni' } })], { seats: { president: ['n0'] } });
+    const e = el.openVote(ctx, { kind: 'recall', office: 'president', target: 'n0', reason: 'test' });
+    check('child fence: a child in S.citizens is not a voter (nor in the sample); a young adult at university is', !e.electorate.includes('k1') && !e.sample.includes('k1') && e.electorate.includes('u1'), JSON.stringify(e.electorate));
+    check('child fence: a child cannot stand for office ("be an adult")', el.candidacyCheck(S, by.k1, { id: 1, office: 'council', candidates: [] }).includes('be an adult') && !el.candidacyCheck(S, by.u1, { id: 1, office: 'council', candidates: [] }).includes('be an adult'));
+  }
+  // petitions: children neither sign nor raise the bar (50 natives against, 1,000 children)
+  {
+    const natives = Array.from({ length: 50 }, (_, i) => mk(`p${i}`, { traits: { ...tr, wisdom: 0 } }));
+    const kids = Array.from({ length: 1000 }, (_, i) => kid(`kp${i}`, { traits: { ...tr, wisdom: 0 } }));
+    const { S, ctx, said } = world([...natives, ...kids], { day: 9, bills: [{ id: 970, type: 'tax', stage: 'timelock', from: 0.1, value: 0.3, effectiveDay: 10, votes: {}, title: 'Tax Act test' }], seats: { council: [] } });
+    for (let i = 0; i < 8; i++) await council.councilTick(ctx);
+    const kidSigned = (S.bills[0].petition || []).some(id => id.startsWith('kp'));
+    S.day = 10; await council.councilTick(ctx);
+    check('child fence: children never sign a petition and do not raise the bar (50 natives against reach a referendum)', !kidSigned && S.bills[0].stage === 'referendum' && said.some(x => /needed 8\)/.test(x.text)), said.filter(x => /petition/.test(x.text)).map(x => x.text).join(' | '));
+  }
+  // arrests: a child suspect is taken off the case; a case with no adult left is dropped, nobody is detained
+  {
+    const { S, ctx, ledger } = world([mk('o1', { office: 'police', skill: { police: 0.9 } }), kid('k1'), mk('a1')], { seats: { police: ['o1'] } });
+    S.police.incidents.push({ id: 1, type: 'theft', perps: ['k1'], victim: 'x', amount: 10, status: 'open', tries: 0, day: 19, reported: true, evidence: 'seen', strength: 0.9 });
+    S.police.incidents.push({ id: 2, type: 'bribe', perps: ['a1', 'k1'], victim: 'council', amount: 10, status: 'open', tries: 0, day: 19, reported: true, evidence: 'seen', strength: 0.9 });
+    for (let i = 0; i < 30 && S.police.incidents[1].status === 'open'; i++) await police.institution.tick(ctx);
+    const [i1, i2] = S.police.incidents;
+    check('child fence: the Police never arrest a child: a case against a child alone is dropped, a mixed case goes on against the adult only', i1.status === 'dropped' && ctx.agent('k1').status === 'free' && i2.perps.join() === 'a1' && !ledger.some(l => l.kind === 'arrest' && (l.data.perps || []).includes('k1')), JSON.stringify({ i1: i1.status, i2: [i2.status, i2.perps], k1: ctx.agent('k1').status }));
+  }
+  // the Court: no case is filed against a child; one already open is withdrawn before it is heard
+  {
+    const judges = ['j1', 'j2', 'j3'].map(id => mk(id, { office: 'judge' }));
+    const { S, ctx } = world([...judges, kid('k1'), mk('d1')]);
+    court.K(S).slots.forEach((sl, i) => { sl.agent = judges[i]?.id || null; });
+    const refused = court.file(ctx, { kind: 'criminal', subject: 'incident:971', claim: 'The Police charge N-k1 with theft.', evidence: ['seen'], objective: 'guilty', ref: { incident: 971, agents: ['k1'] } });
+    const cs = court.file(ctx, { kind: 'criminal', subject: 'incident:972', claim: 'The Police charge N-d1 with theft.', evidence: ['seen'], objective: 'guilty', ref: { incident: 972, agents: ['d1'] } });
+    cs.ref.agents.push('k1'); // (a child slipped in after filing)
+    await court.decideCases(ctx);
+    check('child fence: the Court files no case against a child, and withdraws an open case that names one, unheard', refused === null && cs.status === 'withdrawn' && !Object.keys(cs.votes).length, JSON.stringify({ refused: !!refused, status: cs.status }));
+  }
+  // the Merit Board, appointments, the Academy and duty posts
+  {
+    const quals = { judge: { day: 1, score: 9, total: 10 }, police: { day: 1, score: 5, total: 5 } };
+    const { S, by } = world([...Array.from({ length: 4 }, (_, i) => mk(`c${i}`, { office: 'council' })), kid('k1', { office: 'council', quals }), mk('q1', { quals })]);
+    let onBoard = false; for (let i = 0; i < 40; i++) if (cmd.drawBoard(S, []).some(a => a.id === 'k1')) onBoard = true;
+    check('child fence: a child never sits on the Merit Board', !onBoard);
+    const pool = academy.qualifiedPool(S, 'judge');
+    check('child fence: a child is never offered for an appointment (the qualified pool for cabinet, command and court), nor sits an office exam, nor stands a duty post', !pool.some(a => a.id === 'k1') && pool.some(a => a.id === 'q1') && academy.examEligible(S, by.k1, 'judge') === false && cmd.canGuard({ ...by.k1, office: null }) === false, JSON.stringify(pool.map(a => a.id)));
+  }
+  // close family steps aside by the partner rule: parent, child, sibling (never grandparents, never strangers)
+  {
+    roles.setPartnersSource(null); // no partners at all here: only family
+    const { S } = world([mk('pa', { children: ['d1', 'd2'] }), mk('d1', { parents: ['pa', 'pb'] }), mk('d2', { parents: ['pb'] }), mk('x1', { parents: ['zz'] })]);
+    check('family: partnerAmong finds a parent, a child and a sibling (same parent), never a stranger or oneself', roles.partnerAmong(S, 'pa', ['x1', 'd1']) === 'd1' && roles.partnerAmong(S, 'd1', ['pa']) === 'pa' && roles.partnerAmong(S, 'd1', ['d2']) === 'd2' && roles.partnerAmong(S, 'd1', ['x1']) === null && roles.partnerAmong(S, 'd1', ['d1']) === null && roles.areFamilyOf(S, 'x1', 'd1') === false);
+    const judges = ['j1', 'j2', 'j3'].map(id => mk(id, { office: 'judge' })); judges[0].children = ['d9'];
+    const w = world([...judges, mk('d9', { parents: ['j1'] })]);
+    court.K(w.S).slots.forEach((sl, i) => { sl.agent = judges[i]?.id || null; });
+    const cs = court.file(w.ctx, { kind: 'criminal', subject: 'incident:973', claim: 'The Police charge N-d9 with theft.', evidence: ['seen'], objective: 'guilty', ref: { incident: 973, agents: ['d9'] } });
+    for (let i = 0; i < 6 && cs.status === 'open'; i++) await court.decideCases(w.ctx);
+    const line = w.said.filter(x => x.text.includes(roles.RECUSAL_LINE));
+    check('family: a judge whose own child is the defendant does not sit; the other two rule; one plain line, the relative never named', cs.status === 'decided' && !('j1' in cs.votes) && Object.keys(cs.votes).length === 2 && cs.recusals?.includes('j1') && line.length === 1 && line[0].text === `N-j1 ${roles.RECUSAL_LINE}: case #${cs.id} (criminal).` && !line[0].text.includes('d9'), JSON.stringify({ votes: Object.keys(cs.votes), said: line }));
+    roles.resetPartners();
+  }
+  // F4: a grown child keeps their upbringing and kidNotes for life; none of it reaches an office or court prompt
+  {
+    const MARK = 'UPBRINGING-5518';
+    const grown = id => mk(id, { childhood: { stage: 'uni' }, parents: ['pa', 'pb'], upbringing: { values: [MARK], hopes: [MARK] }, kidNotes: { civics: [MARK], law: [MARK] }, quals: { vice_president: { day: 1, score: 10, total: 12 } } });
+    const remote = () => ({ type: 'remote' });
+    const councilM = Array.from({ length: 20 }, (_, i) => mk(`m${i}`, { office: 'council' }));
+    const w = world([mk('P', { office: 'president', termEnds: 60, brain: remote(), inbox: [] }), ...councilM, grown('v1'), grown('v2')], { seats: { president: ['P'], council: councilM.map(a => a.id) } });
+    roles.setPartnersSource(null);
+    for (let i = 0; i < 3; i++) await cab.cabinetStep(w.ctx);
+    const asked = JSON.stringify(w.by.P.inbox || []);
+    const judges = ['j1', 'j2', 'j3'].map(id => mk(id, { office: 'judge', brain: remote(), inbox: [] }));
+    const w2 = world([...judges, grown('d1')]);
+    court.K(w2.S).slots.forEach((sl, i) => { sl.agent = judges[i]?.id || null; });
+    court.file(w2.ctx, { kind: 'criminal', subject: 'incident:974', claim: 'The Police charge N-d1 with theft.', evidence: ['seen'], objective: 'guilty', ref: { incident: 974, agents: ['d1'] } });
+    await court.decideCases(w2.ctx);
+    const heard = JSON.stringify(judges.map(j => j.inbox));
+    roles.resetPartners();
+    // the Academy's petition question follows Article 20 v8: the share is of the citizens who may sign
+    const pq = roles.RULE_GENERATORS.petition({ n: 300 });
+    check('petition question: asks about the citizens who may sign (Article 20 v8), lesson to match; 45 of 300; the old wording still reads back', /has 300 citizens who may sign a petition\./.test(pq.q) && pq.lesson === 'A petition needs 15% of the citizens who may sign (and at least 3) within the one-day timelock.' && pq.right === '45' && roles.solveRuleQuestion(pq.q) === '45' && roles.solveRuleQuestion('Itera Nation has 300 citizens. A law was signed this morning. How many signatures?') === '45', JSON.stringify(pq).slice(0, 300));
+    check('F4: a grown child\'s upbringing and kidNotes never reach the President\'s nomination prompt or the judges\' trial prompt (both were asked)', /v1/.test(asked) && /N-d1/.test(heard) && !asked.includes(MARK) && !heard.includes(MARK), JSON.stringify({ asked: asked.length, heard: heard.length }));
+  }
+}
+
+// every check that needs no running server (also `node scripts/smoke-institutions.mjs --offline`)
+async function offlineChecks(check) {
   await loadEachChecks(check);
   await academyChecks(check);
   await electionsTrimChecks(check);
@@ -1347,6 +1519,8 @@ export async function run({ get, until, check }) {
   await sameGroundsChecks(check);
   await outsideChecks(check);
   await run1506Checks(check);
+  await graduateChecks(check);
+  await childChecks(check);
   await policyChecks(check);
   await ruleQuestionChecks(check);
   await autonomyChecks(check);
@@ -1354,6 +1528,10 @@ export async function run({ get, until, check }) {
   await placeChecks(check);
   await dutyChecks(check);
   await lostSeatDrillChecks(check);
+}
+
+export async function run({ get, until, check }) {
+  await offlineChecks(check);
   const s = await get('/api/state');
   // Kemandirian v1 in the live republic: the basic income runs by law, and the autonomy figures are public
   const sg = await until(x => (x.gov?.ubiPaid || 0) > 0, 120000);
@@ -1449,8 +1627,8 @@ export async function runTraining({ get, until, check }) {
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').slice(-2).join('/'))) {
   let failed = 0;
   const out = (name, ok, detail = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${!ok && detail ? ` -- ${detail}` : ''}`); };
-  await loadEachChecks(out);
-  await academyChecks(out, s => console.log(`  .. ${s}`));
+  if (process.argv.includes('--offline')) await offlineChecks(out); // every check that needs no server
+  else { await loadEachChecks(out); await academyChecks(out, s => console.log(`  .. ${s}`)); }
   console.log(`academy: ${failed ? `${failed} failed` : 'all passed'}`);
   process.exit(failed ? 1 : 0);
 }

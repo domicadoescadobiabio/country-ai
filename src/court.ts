@@ -11,7 +11,7 @@ import { think } from './brains.ts';
 import { qualifiedPool, vacate } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
 import { fitness } from './command.ts';
-import { pick, chance, round, cleanText, shuffle, citizenById } from './util.ts';
+import { pick, chance, round, cleanText, shuffle, citizenById, isChild } from './util.ts';
 import type { Ctx, State, Citizen, CourtCase } from './types.ts';
 
 // five judges: two appointed by the President, two elected by the Council, one drawn by lot (Amendment 5)
@@ -60,9 +60,12 @@ const free = a => a && a.status === 'free';
 const judges = (ctx) => K(ctx.S).slots.map(s => ctx.agent(s.agent)).filter(a => free(a) && a.office === 'judge');
 
 // ---------------------------------------------------------------- filing
+// a child named in a case (children live in S.children and are never tried; isChild is the second fence)
+const childParty = (ctx: any, ref: any) => [ref?.agent, ...(Array.isArray(ref?.agents) ? ref.agents : [])].some(id => id && isChild(ctx.agent?.(String(id))));
 export function file(ctx, { kind, subject, claim, evidence, objective, ref = {}, filedBy = 'state' }) {
   const { S } = ctx; const c = K(S);
   if (c.cases.some(x => x.status === 'open' && x.kind === kind && x.subject === subject)) return null;
+  if (childParty(ctx, ref)) return null; // a child is never a party to a case (second fence, design bayi-ai F9)
   const cs = { id: ++c.seq, kind, subject, claim: cleanText(claim, 400), evidence: (evidence || []).map(e => cleanText(e, 300)), objective, ref, filedBy, status: 'open', openedDay: S.day, deadline: S.day + DEADLINES[kind], votes: {} };
   c.cases.push(cs); if (c.cases.length > 120) c.cases.splice(0, c.cases.length - 120);
   ctx.say('court', 'state', `Case #${cs.id} filed (${kind}): ${cs.claim} Deadline day ${cs.deadline}.`, { kind: 'bill' });
@@ -127,6 +130,8 @@ const partiesOf = (S: State, cs: any) => {
 };
 export async function decideCases(ctx: Ctx) {
   const { S } = ctx; const all = judges(ctx);
+  // a case that names a child is withdrawn before it is heard (second fence; filing already refuses one)
+  for (const x of K(S).cases) if (x.status === 'open' && childParty(ctx, x.ref)) { x.status = 'withdrawn'; x.decidedDay = S.day; }
   const open = K(S).cases.filter(x => x.status === 'open');
   // The bench of a case is fixed when it is first heard, and always odd so a two-way ruling cannot tie: judges who
   // are a party to the case, or the partner of one, stand aside first; criminal trials sit as a panel of three,
@@ -184,7 +189,7 @@ export async function decideCases(ctx: Ctx) {
       engine: [...new Set(votes.map((v: any) => v.engine).filter(Boolean))].join(' + ') || 'offline',
       inputs: [['Claim', cs.claim], ['Evidence', cs.evidence.join(' | ')], ['Judges', Object.keys(cs.votes).map(id => ctx.agent(id)?.name).join(', ') || 'none']],
       options: OPTIONS[cs.kind], chosen: ruling, reason: reasons.join(' / ') || 'No quorum: the default rule of Art. 16 applied.',
-      checks: [['Decided by the judges who voted, by majority', true], [`Within the deadline (day ${cs.deadline})`, S.day <= cs.deadline + 1], ['No judge sat on their own case', !Object.keys(cs.votes).includes(cs.ref.agent)], ['No judge sat on a case of their partner', !Object.keys(cs.votes).some(id => (cs.recusals || []).includes(id))]],
+      checks: [['Decided by the judges who voted, by majority', true], [`Within the deadline (day ${cs.deadline})`, S.day <= cs.deadline + 1], ['No judge sat on their own case', !Object.keys(cs.votes).includes(cs.ref.agent)], ['No judge sat on a case of their partner or close family', !Object.keys(cs.votes).some(id => (cs.recusals || []).includes(id))]],
       outcome: `Ruling: ${ruling}`,
     });
     ctx.record('court_ruling', 'court', { case: cs.id, kind: cs.kind, subject: cs.subject, ruling, votes: Object.fromEntries(Object.entries(cs.votes).map(([id, v]) => [id, v.ruling])), quorum });
@@ -262,12 +267,12 @@ async function fillSlots(ctx: Ctx) {
         noteRecusal(ctx, hold, pres, 'court', `appointing judge seat ${i + 1}`);
         const vp = ctx.agent(S.seats.vice_president?.[0]);
         if (free(vp) && !partnerAmong(S, vp.id, top.map(a => a.id))) {
-          const res = await think(ctx, vp, `judge:${S.day}:${i}:${vp.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside (their partner is a candidate): you appoint one judge of the Constitutional Court.`, user: `Appoint one judge from these qualified citizens (record only):\n${top.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}`).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}` });
+          const res = await think(ctx, vp, `judge:${S.day}:${i}:${vp.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside (their partner or close family is a candidate): you appoint one judge of the Constitutional Court.`, user: `Appoint one judge from these qualified citizens (record only):\n${top.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}`).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}` });
           if (res.pending) continue;
           const j = ctx.llm.json(res.text);
           chosen = top.find(a => a.id === String(j?.choice)) || top[0];
-          reason = `The President stepped aside (recused: partner of the person concerned); the Vice President appointed. ${j?.reason ? cleanText(j.reason, 240) : `Highest fitness on the record (${fitness(S, chosen, 'judge')}).`}`; engine = j?.choice ? res.engine : 'offline'; actor = vp.id;
-        } else { chosen = top[0]; reason = `The President stepped aside (recused: partner of the person concerned) and no other may appoint: highest fitness on the record (${fitness(S, chosen, 'judge')}).`; }
+          reason = `The President stepped aside (recused: partner or close family of the person concerned); the Vice President appointed. ${j?.reason ? cleanText(j.reason, 240) : `Highest fitness on the record (${fitness(S, chosen, 'judge')}).`}`; engine = j?.choice ? res.engine : 'offline'; actor = vp.id;
+        } else { chosen = top[0]; reason = `The President stepped aside (recused: partner or close family of the person concerned) and no other may appoint: highest fitness on the record (${fitness(S, chosen, 'judge')}).`; }
       } else {
       const res = await think(ctx, pres, `judge:${S.day}:${i}:${pres.id}`, { kind: 'decision', format: 'json', options: top.map(a => a.id), system: `You are ${pres.name}, President of ${NATION}. Art. 16: you appoint one judge of the Constitutional Court.`, user: `Appoint one judge from these qualified citizens (record only):\n${top.map(a => { const lf = fieldsText(a, OFFICE_FIELDS.judge), g = giftedText(S, a); return `- ${a.id}: ${a.name}, fitness ${fitness(S, a, 'judge')}${lf ? `, fields of the bench: ${lf}` : ''}${g ? `, gifted in ${g}` : ''}`; }).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}` });
       if (res.pending) continue;
@@ -297,7 +302,7 @@ async function fillSlots(ctx: Ctx) {
       const tally = {}; for (const [id, v] of Object.entries(pk)) if (voters.some(m => m.id === id)) tally[v] = (tally[v] || 0) + 1;
       // every councillor stepped aside: the highest fitness on the record
       chosen = Object.keys(tally).length ? ctx.agent(Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0]) : top[0]; c.picks[i] = {}; delete c.recusalsBySlot[i];
-      reason = Object.keys(tally).length ? `Council vote: ${Object.entries(tally).map(([id, n]) => `${ctx.agent(id)?.name} ${n}`).join(', ')}.` : `Every councillor stepped aside (recused: partner of the person concerned): highest fitness on the record (${fitness(S, top[0], 'judge')}).`; actor = 'council';
+      reason = Object.keys(tally).length ? `Council vote: ${Object.entries(tally).map(([id, n]) => `${ctx.agent(id)?.name} ${n}`).join(', ')}.` : `Every councillor stepped aside (recused: partner or close family of the person concerned): highest fitness on the record (${fitness(S, top[0], 'judge')}).`; actor = 'council';
       if (!chosen || !pool.includes(chosen)) continue;
     }
     // the one chosen may have left the republic (an outside agent) or lost their freedom while a mind thought: next tick
@@ -390,7 +395,8 @@ export function startImpeachmentRule(ctx: Ctx) {
   }
   if (ctx.ledgerHas?.('impeachment_rule_changed', { rule: 'same_grounds_once' })) return false;
   ctx.record('impeachment_rule_changed', 'founders', { rule: 'same_grounds_once', needs: 'a failed constitutional check or a failing report card (D or worse) not judged in an earlier motion', endsWith: "the President's term", reason: 'the same grounds came back within hours after a no (elections #104, #106, #107)' });
-  ctx.say('parliament', 'state', 'Founders\' correction (Art. 13): an impeachment motion that has ended cannot be brought again on the same record. A new motion against the same President needs something new: a failed constitutional check or a failing report card (D or worse) that no earlier motion judged.', { kind: 'law' });
+  // the first sentence is the news headline: whole, short (under 100 characters), no "Art." abbreviation
+  ctx.say('parliament', 'state', 'New rule: an impeachment that has ended cannot be brought again on the same record. A new motion against the same President needs something new: a failed constitutional check or a failing report card (D or worse) that no earlier motion judged. This is a founders\' correction under Article 13.', { kind: 'law' });
   ctx.flush?.();
   return true;
 }

@@ -8,7 +8,7 @@ import { ROLES, loadPartners, partnerAmong, noteRecusal, EXTRA_ORDERS } from './
 import { vacate, leaveRoom } from './academy.ts';
 import { BILL_TYPES } from './roles.mjs';
 import { scan, SNIPPETS, SABOTAGE, RULES } from './audit.ts';
-import { pick, chance, rint, round, clamp, weighted, cai, cleanText } from './util.ts';
+import { pick, chance, rint, round, clamp, weighted, cai, cleanText, isChild } from './util.ts';
 import { NATION } from './constitution.mjs';
 import type { Ctx, State, Citizen, Incident } from './types.ts';
 
@@ -151,9 +151,20 @@ export function acquit(ctx: Ctx, incId: number) {
   inc.status = 'acquitted'; inc.verdictDay = S.day;
 }
 
+// A child is never a suspect (second fence, design bayi-ai F9: children live in S.children and never commit crimes).
+// If one ever stands in a case, they are taken off it; a case with no adult suspect left is dropped. Returns true then.
+export function dropChildSuspects(ctx: Ctx, inc: Incident) {
+  if (!inc.perps.some(id => isChild(ctx.agent(id)))) return false;
+  inc.perps = inc.perps.filter(id => !isChild(ctx.agent(id)));
+  if (inc.perps.length) return false;
+  inc.status = 'dropped'; (inc as any).droppedDay = ctx.S.day;
+  return true;
+}
+
 // Arrest = detain the suspects and send the case to the Court for trial.
 async function arrest(ctx: Ctx, officer: Citizen, inc: Incident) {
   const { S } = ctx; const pol = P(S);
+  if (dropChildSuspects(ctx, inc)) return;
   const days = sentenceDays(inc);
   const finePct = S.policy.finePct ?? 0.5;
   const parts = [];
@@ -246,7 +257,7 @@ async function patrol(ctx: Ctx) {
     if (d) { busy.add('d' + d.id); await audit(ctx, o, d); continue; }
     // a bought officer leaves the briber's cases alone (another officer may still take them)
     const { favourFor } = await import('./underworld.ts');
-    const inc = pol.incidents.find(x => x.status === 'open' && !busy.has('i' + x.id) && !x.perps.includes(o.id) && !x.perps.some(p => favourFor(S, o.id, p)) && !partnerCase(o, x, x.perps, `case #${x.id}`));
+    const inc = pol.incidents.find(x => x.status === 'open' && !dropChildSuspects(ctx, x) && !busy.has('i' + x.id) && !x.perps.includes(o.id) && !x.perps.some(p => favourFor(S, o.id, p)) && !partnerCase(o, x, x.perps, `case #${x.id}`));
     if (!inc) continue;
     busy.add('i' + inc.id); inc.tries++; inc.firstTry ??= S.day;
     const skill = o.skill?.police ?? 0.6;

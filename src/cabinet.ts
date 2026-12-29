@@ -147,21 +147,21 @@ export async function cabinetStep(ctx: Ctx) {
       const hold = (c.recusalsByPost ||= {})[post] ||= {};
       noteRecusal(ctx, hold, pres, 'palace', `the nomination of the ${title}`);
       const vp = holder(ctx, 'vice_president');
-      let pick = pool[0], by = 'state', why = `The President stepped aside (recused: partner of the person concerned): highest fitness on the record (${fitness(S, pool[0], office)}).`, engine = 'offline';
+      let pick = pool[0], by = 'state', why = `The President stepped aside (recused: partner or close family of the person concerned): highest fitness on the record (${fitness(S, pool[0], office)}).`, engine = 'offline';
       if (post !== 'vice_president' && free(vp) && !partnerAmong(S, vp.id, pool.map(a => a.id))) {
         const res = await think(ctx, vp, `nominate:${post}:${S.day}:${pool.map(a => a.id).join(',')}:vp`, {
           kind: 'decision', format: 'json', options: pool.map(a => a.id),
-          system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside from this nomination (their partner is a candidate); you nominate.`,
+          system: `You are ${vp.name}, Vice President of ${NATION}. The President stepped aside from this nomination (their partner or close family is a candidate); you nominate.`,
           user: `Nominate the ${title}. Qualified candidates on the record:\n${pool.map(a => `- ${a.id}: ${a.name}, fitness ${fitness(S, a, office)}, exam ${a.quals?.[office]?.score ?? '-'}/${a.quals?.[office]?.total ?? 5}, record ${(a.record || []).length} entries${postFields(S, a, post)}.`).join('\n')}\nThe Council must confirm by majority. Reply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}`,
         });
         if (res.pending) return;
         const j = ctx.llm.json(res.text);
         pick = pool.find(a => a.id === String(j?.choice)) || pool[0]; by = vp.id; engine = j?.choice ? res.engine : 'offline';
-        why = `The President stepped aside (recused: partner of the person concerned); the Vice President nominates. ${j?.reason ? cleanText(j.reason, 200) : `Highest fitness on the record (${fitness(S, pick, office)}).`}`;
+        why = `The President stepped aside (recused: partner or close family of the person concerned); the Vice President nominates. ${j?.reason ? cleanText(j.reason, 200) : `Highest fitness on the record (${fitness(S, pick, office)}).`}`;
       }
       delete c.recusalsByPost[post];
       c.pending = { post, office, title, agent: pick.id, by, votes: {}, day: S.day, reason: why };
-      ctx.decide({ agentId: by, role: by === 'state' ? 'state' : 'vice_president', type: 'appoint', engine, title: `Nomination: ${title}`, inputs: [['Candidates (top 3 on the record)', pool.map(a => a.name).join(', ')], ['President', `${pres.name}, ${'recused: partner of the person concerned'}`]], options: pool.map(a => `${a.id}: ${a.name}`), chosen: `${pick.id}: ${pick.name}`, reason: why, checks: [['Qualified at the Academy', true], ['Holds no other seat', !pick.office], ['Not nominated by a partner', !partnerAmong(S, by, [pick.id])]], outcome: 'Sent to the Council for confirmation' });
+      ctx.decide({ agentId: by, role: by === 'state' ? 'state' : 'vice_president', type: 'appoint', engine, title: `Nomination: ${title}`, inputs: [['Candidates (top 3 on the record)', pool.map(a => a.name).join(', ')], ['President', `${pres.name}, ${'recused: partner or close family of the person concerned'}`]], options: pool.map(a => `${a.id}: ${a.name}`), chosen: `${pick.id}: ${pick.name}`, reason: why, checks: [['Qualified at the Academy', true], ['Holds no other seat', !pick.office], ['Not nominated by a partner', !partnerAmong(S, by, [pick.id])]], outcome: 'Sent to the Council for confirmation' });
       ctx.say('palace', by, `${pick.name} is nominated as ${title}. ${why}`, { kind: 'order' });
       return;
     }
