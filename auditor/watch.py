@@ -8,6 +8,7 @@ transitions (opened / closed) and never raises an alarm about other alarms.
 from __future__ import annotations
 
 import json
+import re
 import time
 
 REPEAT_WINDOW = 30          # last N street chat lines
@@ -19,7 +20,10 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-OUTSIDE_PER_HOUR = 150     # outside agents registered in an hour above this is an alarm
+KIDS_PER_DAY = 20          # children born a day at most (KIDS_PER_DAY, unless the state says otherwise)
+KIDS_OUTSIDE_PER_DAY = 5   # ... of them with a parent from outside (KIDS_OUTSIDE_PER_DAY)
+KIDS_TEACH_SLACK_USD = 0.01  # rounding of the published spend
+OUTSIDE_PER_HOUR = 150    # outside agents registered in an hour above this is an alarm
 OUTSIDE_PER_DAY = 500      # ... or in a day
 OUTSIDE_SHARE = 0.20       # share of a finished election's ballots cast by outside agents
 SAVE_SLOW_MS = 2000        # a routine state save slower than this is an alarm
@@ -496,6 +500,134 @@ def openrouter_paused(state: dict) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------- children of two AI citizens (bayi-ai F1-F12)
+CHILD_ID_RE = re.compile(r"\bchild-[0-9a-f]{20}\b")
+CHILD_STAGES = ("sd", "smp", "sma")
+# ledger kinds where a child (before its child_promoted) must never appear: offices, elections, courts, police, work
+CHILD_FORBIDDEN = {
+    "appointed": "pemerintah:child-in-office", "sworn": "pemerintah:child-in-office", "vacated": "pemerintah:child-in-office",
+    "acting": "pemerintah:child-in-office", "merit_list": "pemerintah:child-in-office", "shortlist": "pemerintah:child-in-office",
+    "candidacy": "pemerintah:child-in-election", "election_result": "pemerintah:child-in-election",
+    "petition": "pemerintah:child-in-election", "aspiration_new": "pemerintah:child-in-election",
+    "court_case": "pemerintah:child-in-court", "court_ruling": "pemerintah:child-in-court",
+    "sentence": "pemerintah:child-in-court", "pardon": "pemerintah:child-in-court",
+    "arrest": "pemerintah:child-in-court", "incident": "pemerintah:child-in-court",
+    "job_change": "rakyat:child-at-work",
+}
+
+
+def _child_ids(value) -> set[str]:
+    """Child ids held as ids in a ledger entry's data: a value, list element or key that IS a child id.
+    Free text is never read (an outside agent could write "child-…" in an aspiration or a claim)."""
+    found: set[str] = set()
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if CHILD_ID_RE.fullmatch(v):
+                found.add(v)
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+    return found
+
+
+class KidsLedger:
+    """What the ledger says about children, fed entry by entry (in seq order, or per kind and then `settle()`).
+
+    Births per day (and with an outside parent), promotions to the university, and every mention of a child id in a
+    ledger kind meant for adults before that child was promoted. Old servers have none of these entries: all empty."""
+
+    def __init__(self) -> None:
+        self.born: dict[str, dict] = {}          # child id -> {day, outside, seq}
+        self.promoted: dict[str, int] = {}       # child id -> seq of its child_promoted
+        self.mentions: list[tuple[int, str, str]] = []  # (seq, kind, child id) in forbidden kinds, judged later
+        self.first_seq: int | None = None
+
+    def feed(self, e: dict) -> None:
+        kind, data, seq = e.get("kind"), e.get("data") or {}, e.get("seq") or 0
+        if kind == "child_born" and data.get("child"):
+            cid = str(data["child"])
+            self.born.setdefault(cid, {"day": data.get("day", e.get("day")), "outside": data.get("lineage") == "outside",
+                                       "seq": seq})
+            self.first_seq = seq if self.first_seq is None else min(self.first_seq, seq)
+        elif kind == "child_promoted" and data.get("child"):
+            self.promoted.setdefault(str(data["child"]), seq)
+        elif kind in CHILD_FORBIDDEN:
+            for cid in _child_ids(data):
+                self.mentions.append((seq, kind, cid))
+
+    def violations(self) -> dict[str, list[str]]:
+        """Alarm key -> examples: a child that was really born (child_born) found as an id in an adult ledger kind
+        before (or without) its promotion; an id nobody was born with is not a child."""
+        out: dict[str, list[str]] = {}
+        for seq, kind, cid in self.mentions:
+            if cid in self.born and seq < self.promoted.get(cid, float("inf")):
+                out.setdefault(CHILD_FORBIDDEN[kind], []).append(f"{cid} in {kind} at seq {seq}")
+        return out
+
+    def births_by_day(self) -> dict:
+        days: dict = {}
+        for b in self.born.values():
+            d = days.setdefault(b["day"], {"births": 0, "outside": 0})
+            d["births"] += 1
+            d["outside"] += 1 if b["outside"] else 0
+        return days
+
+
+def kids_checks(state: dict, kl: KidsLedger | None) -> tuple[dict, list[dict]]:
+    """Daily checks of the children (bayi-ai): ledger births equal `kids.births.total`; at most KIDS_PER_DAY births a
+    day and KIDS_OUTSIDE_PER_DAY with an outside parent; no child id in offices, elections, courts, arrests or work;
+    no child holding a seat or standing as a candidate; the children's teacher spend within its cap.
+    A server without children (no `kids`, no `budget.train.kids`, no child entries) gives no alarm."""
+    kids = state.get("kids") if isinstance(state.get("kids"), dict) else None
+    out: list[dict] = []
+    view: dict = {}
+    day = state.get("day")
+    if kids is not None:
+        view.update(total=kids.get("total"), byStage=kids.get("byStage"), births=kids.get("births"))
+    if kl is not None and kids is not None:
+        ledger_total = len(kl.born)
+        state_total = _num((kids.get("births") or {}).get("total"))
+        view["ledgerBirths"] = ledger_total
+        if state_total is not None and int(state_total) != ledger_total:
+            out.append(_alarm("rakyat:kids-births-ledger", "rakyat",
+                              f"kids.births.total is {state_total:.0f} but the ledger has {ledger_total} child_born entries"))
+    if kl is not None:
+        per_day, outside_per_day = int(kids.get("perDay", KIDS_PER_DAY)) if kids else KIDS_PER_DAY, \
+            int(kids.get("outsidePerDay", KIDS_OUTSIDE_PER_DAY)) if kids else KIDS_OUTSIDE_PER_DAY
+        days = kl.births_by_day()
+        for d in sorted(k for k in days if isinstance(k, int) and isinstance(day, int) and day - 1 <= k <= day):
+            n = days[d]
+            if n["births"] > per_day:
+                out.append(_alarm("rakyat:kids-per-day", "rakyat", f"day {d}: {n['births']} children born (limit {per_day})"))
+            if n["outside"] > outside_per_day:
+                out.append(_alarm("rakyat:kids-outside-per-day", "rakyat",
+                                  f"day {d}: {n['outside']} children with an outside parent (limit {outside_per_day})"))
+        for key, examples in kl.violations().items():
+            out.append(_alarm(key, key.split(":")[0], f"a child appears where only adults may: " + "; ".join(examples[:5])
+                              + (f" (+{len(examples) - 5} more)" if len(examples) > 5 else "")))
+    # the live state: a child id holding a seat or standing in an election (whatever the ledger says)
+    held = [f"{office}: {i}" for office, ids in (state.get("seats") or {}).items() for i in ids or []
+            if CHILD_ID_RE.fullmatch(str(i)) and str(i) not in (kl.promoted if kl else {})]
+    if held:
+        out.append(_alarm("pemerintah:child-in-office", "pemerintah", "a child holds a seat: " + "; ".join(held[:5])))
+    standing = [f"#{e.get('id')}: {c.get('id')}" for e in state.get("elections") or [] for c in e.get("candidates") or []
+                if CHILD_ID_RE.fullmatch(str(c.get("id"))) and str(c.get("id")) not in (kl.promoted if kl else {})]
+    if standing:
+        out.append(_alarm("pemerintah:child-in-election", "pemerintah", "a child stands in an election: " + "; ".join(standing[:5])))
+    k = ((state.get("budget") or {}).get("train") or {}).get("kids")
+    if isinstance(k, dict):
+        spent, cap = _num(k.get("spent")), _num(k.get("cap"))
+        view["teach"] = {"spent": spent, "cap": cap, "calls": k.get("calls"), "denied": k.get("denied")}
+        if spent is not None and cap is not None and spent > cap + KIDS_TEACH_SLACK_USD:
+            out.append(_alarm("negara:kids-teach-cap", "negara",
+                              f"children's teachers cost ${spent:.4f} today, over the ${cap:.2f} cap"))
+    return view, out
+
+
 def outside_agents(state: dict, memo: dict, now: float, border_switch: dict | None = None) -> list[dict]:
     """Agents registered from outside (`config.outside`, no total cap: 5 per address and a surge brake).
 
@@ -627,7 +759,8 @@ def ledger_alarm(dup: dict) -> dict | None:
 # ---------------------------------------------------------------- all together
 def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo: dict, now: float | None = None,
              ubi_entries: list[dict] | None = None, trials_by_day: dict | None = None,
-             policies: list[dict] | None = None, border_switch: dict | None = None) -> dict:
+             policies: list[dict] | None = None, border_switch: dict | None = None,
+             kids_ledger: KidsLedger | None = None) -> dict:
     now = time.time() if now is None else now
     alarms: list[dict] = []
     rep = street_repeats(state)
@@ -646,6 +779,8 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     alarms += save_health(health, memo, now)
     alarms += outside_agents(state, memo, now, border_switch)
     alarms += outside_votes(state)
+    memo["kidsView"], kid_alarms = kids_checks(state, kids_ledger)
+    alarms += kid_alarms
     memo["mischiefView"], a = mischief(state, trials_by_day)
     if a:
         alarms.append(a)
@@ -666,6 +801,6 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     return {"alarms": alarms, "opened": [k for k in keys if k not in before], "closed": sorted(before - set(keys)),
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
             "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"), "save": memo.get("saveView"),
-            "outside": memo.get("outsideView"),
+            "outside": memo.get("outsideView"), "kids": memo.get("kidsView") or None,
             "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}

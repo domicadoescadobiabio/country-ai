@@ -32,10 +32,12 @@ class ChainCursor:
     checked: int = 0
     broken: dict | None = None
     kinds: dict = field(default_factory=dict)
+    kids: watch.KidsLedger = field(default_factory=watch.KidsLedger)  # children seen in the ledger (bayi-ai)
 
     def advance(self, src: ApiSource) -> dict:
         new = 0
         for e in src.ledger(after=self.after):
+            self.kids.feed(e)
             if self.broken is None:
                 if e.get("seq") != self.after + 1:
                     self.broken = {"seq": e.get("seq"), "reason": f"gap after {self.after}"}
@@ -136,21 +138,23 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
             memo["switchAfter"], memo["borderSwitch"] = switches[-1]["seq"], switches[-1]
     except Exception as exc:
         obs["borderSwitchError"] = str(exc)
+    try:  # the chain first: it also feeds the children's ledger checks of this observation
+        obs["chain"] = cursor.advance(src)
+        obs["serverChain"] = src.server_verify()
+    except Exception as exc:
+        obs["chainError"] = str(exc)
     obs["watch"] = watch.evaluate(st, health, by_kind, memo, ubi_entries=ubi, trials_by_day=trials, policies=policies,
-                                  border_switch=memo.get("borderSwitch"))
+                                  border_switch=memo.get("borderSwitch"),
+                                  kids_ledger=cursor.kids if "chainError" not in obs else None)
+    obs["kids"] = st.get("kids")  # children by stage and births (absent on servers before bayi-ai)
     try:
         census = src.get("/api/census") or {}
-        obs["census"] = (census.get("hours") or [])[-1:] or None
+        obs["census"] = (census.get("hours") or [])[-1:] or None  # moneySupply/debt include the children's wallets
         obs["stepErrors"] = census.get("stepErrors")
         obs["lastStepError"] = census.get("lastStepError")
     except Exception as exc:
         obs["census"] = None
         obs["censusError"] = str(exc)
-    try:
-        obs["chain"] = cursor.advance(src)
-        obs["serverChain"] = src.server_verify()
-    except Exception as exc:
-        obs["chainError"] = str(exc)
     obs["recounts"] = []
     for e in st.get("elections") or []:
         if e.get("stage") in ("certify", "done") and e.get("id") not in recounted:

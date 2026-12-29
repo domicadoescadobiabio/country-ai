@@ -27,6 +27,19 @@ def _citizens(s: dict) -> dict:
     return {a["id"]: a for a in s.get("citizens") or []}
 
 
+CHILD_STAGES = ("sd", "smp", "sma")
+
+
+def _child_stage(a: dict) -> str | None:
+    """A child's school stage from a profile (`stage`) or a full record (`childhood.stage`); None for an adult."""
+    st = a.get("stage") or (a.get("childhood") or {}).get("stage")
+    return st if st in CHILD_STAGES else None
+
+
+def _is_child(a: dict) -> bool:
+    return _child_stage(a) is not None
+
+
 @check("every seat holder exists and is free")
 def seat_holders_exist(s: dict) -> list[str]:
     """`/api/state.citizens` is a capped public list (notable citizens only); the source adds the holders it
@@ -39,6 +52,9 @@ def seat_holders_exist(s: dict) -> list[str]:
             if not a:
                 if i not in unverified:
                     out.append(f"{office}: holder {i} is not a citizen")
+            elif _is_child(a):
+                # /api/citizens/<id> also answers for a child (bayi-ai): a profile at school is never a seat holder
+                out.append(f"{office}: holder {i} is a child ({_child_stage(a)})")
             elif a.get("status") in ("jailed", "left"):
                 out.append(f"{office}: holder {a['name']} is {a['status']}")
     return out

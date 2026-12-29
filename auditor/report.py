@@ -131,6 +131,14 @@ def build(obs: list[dict], ledger: list[dict] | None, names: dict[str, str] | No
     w(f"- Seats filled: {(first.get('stats') or {}).get('seated')}/{(first.get('stats') or {}).get('seats')} → "
       f"{(last.get('stats') or {}).get('seated')}/{(last.get('stats') or {}).get('seats')}.")
     w(f"- Citizens at the end: {last.get('status')} · factions {last.get('factions')}.")
+    kids = last.get("kids") if isinstance(last.get("kids"), dict) else None
+    if kids:  # bayi-ai: children are not citizens; they are counted apart (absent on older servers)
+        w(f"- Children at school (not citizens): {kids.get('total')} by stage {kids.get('byStage')}; "
+          f"births in all {(kids.get('births') or {}).get('total')}.")
+    census = (last.get("census") or [None])[-1] if isinstance(last.get("census"), list) else None
+    if isinstance(census, dict) and census.get("children") is not None:
+        w(f"- Census: money supply {census.get('moneySupply')} and debt {census.get('debt')} include the "
+          f"{census.get('children')} children's wallets.")
     w("")
     w("Office holders at the end:")
     for office, ids in (last.get("holders") or {}).items():
@@ -152,6 +160,13 @@ def build(obs: list[dict], ledger: list[dict] | None, names: dict[str, str] | No
         if s["sentences"]:
             w(f"Sentences: {len(s['sentences'])} (all ≤3 days: {all((x['days'] or 0) <= 3 for x in s['sentences'])}).")
         w(f"Crimes by type: {s['crimes'] or 'none'} · arrests {s['arrests']} · audits {s['audits']} · census hours {s['census']}.")
+        c = s.get("children") or {}
+        if c.get("born") or c.get("promoted"):
+            w(f"Children: {c['born']} born ({c['outside']} with an outside parent), {c['promoted']} moved on to the university.")
+        for x in s.get("ruleChanges") or []:
+            w(f"- day {x['day']}: rule changed ({x['kind']}): {x['rule']} by {x['by']}")
+        for x in s.get("amendments") or []:
+            w(f"- day {x['day']}: amendment, constitution v{x['version']}: {x['title']}")
         w("")
 
     # ---- brains

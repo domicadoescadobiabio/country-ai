@@ -55,6 +55,20 @@ def cmd_check(a) -> int:
     return 0 if res["ok"] else 2
 
 
+def kids_ledger(src: ApiSource) -> "watch.KidsLedger":
+    """The children's ledger without downloading everything: births and promotions, then the adult-only kinds only
+    from the first birth on (no child id can appear before a child exists). Nothing at all on older servers."""
+    kl = watch.KidsLedger()
+    for k in ("child_born", "child_promoted"):
+        for e in src.ledger_kind(k):
+            kl.feed(e)
+    if kl.first_seq is not None:
+        for k in sorted(set(watch.CHILD_FORBIDDEN)):
+            for e in src.ledger_kind(k, after=kl.first_seq - 1):
+                kl.feed(e)
+    return kl
+
+
 def cmd_watch(a) -> int:
     src = ApiSource(a.url)
     by_kind = {k: list(src.ledger_kind(k)) for k in watch.EXPECTED_ONCE}
@@ -62,7 +76,7 @@ def cmd_watch(a) -> int:
     trials = watch.criminal_trials_by_day(list(src.ledger_kind("court_case")))
     switch = (list(src.ledger_kind("border_switched")) or [None])[-1]
     res = watch.evaluate(src.state(), src.health(), by_kind, {}, ubi_entries=ubi, trials_by_day=trials,
-                         policies=src.policies(), border_switch=switch)
+                         policies=src.policies(), border_switch=switch, kids_ledger=kids_ledger(src))
     res.pop("opened", None), res.pop("closed", None)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if not res["alarms"] else 2

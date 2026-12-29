@@ -66,6 +66,7 @@ def summarise(entries: list[dict]) -> dict:
     out: dict = {
         "laws": [], "appointments": [], "elections": [], "rulings": [], "sentences": [], "amendments": [],
         "orders": [], "qualified": 0, "vacated": 0, "crimes": Counter(), "arrests": 0, "audits": 0, "census": 0,
+        "children": {"born": 0, "outside": 0, "promoted": 0}, "ruleChanges": [],
     }
     for e in entries:
         k, d = e.get("kind"), e.get("data") or {}
@@ -96,5 +97,12 @@ def summarise(entries: list[dict]) -> dict:
             out["audits"] += 1
         elif k == "census":
             out["census"] += 1
+        elif k == "child_born":  # bayi-ai: a child of two AI citizens, kept apart from the citizens
+            out["children"]["born"] += 1
+            out["children"]["outside"] += 1 if d.get("lineage") == "outside" else 0
+        elif k == "child_promoted":
+            out["children"]["promoted"] += 1
+        elif k in ("voting_rule_changed", "aspiration_rule_changed"):
+            out["ruleChanges"].append({"day": e.get("day"), "kind": k, "rule": d.get("rule"), "by": e.get("actor")})
     out["crimes"] = dict(out["crimes"])
     return out
