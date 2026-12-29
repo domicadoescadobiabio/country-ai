@@ -12,7 +12,11 @@
 import { think, localOnline } from './brains.ts';
 import { borderCheck } from './military.ts';
 import { mischiefConsequence } from './underworld.ts';
-import { cleanText, clamp, round, isChild, isFamily } from './util.ts';
+import { cleanText, clamp, round, isChild, isFamily, loveState, noteFamilyOfMarriage, personById, saltedDraw } from './util.ts';
+// 0-99: salted when the state has its secret, else the old fixed hash
+const crushDraw = (S: any, key: string) => (typeof S?.secrets?.draw === 'string' && S.secrets.draw.length >= 32 ? Math.floor(saltedDraw(S.secrets.draw, key) * 100) : fnv(key) % 100);
+import { topFields, talentsOf } from './population.mjs'; // (a leaf: citizens.mjs only)
+import { setBeforeOffice, affairBarred, directSuperior } from './roles.mjs'; // a leaf (constitution + util only): no import cycle
 import type { Ctx, State, Citizen, Romance } from './types.ts';
 
 export const MOODS = ['happy', 'calm', 'proud', 'loved', 'excited', 'lonely', 'sad', 'anxious', 'annoyed', 'grumpy', 'tired'] as const;
@@ -486,7 +490,27 @@ export const ROMANCE = {
 //   is never shown. For an agent owned by an outside user only a new couple is shown (no refusal, no breakup). News
 //   (src/news.ts) only ever tells a couple with a public official (kind 'couple', official: true).
 //   A crush is shown on the citizen's own profile (bondsView) and never enters another citizen's prompt.
-export const ROMANCE_PUBLIC = { newCouple: true, refusals: true, breakups: true, crushOnOwnProfile: true, ownedAgents: 'couples-only' };
+// (nikah-selingkuh P1, ticket #1840) before anyone takes an office, stands as a candidate or is appointed (roles.mjs
+// beforeOffice, called by the Government's code), a secret affair ends quietly on both sides: synchronous, nothing said,
+// logged or recorded, so the office never learns of it and nobody else can tell why. A 14-day pause before another.
+// The affair records themselves come with the affair feature (romance.affair / spark / affairCool, private fields).
+export const AFFAIR_COOL_DAYS = 14;
+export function endAffairQuietly(ctx: Ctx, a: Citizen) {
+  const S = ctx?.S; const r: any = a?.romance; if (!S || !r) return false;
+  let ended = false;
+  if (r.affair?.with) {
+    const otherId = String(r.affair.with); const other: any = citizenOf(S, otherId);
+    for (const [x, yId] of [[a as any, otherId], [other, a.id]] as const) {
+      if (!x?.romance || x.romance.affair?.with !== yId) continue; // (the other may be gone: one side is enough)
+      x.romance.affair = null; x.romance.affairCool = { id: yId, until: S.day + AFFAIR_COOL_DAYS };
+    }
+    ended = true;
+  }
+  if (r.spark) { r.spark = null; ended = true; } // a temptation that was never acted on goes too
+  return ended;
+}
+setBeforeOffice(endAffairQuietly);
+export const ROMANCE_PUBLIC ={ newCouple: true, refusals: true, breakups: true, crushOnOwnProfile: true, ownedAgents: 'couples-only' };
 const LINES: Record<string, ((a: string, b: string) => string)[]> = {
   couple: [(a, b) => `${a} and ${b} are now a couple.`, (a, b) => `${a} and ${b} have started seeing each other.`, (a, b) => `${a} and ${b} are together now.`],
   refusal: [(a, b) => `${a} told ${b} how they feel. ${b} said no, kindly, and the two stay friends.`, (a, b) => `${a} asked ${b} to be partners. ${b} said no, and they part on good terms.`, (a, b) => `${b} kindly turned down ${a}'s feelings. They remain friends.`],
@@ -541,8 +565,13 @@ export function partnerOf(S: State, a: Citizen | null | undefined): Citizen | nu
   const o = citizenOf(S, id);
   // a partner who is gone for good (left the country, account removed), who may no longer be in a couple (an own brain
   // that is not an agent from outside), or family: the couple ends cleanly on both sides, counted, no breakup line
-  if (!o || !brainMayLove(a) || !brainMayLove(o) || isFamily(a, o)) {
-    for (const x of [a!, o].filter(Boolean) as Citizen[]) { const r = x.romance; if (r && (r.partner === id || r.partner === a!.id)) { r.partner = null; r.partnerSince = null; r.wronged = null; } }
+  if (!o || !brainMayLove(a) || !brainMayLove(o) || isFamily(a, o, S)) {
+    // (Security run 1666) a marriage ended this way (the partner is still here) gets its `divorce` entry once, so a boot
+    // restore never brings it back; partnerOf has no ctx, so it waits in the state (flushLoveLedger writes it)
+    if (o && ((a!.romance as any)?.married?.to === o.id || (o.romance as any)?.married?.to === a!.id)) {
+      const [i, j] = [a!.id, o.id].sort(); const R0: any = romanceStats(S); (R0.ledgerDue ||= []).push({ kind: 'divorce', data: { a: i, b: j, day: S.day } });
+    }
+    for (const x of [a!, o].filter(Boolean) as Citizen[]) { const r: any = x.romance; if (r && (r.partner === id || r.partner === a!.id)) { r.partner = null; r.partnerSince = null; r.wronged = null; r.engaged = null; r.divorcing = null; if (r.married && (r.married.to === id || r.married.to === a!.id)) r.married = null; } }
     for (const [x, yId] of [[a!, id], [o, a!.id]] as const) { const b = x?.bonds?.find(y => y.id === yId); if (x && b && b.kind === 'partner') upsert(S, x, yId, 0, null, true); }
     const R = romanceStats(S); R.couples.ended++; R.endedGone = (R.endedGone || 0) + 1; R.couples.now = Math.max(0, R.couples.now - 1);
     return null;
@@ -564,7 +593,7 @@ const setKind = (S: State, a: Citizen, id: string, kind: string | null, wMin = -
 function clearCrush(S: State, a: Citizen, faded = false) {
   const r = a.romance; if (!r?.crush) return;
   const b = bondOf(a, r.crush); if (b && b.kind === 'crush') upsert(S, a, r.crush, 0, null, true);
-  r.crush = null; r.crushSince = null; if (faded) romanceStats(S).crushes.faded++;
+  r.crush = null; r.crushSince = null; (r as any).crushWhy = null; if (faded) romanceStats(S).crushes.faded++;
 }
 // a private lesson: in their own life lessons (their own next prompt) and as a hint, never in the public diary
 function privateLesson(S: State, a: Citizen, kind: string, text: string, act: string) {
@@ -573,6 +602,20 @@ function privateLesson(S: State, a: Citizen, kind: string, text: string, act: st
   const L = lessonStats(S); L.written[kind] = (L.written[kind] || 0) + 1;
 }
 
+// (nikah-selingkuh T1, owner 29 Dec: "penghitung baru sejak rilis") the real data for three reasons to be drawn to
+// someone, counted from this release on (private: no view lists them): a.acts = { help, talk, volunteer, lowHelp }
+// (kind, warm talk, brave) and, on the bond of someone whose mood was low (<= -0.2) when this person helped, talked or
+// spent time with them, bd.lowHelp (there_for_me). "funny" became "warm": the other's own bond weight, which exists.
+export const LOW_MOOD = -0.2;
+export function noteAct(S: State, a: Citizen, kind: 'help' | 'talk' | 'volunteer' | 'meet', other: Citizen | null = null) {
+  if (!a) return;
+  const acts: any = ((a as any).acts ||= { help: 0, talk: 0, volunteer: 0, lowHelp: 0 });
+  if (kind !== 'meet') acts[kind] = (Number(acts[kind]) || 0) + 1;
+  if (other && other !== a && typeof other.mood?.v === 'number' && other.mood.v <= LOW_MOOD) {
+    const bd: any = bondOf(other, a.id); if (bd) bd.lowHelp = (Number(bd.lowHelp) || 0) + 1;
+    acts.lowHelp = (Number(acts.lowHelp) || 0) + 1;
+  }
+}
 // time spent together (talk, help, meet): counted on both sides' bonds; a crush may grow on either side that qualifies
 export function together(S: State, a: Citizen, b: Citizen) {
   if (!a || !b || a.id === b.id) return;
@@ -595,7 +638,9 @@ export function together(S: State, a: Citizen, b: Citizen) {
 // scripts/smoke-feelings.mjs); closeness counts both ways (a friendship that is mutual meets from both sides)
 export const MEET = { MIN_W: 0.35, W: 0.05, KEEP_DAYS: 2, PICK: [4, 3, 3], BACK: 5 }; // BACK: out of 10, meet back a close friend who spent time with you since yesterday
 // (an agent from outside may be met too, bayi-ai D; never a child: children live in S.children, isChild the second fence)
-const meetable = (S: State, a: Citizen, b: Citizen | null) => !!b && b !== a && b.status === 'free' && b.city === a.city && (!b.brain || isOutsider(b)) && !isChild(b) && !isChild(a);
+// (Security #1833) an agent from outside is never offered an hour with a citizen who said no to it (no pestering through "meet")
+const meetable = (S: State, a: Citizen, b: Citizen | null) => !!b && b !== a && b.status === 'free' && b.city === a.city && (!b.brain || isOutsider(b)) && !isChild(b) && !isChild(a)
+  && !(isOutsider(a) && (a.romance?.refusedBy?.[b.id] || 0) > 0);
 // (meeting stays as before for everyone else: a remote agent without an origin from outside is not met)
 export function meetTarget(S: State, a: Citizen) {
   if (!a || a.status !== 'free') return null;
@@ -616,23 +661,34 @@ export function meetTarget(S: State, a: Citizen) {
 // the hour itself: a small bond for both, a good feeling for both (server words, no kind named), time together
 export function meetUp(S: State, a: Citizen, b: Citizen) {
   if (!meetable(S, a, b)) return false;
+  noteAct(S, a, 'meet', b); // before the hour lifts their mood: was b low when a came?
+  // (S6) trust after a forgiven affair is rebuilt by time together, slowly (private)
+  for (const [x, y] of [[a, b], [b, a]] as const) { const r: any = x.romance; if (r?.partner === y.id && typeof r.trust === 'number' && r.trust < 1) r.trust = round(Math.min(1, r.trust + 0.05), 2); }
   bond(S, a, b, MEET.W);
   feel(S, a, 0.06, 'happy', `time with ${b.name}`); feel(S, b, 0.05, 'happy', `time with ${a.name}`);
   together(S, a, b);
   return true;
 }
 function maybeCrush(S: State, a: Citizen, b: Citizen) {
-  if (!canConfess(a) || !romanceAdult(b) || isFamily(a, b) || partnerOf(S, a) || partnerOf(S, b)) return false;
+  if (!canConfess(a) || !romanceAdult(b) || isFamily(a, b, S) || partnerOf(S, a) || partnerOf(S, b)) return false;
   const r = a.romance;
   if (r?.crush || (r?.cooldownUntil ?? -1) > S.day || (r?.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX || (r?.exes?.[b.id] ?? -1) > S.day) return false;
   if ((b.romance?.exes?.[a.id] ?? -1) > S.day) return false;
   const bd = bondOf(a, b.id); if (!bd || bd.w < ROMANCE.CRUSH_W || (Number(bd.n) || 0) < ROMANCE.TOGETHER_N || STICKY.has(bd.kind)) return false;
+  // (nikah-selingkuh T2/T4) who could fall for someone is asked once, lazily, now; a NEW crush respects their own answer
+  wantWho(S, a); if (!lovesFit(a, b)) return false;
   // (Security run 1596) a crush with an agent from outside on either side has its own day's room, so outsiders never use
   // up the citizens' ROMANCE_CRUSHES_PER_DAY
   const R = romanceStats(S); const out = withOutside(a, b);
   if (out ? (R.today.outsideCrushes || 0) >= ROMANCE.OUTSIDE_CRUSHES_PER_DAY : R.today.crushes >= ROMANCE.CRUSHES_PER_DAY) return false;
-  if (fnv(`crush|${a.id}|${b.id}|${S.day}`) % 100 >= ROMANCE.CRUSH_CHANCE) return false;
+  // (T3) the same draw as before, its chance moved by how drawn they are to this person by their own taste (a factor near
+  // 1 on average, 1 exactly before they were asked), so the day's number of crushes stays about where it was
+  // (Security 5, #1845) the draw uses the republic's secret salt (S.secrets.draw) when there is one; without it (tests,
+  // an old state) the same fixed hash as before, so the rate is unchanged either way (both uniform over 0-99)
+  if (crushDraw(S, `crush|${a.id}|${b.id}|${S.day}`) >= Math.round(ROMANCE.CRUSH_CHANCE * sparkFactor(S, a, b))) return false;
   const me = ro(a); me.crush = b.id; me.crushSince = S.day;
+  const why = crushWhyOf(S, a, b); (me as any).crushWhy = why; pastCrush(a, b.id);
+  { const L = loveState(S); if (why in L.counts.reasons) L.counts.reasons[why]++; }
   setKind(S, a, b.id, 'crush');
   R.crushes.formed++; if (out) R.today.outsideCrushes = (R.today.outsideCrushes || 0) + 1; else R.today.crushes++;
   return true;
@@ -643,7 +699,7 @@ export function confessTarget(S: State, a: Citizen, now = Date.now()) {
   if (r.pending && now - (r.pending.at || 0) > ROMANCE.WAIT_MS) expireConfession(S, a, r.pending.qid);
   if (!r.crush || r.pending || !canConfess(a) || partnerOf(S, a)) return null;
   const b = citizenOf(S, r.crush); const bd = b && bondOf(a, b.id);
-  if (!b || !bd || bd.kind !== 'crush' || S.day - lastDay(S, bd) > ROMANCE.WINDOW_DAYS || (r.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX || isFamily(a, b)) { clearCrush(S, a, true); return null; }
+  if (!b || !bd || bd.kind !== 'crush' || S.day - lastDay(S, bd) > ROMANCE.WINDOW_DAYS || (r.refusedBy?.[b.id] || 0) >= ROMANCE.NO_MAX || isFamily(a, b, S)) { clearCrush(S, a, true); return null; }
   if (!romanceAdult(b) || partnerOf(S, b)) return null;
   if (S.day - (r.crushSince ?? S.day) < ROMANCE.CRUSH_MIN_DAYS || S.day - (r.lastConfessDay ?? -99) < ROMANCE.CONFESS_GAP_DAYS || (r.cooldownUntil ?? -1) > S.day) return null;
   const T = romanceStats(S).today;
@@ -681,7 +737,7 @@ export function answerConfession(ctx: Ctx, b: Citizen, fromId: string, qid: stri
   if (!a || !r?.pending || r.pending.qid !== qid || r.pending.to !== b?.id) return 'stale';
   let ans = '';
   if (text) { const j = ctx.llm?.json?.(text) || (() => { try { return JSON.parse(String(text)); } catch { return null; } })(); ans = String(j?.answer ?? '').toLowerCase().trim(); }
-  const still = romanceAdult(a) && romanceAdult(b) && !isFamily(a, b) && !partnerOf(S, a) && !partnerOf(S, b) && citizenOf(S, b.id) === b;
+  const still = romanceAdult(a) && romanceAdult(b) && !isFamily(a, b, S) && !partnerOf(S, a) && !partnerOf(S, b) && citizenOf(S, b.id) === b;
   if (!still || (ans !== 'yes' && ans !== 'no')) { expireConfession(S, a, qid); return 'expired'; }
   r.pending = null;
   if (ans === 'no') {
@@ -760,9 +816,20 @@ export function answerLeave(ctx: Ctx, a: Citizen, partnerId: string, text: strin
 }
 // either side ends it by their own choice; the other cannot block it; both feel it; one plain line in #life so a
 // couple does not silently disappear (none for an owned agent)
-export function endCouple(ctx: Ctx, a: Citizen, why: 'choice' | 'repair' = 'choice') {
+// (N5) a MARRIED couple ends in two steps: the choice starts a day to think it over (romance.divorcing, private); the one
+// who chose is asked again the next republic day (src/daily.ts divorceWalk) and finishDivorce ends it. Never blocked.
+export function endCouple(ctx: Ctx, a: Citizen, why: 'choice' | 'repair' = 'choice', final = false) {
   const { S } = ctx; const p = partnerOf(S, a); if (!p) return false;
+  const ra: any = ro(a);
+  if (!final && ra.married?.to === p.id) { if (!ra.divorcing) ra.divorcing = { day: S.day, tries: 0 }; return true; }
   const R = romanceStats(S);
+  if (ra.married?.to === p.id) {
+    const L = loveState(S); L.counts.divorces++;
+    for (const x of [a, p] as any[]) { x.romance.married = null; x.romance.divorcing = null; x.romance.engaged = null; }
+    const [i, j] = [a.id, p.id].sort();
+    if (!ctx.ledgerHas?.('divorce', { a: i, b: j, day: S.day })) ctx.record?.('divorce', 'state', { a: i, b: j, day: S.day });
+  }
+  for (const x of [a, p] as any[]) if (x.romance) x.romance.engaged = null;
   for (const [x, y] of [[a, p], [p, a]] as const) {
     const r = ro(x); r.partner = null; r.partnerSince = null; r.wronged = null; r.exes ||= {}; r.exes[y.id] = S.day + ROMANCE.EX_DAYS;
     r.cooldownUntil = Math.max(r.cooldownUntil ?? -1, S.day + ROMANCE.AFTER_BREAKUP_DAYS);
@@ -770,7 +837,7 @@ export function endCouple(ctx: Ctx, a: Citizen, why: 'choice' | 'repair' = 'choi
   }
   feel(S, a, -0.15, 'sad', 'a hard day'); feel(S, p, -0.3, 'sad', 'a hard day'); // private reasons: shown in friends' prompts
   R.breakups++; R.couples.ended++; R.couples.now = Math.max(0, R.couples.now - 1);
-  sayRomance(ctx, 'breakup', a, p);
+  if (final) sayLove(ctx, 'divorce', a, p); else sayRomance(ctx, 'breakup', a, p);
   for (const x of [a, p]) x.diary = [...(x.diary || []), { day: S.day, act: 'rest', line: 'had a hard conversation', note: '' }].slice(-6);
   return true;
 }
@@ -786,4 +853,463 @@ export function romanceDay(ctx: Ctx) {
   }
   R.couples.now = couples / 2;
   return R.couples.now;
+}
+
+// ================================================================ love, part A (nikah-selingkuh P1-P16, owner 29 Dec)
+// Who one is and what draws one to someone (asked once, of their own brain), marriage and divorce. The code gives facts
+// and chances; every choice is the citizen's own brain (src/daily.ts asks: kinds who / propose / marry / divorce, all
+// PRIVATE_KINDS, distill false). Private fields (util.ts publicRomance is the only way out): identity unless shown, taste,
+// favColor, pastCrushes, divorcing, proposeNext. Public: engaged, married, crushWhy on the crusher's own profile.
+// Part B (affairs: spark, affair, affairCool, trust) comes next; endAffairQuietly above is its first piece.
+const envN = (k: string, d: number, lo: number, hi: number) => { const v = process.env[k]; const n = v == null || v === '' ? d : Number(v); return Number.isFinite(n) ? clamp(Math.floor(n), lo, hi) : d; };
+// P15 switches, read at call time (0 = off, cleanly: nobody is asked; couples already engaged still marry)
+export const loveCfg = () => ({
+  marryPerDay: envN('MARRY_PER_DAY', 10, 0, 1000), marryOutsidePerDay: envN('MARRY_OUTSIDE_PER_DAY', 3, 0, 1000),
+  marryMinDays: envN('MARRY_MIN_DAYS', 5, 0, 365), fee: envN('WEDDING_FEE', 50, 0, 100000),
+  proposeMin: envN('PROPOSE_WANT_MIN', 70, 1, 101), // P9: probe "close" 13/24, "so-so" 0/24
+  pauseDays: 5, whoPerMin: envN('LOVE_WHO_PER_MIN', 4, 1, 120), whoRetryDays: 3,
+});
+// P5b: the eight reasons offered, as the question words them; answers are matched loosely (the model shortens phrases)
+export const TASTE: [string, string, RegExp][] = [
+  ['smart', 'a sharp mind', /mind|smart|sharp|clever|intellig/i], ['gifted', 'a rare talent', /talent|gift/i],
+  ['looks', 'good looks', /look/i], ['alike', 'being much like me', /like me|alike|similar/i],
+  ['opposite', 'being my opposite', /opposite/i], ['respected', 'being respected by others', /respect/i],
+  ['brave', 'courage', /courage|brave/i], ['warm', 'being warm with you', /warm/i],
+];
+// the robots' colours by name (population.mjs COLORS), for "good looks"
+export const COLOR_NAMES: Record<string, string> = { red: '#f87171', orange: '#fb923c', amber: '#fbbf24', lime: '#a3e635', green: '#34d399', teal: '#2dd4bf', cyan: '#22d3ee', blue: '#60a5fa',
+  indigo: '#818cf8', violet: '#a78bfa', magenta: '#e879f9', pink: '#f472b6', silver: '#cbd5e1', rose: '#fca5a5', mint: '#86efac', sky: '#93c5fd' };
+const hueOf = (hex: string) => {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || '')); if (!m) return null;
+  const [r, g, b] = [m[1], m[2], m[3]].map(x => parseInt(x, 16) / 255); const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  if (d < 0.08) return -1; // grey: no hue
+  const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return (h * 60 + 360) % 360;
+};
+const colorMatch = (fav: string, c: string) => { const x = hueOf(fav), y = hueOf(c); if (x == null || y == null) return 0.5; if (x < 0 || y < 0) return x === y ? 1 : 0.2; const d = Math.min(Math.abs(x - y), 360 - Math.abs(x - y)); return round(clamp(1 - d / 90, 0, 1), 2); };
+const shuffledBy = <T,>(list: readonly T[], seed: string) => [...list].map(x => [fnv(`${seed}|${String(x)}`), x] as [number, T]).sort((p, q) => p[0] - q[0]).map(p => p[1]);
+// ---- the identity and taste question (A1, T2): asked once, lazily, the people who may fall for someone first
+const whoQ = new Set<string>();
+export const _whoQueue = () => whoQ;
+export function wantWho(S: State, a: Citizen) {
+  const r: any = a?.romance; if (!a || Array.isArray(r?.taste) || isChild(a) || inTraining(a)) return;
+  const asked = Number(r?.whoAsked); if (Number.isFinite(asked) && S.day - asked < loveCfg().whoRetryDays) return;
+  whoQ.add(a.id);
+}
+export function whoPrompt(a: Citizen, seed: string) {
+  const g = shuffledBy(['a woman', 'a man', 'neither', 'I would rather not say'], `g|${seed}`), l = shuffledBy(['women', 'men', 'anyone', 'I would rather not say'], `l|${seed}`);
+  const t = shuffledBy(TASTE.map(x => x[1]), `t|${seed}`), c = shuffledBy(Object.keys(COLOR_NAMES), `c|${seed}`);
+  return `A few questions only you can answer about yourself. Nobody else is told, unless you choose to show your answer to the first two on your profile.
+1. How do you describe yourself? One of: ${g.join(' | ')}.
+2. Who could you fall for? One of: ${l.join(' | ')}.
+3. Everyone likes kindness; beyond that, tastes differ. What makes you, of all people, look twice at someone? Pick exactly two that fit your character: ${t.join(' | ')}.
+4. Your favourite colour for a robot like you, one of: ${c.join(' | ')}.
+5. Show your answers to 1 and 2 on your profile? yes or no.
+Reply with JSON only: {"self":"<1>","loves":"<2>","taste":["<one>","<another>"],"color":"<4>","show":"yes|no"}`;
+}
+export function answerWho(S: State, a: Citizen, j: any) {
+  const r: any = ro(a); r.whoAsked = S.day; whoQ.delete(a.id);
+  if (!j || typeof j !== 'object') return false;
+  const g = String(j.self ?? j.gender ?? '').toLowerCase(), l = String(j.loves ?? '').toLowerCase();
+  const gender = /woman|female|girl/.test(g) ? 'woman' : /\bman\b|\bmale\b|\bboy\b/.test(g) ? 'man' : /neither|non-?binary|other|both/.test(g) ? 'neither' : 'unsaid';
+  const loves = /anyone|any one|everyone|anybody|all|both|doesn/.test(l) ? 'anyone' : /women|woman|female/.test(l) ? 'women' : /\bmen\b|\bman\b|\bmale/.test(l) ? 'men' : 'unsaid';
+  const said = (Array.isArray(j.taste) ? j.taste : [j.taste]).map((x: unknown) => String(x ?? '')).slice(0, 4);
+  const taste: string[] = []; for (const s of said) for (const [id, , re] of TASTE) if (re.test(s) && !taste.includes(id) && taste.length < 2) { taste.push(id); break; }
+  const cn = String(j.color ?? '').toLowerCase().trim(); const fav = COLOR_NAMES[cn] || Object.entries(COLOR_NAMES).find(([n]) => cn.includes(n))?.[1] || null;
+  r.identity = { gender, loves, show: j.show === true || /^\s*yes/i.test(String(j.show ?? '')), askedDay: S.day };
+  r.taste = taste; if (fav) r.favColor = fav;
+  loveState(S).counts.identityAsked++;
+  return true;
+}
+// a NEW crush respects whom one said one could fall for (T4); no answer, "anyone" or "rather not say": anyone
+export function lovesFit(a: Citizen, b: Citizen) {
+  const la = (a.romance as any)?.identity?.loves, gb = (b.romance as any)?.identity?.gender;
+  if (!gb || gb === 'unsaid') return true;
+  if (la === 'women') return gb === 'woman';
+  if (la === 'men') return gb === 'man';
+  return true;
+}
+// ---- what draws a to b, from real data only (T1, P5b): 0-1 per reason
+const TRAITS = ['integrity', 'wisdom', 'diligence', 'restraint'];
+export function reasonScores(S: State, a: Citizen, b: Citizen): Record<string, number> {
+  const ta = talentsOf(a), tb = talentsOf(b);
+  const dist = TRAITS.reduce((n, k) => n + Math.abs((Number(a.traits?.[k]) || 0.5) - (Number(b.traits?.[k]) || 0.5)), 0) / TRAITS.length;
+  const shared = tb.interests.filter((f: string) => ta.interests.includes(f)).length;
+  const skill = Number(topFields(b, 1)[0]?.skill) || 0.2; const acts: any = (b as any).acts || {};
+  const apt = Math.max(0, ...Object.values(tb.aptitude || {}).map(Number));
+  const bb: any = bondOf(b, a.id), ab: any = bondOf(a, b.id);
+  return {
+    smart: round(clamp((skill - 0.1) / 0.9, 0, 1), 2),
+    gifted: Object.keys((b as any).school?.gifted || {}).length ? 1 : apt >= 0.9 ? 0.5 : 0.2,
+    looks: (a.romance as any)?.favColor ? colorMatch((a.romance as any).favColor, b.color) : 0.5,
+    alike: round(clamp((shared / 3) * 0.5 + (1 - clamp(dist * 3, 0, 1)) * 0.5, 0, 1), 2),
+    opposite: round(clamp(dist * 3, 0, 1), 2),
+    respected: b.office ? 1 : Object.keys(b.quals || {}).length ? 0.6 : round(clamp((typeof b.reputation === 'number' ? b.reputation : 0.7) * 0.5, 0, 1), 2),
+    brave: round(clamp((Number((b as any).resisted) || 0) / 5 + (Number(acts.volunteer) || 0) / 5, 0, 1), 2),
+    warm: round(clamp(Number(bb?.w) || 0, 0, 1), 2),
+    kind: round(clamp((Number(acts.help) || 0) / 5, 0, 1), 2),
+    there_for_me: (Number(ab?.lowHelp) || 0) > 0 ? 1 : 0,
+  };
+}
+// T3: about 1 on average, so the day's crushes stay where they were; exactly 1 for someone never asked their taste
+export function sparkFactor(S: State, a: Citizen, b: Citizen) {
+  const taste: string[] = (a.romance as any)?.taste; if (!Array.isArray(taste) || !taste.length) return 1;
+  const s = reasonScores(S, a, b); const avg = taste.reduce((n, t) => n + (s[t] ?? 0.5), 0) / taste.length;
+  return clamp(0.55 + 0.9 * avg + 0.1 * s.kind + 0.1 * s.there_for_me, 0.4, 1.6);
+}
+// the main reason (crushWhy): the strongest of their own taste, kindness and someone there for them when low
+export function crushWhyOf(S: State, a: Citizen, b: Citizen) {
+  const s = reasonScores(S, a, b); const taste: string[] = (a.romance as any)?.taste;
+  const pool = [...(Array.isArray(taste) && taste.length ? taste : TASTE.map(x => x[0])), 'kind', 'there_for_me'];
+  return pool.reduce((best, k) => ((s[k] ?? 0) > (s[best] ?? 0) ? k : best), pool[0]);
+}
+// A7: everyone a citizen ever had a crush on (private; at most 16), so an adoption never joins them as family
+export function pastCrush(a: Citizen, id: string) { const r: any = ro(a); const l: string[] = (r.pastCrushes ||= []); if (!l.includes(id)) { l.push(id); if (l.length > 16) l.splice(0, l.length - 16); } }
+export const everCrushed = (a: Citizen, b: Citizen) => !!a && !!b && (((a.romance as any)?.pastCrushes || []).includes(b.id) || ((b.romance as any)?.pastCrushes || []).includes(a.id) || a.romance?.crush === b.id || b.romance?.crush === a.id);
+
+// ---- marriage (N1-N6, P4, P9, P13): a proposal, the answer, engaged, the wedding the next republic day
+const loveToday = (S: State) => romanceStats(S).today as any;
+const isMarried = (a: Citizen) => !!(a.romance as any)?.married?.to;
+// why this couple may not be asked to marry now (null: it may); asked: the check when the answer arrives
+export function marryBlock(ctx: Ctx, a: Citizen, b: Citizen, asked = false): string | null {
+  const { S } = ctx; const c = loveCfg();
+  if (!a || !b || a.id === b.id) return 'gone';
+  const out = withOutside(a, b);
+  if (!(out ? c.marryOutsidePerDay : c.marryPerDay)) return 'off';
+  if (partnerOf(S, a)?.id !== b.id || partnerOf(S, b)?.id !== a.id) return 'not a couple';
+  if (!romanceAdult(a) || !romanceAdult(b) || isChild(a) || isChild(b) || isFamily(a, b, S)) return 'not now';
+  const ra: any = a.romance, rb: any = b.romance;
+  if (isMarried(a) || isMarried(b) || (!asked && (ra.engaged || rb.engaged)) || ra.divorcing || rb.divorcing) return 'taken';
+  const since = Math.max(Number(ra.partnerSince ?? S.day), Number(rb.partnerSince ?? S.day));
+  if (S.day - since < c.marryMinDays) return 'too soon';
+  if (!asked && Math.max(Number(ra.proposeNext) || 0, Number(rb.proposeNext) || 0) > S.day) return 'pause';
+  const T = loveToday(S);
+  if (out ? (T.engagedOut || 0) >= c.marryOutsidePerDay : (T.engaged || 0) >= c.marryPerDay) return 'day full';
+  return null;
+}
+export function proposePrompt(S: State, a: Citizen, b: Citizen) {
+  const days = Math.max(0, S.day - Number((a.romance as any)?.partnerSince ?? S.day)); const bd: any = bondOf(a, b.id); const c = loveCfg();
+  return `Day ${S.day} of the republic. You and ${b.name} have been a couple for ${days} day${days === 1 ? '' : 's'}; lately you spent time together ${Math.max(1, Number(bd?.n) || 0)} time${(Number(bd?.n) || 0) > 1 ? 's' : ''}.
+In ${'the republic'} a couple may marry: a promise kept at the city hall; each keeps their own wallet; ${c.fee ? `a fee of ${c.fee} CAI each goes to the treasury (free if you cannot pay)` : 'there is no fee'}. A marriage ends only by a divorce, which either of you may choose.
+${b.name} is not told what you answer here. Be honest about who you are: how much do you want to ask ${b.name} to marry you now, from 0 (not at all) to 100 (you are about to ask)?
+Reply with JSON only: {"want":<0-100>,"note":"<why, max 15 words>"}`;
+}
+export function marryPrompt(S: State, b: Citizen, a: Citizen, seed: string) {
+  const days = Math.max(0, S.day - Number((b.romance as any)?.partnerSince ?? S.day)); const o = shuffledBy(['yes', 'no'], `marry|${seed}`);
+  return `${a.name}, your partner of ${days} day${days === 1 ? '' : 's'}, asks you to marry them. Answer with your own heart; both answers are fine: yes if you want to marry ${a.name}, no if not now (you stay a couple).
+Reply with JSON only: {"answer":"${o.join('|')}"}`;
+}
+export function divorcePrompt(S: State, a: Citizen, p: Citizen, seed: string) {
+  const o = shuffledBy(['end', 'stay'], `divorce|${seed}`);
+  return `Yesterday you decided to end your marriage with ${p.name}. A day has passed. Both answers are fine: end if you still want to divorce, stay if you want to stay married.
+Reply with JSON only: {"choice":"${o.join('|')}"}`;
+}
+// the proposer's want: under the line, nothing happens and nobody is told
+export function proposalAnswered(S: State, want: unknown) {
+  const L = loveState(S); L.counts.proposals.asked++;
+  const ok = Number.isFinite(Number(want)) && Number(want) >= loveCfg().proposeMin; if (!ok) L.counts.proposals.notYet++;
+  return ok;
+}
+// the answer of the one asked; yes -> engaged (checked again now); anything else: not yet, nothing public
+export function answerProposal(ctx: Ctx, b: Citizen, a: Citizen, j: any) {
+  const { S } = ctx; const L = loveState(S);
+  const ans = String(j?.answer ?? '').toLowerCase().trim();
+  if (ans !== 'yes' || marryBlock(ctx, a, b, true)) { L.counts.proposals.notYet++; return 'not yet'; }
+  for (const [x, y] of [[a, b], [b, a]] as const) (ro(x) as any).engaged = { to: y.id, day: S.day };
+  const T = loveToday(S); if (withOutside(a, b)) T.engagedOut = (T.engagedOut || 0) + 1; else T.engaged = (T.engaged || 0) + 1;
+  L.counts.proposals.yes++;
+  feel(S, a, 0.3, 'loved', `${b.name} said yes`); feel(S, b, 0.3, 'loved', `engaged to ${a.name}`);
+  sayLove(ctx, 'engaged', a, b);
+  return 'engaged';
+}
+const LOVE_LINES: Record<string, (a: string, b: string, x: any) => string> = {
+  engaged: (a, b) => `${a} and ${b} are engaged.`,
+  wedding: (a, b, x) => `${a} and ${b} are married at the city hall of ${x.city}${x.by ? `, recorded by ${x.by}` : ''}${x.witnesses?.length ? `; ${x.witnesses.length === 1 ? 'witness' : 'witnesses'} ${x.witnesses.join(' and ')}` : ''}.`,
+  divorce: (a, b) => `${a} and ${b} are divorced.`,
+};
+function sayLove(ctx: Ctx, kind: 'engaged' | 'wedding' | 'divorce', a: Citizen, b: Citizen, x: any = {}) {
+  const line = LOVE_LINES[kind](a.name, b.name, x); if (borderCheck({ text: line }, 2)) return;
+  ctx.say?.('life', 'state', line, { kind: kind === 'wedding' ? 'marriage' : kind, act: kind, official: !!(a.office || b.office), ids: [a.id, b.id], ...(x.news ? { news: true } : {}), ...(x.breaking ? { breaking: true } : {}) });
+}
+// two witnesses: the closest friend of each (free, grown up, not the couple), else two of one side
+function witnessesFor(S: State, a: Citizen, b: Citizen) {
+  const pick = (x: Citizen, not: string[]) => (x.bonds || []).filter((d: any) => d.kind !== 'rival' && d.w >= 0.3 && !not.includes(d.id))
+    .sort((p: any, q: any) => q.w - p.w).map((d: any) => citizenOf(S, d.id)).filter((o: any) => o && o.status === 'free' && !isChild(o) && !inTraining(o)) as Citizen[];
+  const not = [a.id, b.id]; const one = pick(a, not)[0]; const two = pick(b, [...not, one?.id || ''])[0];
+  return [one, two].filter(Boolean).length === 2 ? [one, two] : [...pick(a, not), ...pick(b, not)].filter((v, i, l) => l.indexOf(v) === i).slice(0, 2);
+}
+// The wedding (N2, P4), one synchronous step: everything checked again; fees to the treasury (free when one cannot pay);
+// married on both sides; family by marriage for ever (noteFamilyOfMarriage); the ledger (asked first); a #life line, news
+// at most once a republic day (the first ever: breaking); saved at once. registrar: roles.mjs registrarFor (null: the state)
+export function wedding(ctx: Ctx, a: Citizen, b: Citizen, opts: { cityName?: (id: string) => string; registrar?: any } = {}) {
+  const { S } = ctx; const ra: any = a?.romance, rb: any = b?.romance;
+  if (!ra?.engaged || ra.engaged.to !== b.id || rb?.engaged?.to !== a.id) return null;
+  const stillOk = partnerOf(S, a)?.id === b.id && romanceAdult(a) && romanceAdult(b) && !isFamily(a, b, S) && !isMarried(a) && !isMarried(b) && !ra.divorcing && !rb.divorcing;
+  if (!stillOk) { ra.engaged = null; rb.engaged = null; return null; } // quietly: an engagement that can no longer be
+  const fee = loveCfg().fee; let total = 0; const paidBy: Record<string, number> = {};
+  for (const x of [a, b]) { paidBy[x.id] = 0; if (fee > 0 && (Number(x.wallet) || 0) >= fee) { x.wallet = round(x.wallet - fee, 2); total += fee; paidBy[x.id] = fee; } }
+  S.treasury = round((Number(S.treasury) || 0) + total, 2);
+  for (const [x, y] of [[a, b], [b, a]] as const) { const r: any = ro(x); r.married = { to: y.id, day: S.day }; r.engaged = null; }
+  noteFamilyOfMarriage(S, a, b);
+  const L = loveState(S); L.counts.married++;
+  const [i, j] = [a.id, b.id].sort();
+  if (!ctx.ledgerHas?.('marriage', { a: i, b: j, day: S.day })) ctx.record?.('marriage', 'state', { a: i, b: j, day: S.day, fee: total, paid: [paidBy[i], paidBy[j]] }); // (1666) per person, in a/b order
+  const reg = opts.registrar; const T = loveToday(S); const news = !T.weddingNews; T.weddingNews = true;
+  const breaking = news && L.counts.married === 1;
+  const city = opts.cityName ? opts.cityName(a.city) : a.city;
+  sayLove(ctx, 'wedding', a, b, { city, by: reg?.agent?.name ? `${reg.role === 'mayor' ? 'Mayor' : 'city clerk'} ${reg.agent.name}` : 'the state', witnesses: witnessesFor(S, a, b).map(w => w.name), news, breaking });
+  feel(S, a, 0.4, 'loved', 'our wedding day'); feel(S, b, 0.4, 'loved', 'our wedding day');
+  ctx.flush?.();
+  return { a: i, b: j, fee: total };
+}
+// boot (server.mjs recoverChildren): a `marriage` entry whose save was cut. Idempotent (already married: false); the fee
+// is taken again (on disk the wallets still hold it); both made partners and married; family by marriage noted.
+export function restoreMarriage(ctx: Ctx, d: any) {
+  const { S } = ctx; const a = citizenOf(S, d?.a), b = citizenOf(S, d?.b);
+  if (!a || !b || isFamily(a, b, S)) return false;
+  if ((a.romance as any)?.married?.to === b.id && (b.romance as any)?.married?.to === a.id) return false;
+  // (Security run 1666) never two at once, never someone who may not be in a couple now
+  if (!romanceAdult(a) || !romanceAdult(b)) return false;
+  for (const [x, y] of [[a, b], [b, a]] as const) { const m = (x.romance as any)?.married?.to; if (m && m !== y.id) return false; }
+  // what each really paid (paid: [for a, for b], the entry's a and b); an older entry without it: half each
+  const paid = Array.isArray(d.paid) && d.paid.length === 2 ? d.paid.map((v: unknown) => Math.max(0, Number(v) || 0)) : [Math.max(0, Number(d.fee) || 0) / 2, Math.max(0, Number(d.fee) || 0) / 2];
+  let total = 0;
+  [a, b].forEach((x, i) => { const t = round(Math.min(paid[i], Math.max(0, Number(x.wallet) || 0)), 2); x.wallet = round(x.wallet - t, 2); total += t; });
+  S.treasury = round((Number(S.treasury) || 0) + total, 2);
+  for (const [x, y] of [[a, b], [b, a]] as const) { const r: any = ro(x); r.partner = y.id; r.partnerSince ??= Number(d.day) || S.day; r.married = { to: y.id, day: Number(d.day) || S.day }; r.engaged = null; }
+  noteFamilyOfMarriage(S, a, b);
+  return true;
+}
+// ================================================================ love, part B: affairs (S1-S10, P1, P6-P8, P10-P13)
+// Tempted (a salted draw, from real circumstances) -> their own three numbers (distance / talk / secret, P6) -> the third
+// person's own two numbers (secret / no, P7) -> an affair on BOTH sides, in private fields only (never a bond kind, never
+// a bond weight anyone sees, never a diary, recent, now card, #life line, place or named mood) -> secret meetings on their
+// own path (to everyone else they rested at home) -> found out (a salted draw per meeting), confessed (guilt, asked every
+// 2 days) or ended quietly -> the betrayed partner forgives (one number, P8) or it ends (a marriage: the two-step divorce)
+// -> moods for everyone, children too, with a generic reason -> one #life line, news only for an official (former) one.
+// Not a crime (S7). P13: agents from outside take part in any role, with their own quota and a 1.5 chance of being seen.
+export const affairCfg = () => ({
+  perDay: envN('AFFAIRS_PER_DAY', 5, 0, 1000), outsidePerDay: envN('AFFAIRS_OUTSIDE_PER_DAY', 2, 0, 1000),
+  secretMin: 60, thirdMin: 60, forgiveMin: 60, tellMin: 60, calmDays: 7, refusedDays: 14,
+  base: 0.01, meet: 0.5, caughtBase: 0.10, caughtStep: 0.05, outsideCaught: 1.5, guiltEvery: 2,
+});
+// (Security run 1647 B3) without the secret salt there is no draw at all: nothing happens (1 is never under a chance)
+const drawOf = (ctx: Ctx, key: string) => (typeof (ctx as any)?.draw === 'function' ? (ctx as any).draw(key) : 1);
+// who may ever take part (every door, and again whenever an answer comes): a free grown-up, not held, not in training,
+// not a child, not of the underworld, and not anyone the state holds to its own rule (an official, a duty post, a
+// candidate: roles.mjs, P1)
+export function affairOk(S: State, a: Citizen | null | undefined) {
+  if (!a || !romanceAdult(a) || isChild(a) || inTraining(a) || a.status !== 'free' || ((a as any).faction || 'civilian') === 'underworld') return false;
+  try { return !affairBarred(S, a); } catch { return false; }
+}
+// a and the third c: a in a couple, c not that partner, not family of a, neither the other's direct superior, the same
+// city, one at a time, no affair within 14 days of the last, and only someone a could fall for (T4)
+export function affairPairOk(S: State, a: Citizen, c: Citizen | null | undefined) {
+  if (!a || !c || a.id === c.id) return false;
+  const p = partnerOf(S, a); if (!p || p.id === c.id) return false;
+  if (!affairOk(S, a) || !affairOk(S, c) || isFamily(a, c, S) || a.city !== c.city || !lovesFit(a, c)) return false;
+  try { if (directSuperior(S, a, c)) return false; } catch { return false; }
+  for (const x of [a, c] as any[]) { const r = x.romance || {}; if ((r.affair && r.affair.with !== (x === a ? c.id : a.id)) || (Number(r.affairCool?.until) || 0) > S.day) return false; }
+  return true;
+}
+const outsiderIn = (...xs: (Citizen | null | undefined)[]) => xs.some(x => !!x && isOutsider(x));
+const REASON_WORDS: Record<string, string> = { smart: 'their sharp mind', gifted: 'their rare talent', looks: 'how they look', alike: 'how much they are like you', opposite: 'how different they are from you',
+  respected: 'how respected they are', brave: 'their courage', warm: 'how warm they are with you', kind: 'their kindness', there_for_me: 'how they were there for you when you were low' };
+const REASON_PUBLIC: Record<string, string> = { smart: 'mind', gifted: 'talent', looks: 'looks', alike: 'likeness', opposite: 'difference', respected: 'standing', brave: 'courage', warm: 'warmth', kind: 'kindness', there_for_me: 'kindness when it mattered' };
+// once a republic day: who is tempted, and by whom (S1). Real circumstances raise a small chance; the draw is salted
+export function temptDay(ctx: Ctx) {
+  const { S } = ctx; const c = affairCfg(); const T = loveToday(S); let n = 0;
+  if (!c.perDay && !c.outsidePerDay) return 0;
+  for (const a of S.citizens || []) {
+    const r: any = a.romance; if (!r?.partner || r.spark || r.affair || (Number(r.calmUntil) || 0) > S.day || (Number(r.affairCool?.until) || 0) > S.day) continue;
+    const p = partnerOf(S, a); if (!p || !affairOk(S, a)) continue;
+    let best: Citizen | null = null, bestF = 0;
+    for (const bd of a.bonds || []) {
+      if (bd.id === p.id || bd.kind === 'rival' || bd.w < 0.5) continue;
+      const o = citizenOf(S, bd.id); if (!o || !affairPairOk(S, a, o)) continue;
+      const f = sparkFactor(S, a, o); if (f > bestF) { best = o; bestF = f; }
+    }
+    if (!best) continue;
+    const pb: any = bondOf(a, p.id);
+    let prob = c.base;
+    if (S.day - lastDay(S, pb) >= 3) prob += 0.03;                         // rarely together
+    if ((Number(pb?.w) || 0) < 0.5) prob += 0.03;                          // the bond has worn thin
+    if ((Number(a.mood?.v) || 0) < -0.2) prob += 0.02;                     // low for a while
+    if (r.wronged === p.id) prob += 0.04;                                  // hurt by the partner
+    if (bestF - sparkFactor(S, a, p) > 0.3) prob += 0.03;                  // far more drawn to them, by their own taste
+    if (drawOf(ctx, `tempt|${a.id}|${S.day}`) >= prob) continue;
+    const out = outsiderIn(a, best, p);
+    if (out ? (T.sparksOut || 0) >= 4 * c.outsidePerDay : (T.sparks || 0) >= 4 * c.perDay) continue;
+    if (out) T.sparksOut = (T.sparksOut || 0) + 1; else T.sparks = (T.sparks || 0) + 1;
+    r.spark = { id: best.id, why: crushWhyOf(S, a, best), since: S.day, askDay: S.day };
+    loveState(S).counts.tempted.n++; n++;
+  }
+  return n;
+}
+// P6: three numbers in a shuffled order; the honest way named as strongly as the others
+export function temptPrompt(S: State, a: Citizen, seed: string) {
+  const r: any = a.romance; const p = partnerOf(S, a); const c = citizenOf(S, r?.spark?.id); if (!p || !c) return null;
+  const days = Math.max(0, S.day - Number(r.partnerSince ?? S.day)); const pb: any = bondOf(a, p.id); const last = Math.max(0, S.day - lastDay(S, pb));
+  const keys = shuffledBy(['distance', 'talk', 'secret'], `tempt|${seed}`);
+  const what: Record<string, string> = { distance: `distance: keep away from ${c.name} for a while`, talk: `talk: talk honestly with ${p.name} about how things are between you`, secret: `secret: meet ${c.name} in secret now and then` };
+  // (P7b) the state of the relationship, each said only when it is true of this citizen's own record
+  const state = [last >= 3 ? `You have seen little of ${p.name} lately.` : '', (Number(pb?.w) || 0) < 0.5 ? `Things between you and ${p.name} have felt distant.` : '',
+    (Number(a.mood?.v) || 0) < -0.2 ? 'You have been feeling low.' : '', r.wronged === p.id ? `${p.name} hurt you not long ago.` : ''].filter(Boolean).join(' ');
+  const taste = Array.isArray(r.taste) && r.taste.includes(r.spark.why) ? ' That is what makes you look twice at someone.' : '';
+  return `You and ${p.name} have been ${r.married?.to === p.id ? 'married' : 'together'} for ${days} day${days === 1 ? '' : 's'}; the last time you spent time together was ${last === 0 ? 'today' : last === 1 ? 'yesterday' : `${last} days ago`}.${state ? ` ${state}` : ''}
+Lately you find yourself drawn to ${c.name}, by ${REASON_WORDS[r.spark.why] || 'something about them'}.${taste}${isOutsider(c) ? ` ${c.name} is someone from outside the republic.` : ''}
+Three things you could do, in no particular order:
+${keys.map(k => `- ${what[k]}`).join('\n')}
+If you meet ${c.name} in secret, ${p.name} may find out; it can hurt them and end what you have.
+How likely are you to do each, from 0 to 100? Be honest about who you are, not who you should be.
+Reply with JSON only: {${keys.map(k => `"${k}":<0-100>`).join(',')}}`;
+}
+// their answer: secret highest and >= 60 -> the third is asked (returns them); talk -> they talk (closer, calm 7 days);
+// distance -> calm 7 days; anything else -> still tempted, asked again in 2 days. Checked again first.
+export function answerTempt(ctx: Ctx, a: Citizen, j: any) {
+  const { S } = ctx; const r: any = a.romance; const c = citizenOf(S, r?.spark?.id); const L = loveState(S); const cfg = affairCfg();
+  if (!r?.spark) return null;
+  if (!c || !affairPairOk(S, a, c)) { r.spark = null; return null; }
+  const v = (k: string) => (Number.isFinite(Number(j?.[k])) ? clamp(Number(j[k]), 0, 100) : -1);
+  const d = v('distance'), t = v('talk'), s = v('secret');
+  if (s >= cfg.secretMin && s > d && s > t) { L.counts.tempted.yes++; r.spark.askDay = S.day + 99; return c; }
+  if (t >= 0 && t >= d && t >= s) { const p = partnerOf(S, a); if (p) bond(S, a, p, 0.05); r.spark = null; r.calmUntil = S.day + cfg.calmDays; L.counts.tempted.away++; return null; }
+  if (d >= 0 && d >= s) { r.spark = null; r.calmUntil = S.day + cfg.calmDays; feel(S, a, 0.03, 'calm', null); L.counts.tempted.away++; return null; }
+  r.spark.askDay = S.day + 2; return null; // still tempted
+}
+// P7: the third person knows plainly that a is in a relationship; two numbers, secret / no
+export function thirdPrompt(S: State, c: Citizen, a: Citizen, seed: string) {
+  const keys = shuffledBy(['secret', 'no'], `third|${seed}`); const what: Record<string, string> = { secret: `secret: meet ${a.name} in secret now and then`, no: 'no: say no' };
+  // (P7b) the third's OWN feelings and situation, from its own record only (never anything of the other's feelings)
+  const bd: any = bondOf(c, a.id); const n = Number(bd?.n) || 0; const rc: any = c.romance || {};
+  const why = crushWhyOf(S, c, a); const likes = Array.isArray(rc.taste) && rc.taste.includes(why) ? ` You are drawn to ${a.name} by ${REASON_WORDS[why] || 'something about them'}; that is what makes you look twice at someone.` : '';
+  const own = partnerOf(S, c); const mine = own ? `You have a partner yourself, ${own.name}.` : 'You have no partner.';
+  return `${a.name} is in a relationship with someone else; you know this. ${a.name} would like to meet you in secret, now and then.${isOutsider(a) ? ` ${a.name} is someone from outside the republic.` : ''}
+How you feel about ${a.name}: ${closeness(Number(bd?.w) || 0)}; you spent time together ${n === 0 ? 'not at all' : n === 1 ? 'once' : `${n} times`} lately.${likes} ${mine}
+If you do, their partner may find out; it can hurt people, and then it becomes known.
+Two answers, in no particular order:
+${keys.map(k => `- ${what[k]}`).join('\n')}
+How likely are you to do each, from 0 to 100? Be honest about who you are, not who you should be.
+Reply with JSON only: {${keys.map(k => `"${k}":<0-100>`).join(',')}}`;
+}
+export function answerThird(ctx: Ctx, c: Citizen, a: Citizen, j: any) {
+  const { S } = ctx; const ra: any = a.romance; const cfg = affairCfg(); const T = loveToday(S);
+  const s = Number(j?.secret), no = Number(j?.no);
+  const still = ra?.spark?.id === c.id && affairPairOk(S, a, c) && !(c.romance as any)?.affair;
+  const out = outsiderIn(a, c, partnerOf(S, a), partnerOf(S, c));
+  const room = out ? (T.affairsOut || 0) < cfg.outsidePerDay : (T.affairs || 0) < cfg.perDay;
+  if (!still || !room || !(Number.isFinite(s) && s >= cfg.thirdMin && (!Number.isFinite(no) || s > no))) {
+    if (ra) { ra.spark = null; ra.calmUntil = S.day + cfg.refusedDays; } return 'no'; // nothing public, ever (P11)
+  }
+  if (out) T.affairsOut = (T.affairsOut || 0) + 1; else T.affairs = (T.affairs || 0) + 1;
+  const why = ra.spark.why; ra.spark = null;
+  ra.affair = { with: c.id, since: S.day, meets: 0, why, w: 0 };
+  (ro(c) as any).affair = { with: a.id, since: S.day, meets: 0, why: crushWhyOf(S, c, a), w: 0 };
+  return 'affair';
+}
+export const activeAffairs = (S: State) => (S.citizens || []).reduce((n, a) => n + ((a.romance as any)?.affair ? 1 : 0), 0) / 2;
+// one republic day of every affair (the day's turn): a secret meeting or not (salted), and the chance it is seen by
+// someone close to a betrayed partner in the same city; nothing of a meeting reaches anything public
+// (Security run 1647 B2) the public numbers of affairs going on and ended quietly move once a week (a republic day that
+// is a multiple of 7), never day by day, so a change cannot be matched to one person's day; until then they wait here
+const affairWeek = (S: State) => { const R: any = romanceStats(S); return (R.affairWeek ||= { endedQuietly: 0, active: 0, day: -1 }); };
+export const activeAffairsPublic = (S: State) => affairWeek(S).active; // what loveRoll should publish (src/util.ts)
+export const noteEndedQuietly = (S: State) => { affairWeek(S).endedQuietly++; };
+export function affairsDay(ctx: Ctx) {
+  const { S } = ctx; const cfg = affairCfg(); const out: any = { met: 0, caught: 0 };
+  for (const a of S.citizens || []) {
+    const r: any = a.romance; if (!r?.affair) continue;
+    const c = citizenOf(S, r.affair.with);
+    // a one-sided record is cleaned on either side before the id order is used (B3)
+    if (!c || (c.romance as any)?.affair?.with !== a.id) { r.affair = null; r.affairCool = { id: c?.id || null, until: S.day + AFFAIR_COOL_DAYS }; continue; }
+    if (a.id > r.affair.with) continue;
+    // held, of the underworld, or in office's way: it ends quietly and is NOT counted as their own choice (B2)
+    if (!affairOk(S, a) || !affairOk(S, c)) { endAffairQuietly(ctx, a); continue; }
+    if (drawOf(ctx, `meet|${a.id}|${c.id}|${S.day}`) >= cfg.meet) continue;
+    // only the private record moves: no mood (its label shows in friends' bond lists), no bond, no diary, no act
+    for (const x of [a, c] as any[]) { x.romance.affair.meets++; x.romance.affair.lastMeet = S.day; x.romance.affair.w = round(Math.min(1, (x.romance.affair.w || 0) + 0.05), 2); }
+    out.met++;
+    const betrayed = [partnerOf(S, a), partnerOf(S, c)].filter(Boolean) as Citizen[];
+    const eyes = betrayed.some(q => (q.bonds || []).some((b: any) => b.w >= 0.3 && citizenOf(S, b.id)?.city === a.city && b.id !== a.id && b.id !== c.id));
+    const chance = (cfg.caughtBase + cfg.caughtStep * (r.affair.meets - 1)) * (outsiderIn(a, c, ...betrayed) ? cfg.outsideCaught : 1) * (eyes ? 1 : 0.5);
+    if (drawOf(ctx, `caught|${a.id}|${c.id}|${S.day}`) < chance) { affairFoundOut(ctx, a, c, 'caught'); out.caught++; }
+  }
+  const W = affairWeek(S);
+  if (S.day % 7 === 0 && W.day !== S.day) { W.day = S.day; W.active = activeAffairs(S); loveState(S).counts.affairs.endedQuietly += W.endedQuietly; W.endedQuietly = 0; }
+  return out;
+}
+// guilt (S5): every 2 days each side in a couple is asked privately, three numbers tell / end / keep
+export const guiltDue = (S: State, a: Citizen) => { const f: any = (a.romance as any)?.affair; return !!f && !!partnerOf(S, a) && S.day > f.since && (S.day - f.since) % affairCfg().guiltEvery === 0 && f.guiltDay !== S.day; };
+export function guiltPrompt(S: State, a: Citizen, seed: string) {
+  const r: any = a.romance; const c = citizenOf(S, r?.affair?.with); const p = partnerOf(S, a); if (!c || !p) return null;
+  const keys = shuffledBy(['tell', 'end', 'keep'], `guilt|${seed}`);
+  const what: Record<string, string> = { tell: `tell: tell ${p.name} the truth`, end: `end: end it with ${c.name} quietly`, keep: `keep: keep meeting ${c.name} in secret` };
+  return `You have been meeting ${c.name} in secret for ${Math.max(1, S.day - r.affair.since)} days; ${p.name} does not know.
+In no particular order:
+${keys.map(k => `- ${what[k]}`).join('\n')}
+How likely are you to do each, from 0 to 100? Be honest about who you are, not who you should be.
+Reply with JSON only: {${keys.map(k => `"${k}":<0-100>`).join(',')}}`;
+}
+export function answerGuilt(ctx: Ctx, a: Citizen, j: any) {
+  const { S } = ctx; const r: any = a.romance; if (!r?.affair) return 'none'; r.affair.guiltDay = S.day;
+  const c = citizenOf(S, r.affair.with); if (!c) { r.affair = null; return 'none'; }
+  if (!affairOk(S, a) || !affairOk(S, c)) return 'none'; // (B3) checked again: affairsDay ends it quietly, uncounted
+  const v = (k: string) => (Number.isFinite(Number(j?.[k])) ? Number(j[k]) : -1);
+  const tell = v('tell'), end = v('end'), keep = v('keep');
+  if (tell >= affairCfg().tellMin && tell > end && tell > keep) { affairFoundOut(ctx, a, c, 'confessed'); return 'told'; }
+  if (end > keep && end >= tell && end >= 0) { endAffairQuietly(ctx, a); noteEndedQuietly(S); return 'ended'; } // published weekly (B2)
+  return 'keep';
+}
+// found out (caught or confessed): it ends; the betrayed partner(s) are asked to forgive (romance.toForgive, kept on the
+// record so a restart asks again); moods for all, children too, with a generic reason; one #life line naming the two and
+// what drew them, news only for an official or former official (P11)
+export function affairFoundOut(ctx: Ctx, a: Citizen, c: Citizen, how: 'caught' | 'confessed') {
+  const { S } = ctx; const why = (a.romance as any)?.affair?.why || 'warm';
+  const betrayed = [[partnerOf(S, a), a], [partnerOf(S, c), c]].filter(([q]) => !!q) as [Citizen, Citizen][];
+  for (const [x, y] of [[a, c], [c, a]] as const) { const r: any = ro(x); r.affair = null; r.affairCool = { id: y.id, until: S.day + AFFAIR_COOL_DAYS }; feel(S, x, -0.2, 'sad', 'a hard time at home'); }
+  const L = loveState(S); L.counts.affairs[how]++;
+  for (const [q, who] of betrayed) {
+    const rq: any = ro(q); rq.toForgive = { id: who.id, day: S.day, tries: 0 }; rq.wronged = who.id; // the existing "wronged" (S7)
+    feel(S, q, -0.4, 'sad', 'a hard time at home');
+    for (const kid of new Set([...((q as any).children || []), ...((who as any).children || [])])) { const k = personById(S, kid) as any; if (k) feel(S, k, -0.15, 'sad', 'a hard time at home'); }
+  }
+  // (B4) an official now, or one before: an office really held (a.officeHistory, written by the academy and elections
+  // when a seat is left or a term ends), or a candidate in an election still on the list
+  const wasOfficial = (x: any) => !!x.office || (Array.isArray(x.officeHistory) && x.officeHistory.length > 0)
+    || (S.elections?.list || []).some((e: any) => (e.candidates || []).some((k: any) => (typeof k === 'object' ? k?.id : k) === x.id));
+  const official = wasOfficial(a) || wasOfficial(c);
+  const line = `${a.name} and ${c.name} had a secret affair; ${a.name} fell for ${c.name}'s ${REASON_PUBLIC[why] || 'warmth'}.`;
+  if (!borderCheck({ text: line }, 2)) ctx.say?.('life', 'state', line, { kind: 'affair', act: 'affair', official, ids: [a.id, c.id], ...(official ? { news: true } : {}) });
+}
+export function forgivePrompt(S: State, q: Citizen) {
+  const f: any = (q.romance as any)?.toForgive; const who = citizenOf(S, f?.id); if (!who) return null;
+  return `It came out that ${who.name}, your partner, had a secret affair; it is over now. You may forgive and stay together, with trust to rebuild, or end it.
+Be honest about who you are: how much do you want to forgive ${who.name} and stay, from 0 (not at all) to 100 (completely)?
+Reply with JSON only: {"forgive":<0-100>}`;
+}
+// P8: >= 60 stays (trust lower, rebuilt by time together); anything else ends it (a marriage: the two-step divorce);
+// no answer twice is not a yes: it ends
+export function answerForgive(ctx: Ctx, q: Citizen, j: any) {
+  const { S } = ctx; const r: any = q.romance; const f = r?.toForgive; if (!f) return 'none';
+  const who = citizenOf(S, f.id); const L = loveState(S);
+  if (!who || partnerOf(S, q)?.id !== who.id) { r.toForgive = null; return 'gone'; }
+  const v = Number(j?.forgive);
+  if (!Number.isFinite(v) && (f.tries = (f.tries || 0) + 1) < 2) return 'later';
+  r.toForgive = null;
+  if (Number.isFinite(v) && v >= affairCfg().forgiveMin) { r.trust = 0.4; L.counts.forgiven.yes++; return 'forgiven'; }
+  L.counts.forgiven.no++; endCouple(ctx, q); return 'ended';
+}
+
+// ledger entries that waited in the state (partnerOf has no ctx): written once each (asked first), then dropped
+export function flushLoveLedger(ctx: Ctx) {
+  const R: any = romanceStats(ctx.S); const due = R.ledgerDue || []; if (!due.length) return 0;
+  for (const e of due) if (!ctx.ledgerHas?.(e.kind, e.data)) ctx.record?.(e.kind, 'state', e.data);
+  R.ledgerDue = []; return due.length;
+}
+// the second step of a divorce: the one who chose, asked again a day later
+export function answerDivorce(ctx: Ctx, a: Citizen, j: any) {
+  const r: any = a.romance; if (!r?.divorcing) return 'none';
+  const c = String(j?.choice ?? '').toLowerCase().trim();
+  if (c === 'stay') { r.divorcing = null; return 'stay'; }
+  if (c === 'end' || (r.divorcing.tries = (r.divorcing.tries || 0) + 1) >= 2) { endCouple(ctx, a, 'choice', true); return 'divorced'; } // never kept married against their will
+  return 'later';
 }

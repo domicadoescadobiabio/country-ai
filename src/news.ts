@@ -21,12 +21,14 @@ const KEEP = 50, QUEUE_MAX = 30, IN_FLIGHT = 2, SEEN_MAX = 500, BACKLOG_MS = 6 *
 const NEWS_KINDS: Record<string, string[]> = {
   parliament: ['law', 'vote', 'veto', 'oath', 'aspiration'], palace: ['veto', 'order'], court: ['law', 'oath'], police: ['arrest', 'release', 'cold', 'report'],
   election: ['vote', 'law', 'term', 'pass', 'fail'], academy: ['pass', 'review'], cityhall: ['oath', 'veto', 'order', 'aspiration'], border: ['raid', 'admitted'],
-  streets: ['law', 'payday', 'departure'], life: ['job', 'night', 'couple', 'birth'],
+  streets: ['law', 'payday', 'departure'], life: ['job', 'night', 'couple', 'birth', 'marriage', 'affair'],
 };
 // (21 Dec) a new couple is news only when one of the two is a public official ({ official: true } from src/feelings.ts);
 // a couple of private citizens never is. (bayi-ai, 29 Dec) a child's birth is news only the first time ever in the
 // republic ({ first: true } from src/daily.ts birthChild); every later birth is a #life line only
-const privateNews = (ch: string, m: any) => ch === 'life' && ((m.kind === 'couple' && m.official !== true) || (m.kind === 'birth' && m.first !== true));
+// (nikah-selingkuh N2) a wedding is news at most once a republic day ({ news: true } from src/feelings.ts wedding; the first
+// ever is breaking); engagements and divorces are #life lines only
+const privateNews = (ch: string, m: any) => ch === 'life' && ((m.kind === 'couple' && m.official !== true) || (m.kind === 'birth' && m.first !== true) || (m.kind === 'marriage' && m.news !== true) || (m.kind === 'affair' && m.news !== true)); // an affair found out: news only for an official (S6)
 // ---------------------------------------------------------------- breaking news (owner, 16 Nov: the TV window)
 // An item is `breaking: true` only for a big event of the whole republic, decided by the code from the event's channel
 // and kind (never from a model's words):

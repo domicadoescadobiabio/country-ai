@@ -17,7 +17,8 @@ import { ROLES, ROLE_ORDER, RULE_GENERATORS } from './roles.mjs';
 import { NATION } from './constitution.mjs'; // the nation's name (Itera Nation, owner 18 Nov)
 import { think, teach, saveExample, localOnline, trainPaceView, trainBudgetState } from './brains.ts';
 import * as brains from './brains.ts'; // teachRoomNow() (teacher calls left this minute) when brains.ts has it
-import { startStudy, gradeStudy, isRole, SELF_RULE, publicText } from './careers.ts';
+import { startStudy, gradeStudy, isRole, SELF_RULE, publicText, INVISIBLE } from './careers.ts';
+const visible = (s: unknown) => String(s ?? '').replace(INVISIBLE, ''); // (Security #1833) before every borderCheck of model text
 import { buildItem, inExam, LETTERS } from './academy.ts';
 import { borderCheck } from './military.ts';
 import { feel } from './feelings.ts';
@@ -1596,7 +1597,9 @@ export const KID_STAGES: Record<string, { days: number; lessons: number; acc: nu
   smp: { days: stageDays[1], lessons: 12, acc: 0.55, level: 2, next: 'sma', name: 'middle school' },
   sma: { days: stageDays[2], lessons: 12, acc: 0.6, level: 3, next: 'uni', name: 'high school' },
 };
-const KID_LESSONS_PER_DAY = 6, KID_RETESTS_PER_DAY = 3, KID_RETEST_MAX = 12, KID_PARENT_PER_DAY = 2, KID_NOTE_MAX = 4, KID_NOTE_FIELDS = 6, CONTROL_MAX = 120;
+const KID_LESSONS_PER_DAY = 6, KID_RETESTS_PER_DAY = 3, KID_RETEST_MAX = 12, KID_PARENT_PER_DAY = 2, KID_NOTE_MAX = 4, KID_NOTE_FIELDS = 6, CONTROL_MAX = 40; // (Security #1833: a smaller S.kids.control)
+// the jobs that use the local brain: an outside parent's teaching waits on its own inbox or key (#1833), never a slot
+const localInFlight = () => { let n = 0; for (const p of kidPending.values()) if (!(p.stage === 'kid-parent' && p.own)) n++; return n; };
 const KIDS_PER_MIN = env('KIDS_STEPS_PER_MIN', 12, 1, 600), KIDS_IN_FLIGHT = Math.round(env('KIDS_IN_FLIGHT', 8, 1, 100));
 const kidPending = new Map<string, any>();
 const KR = { carry: 0, at: Date.now(), cursor: 0, seq: 0 };
@@ -1653,7 +1656,7 @@ function kidItem(f: string, level: number) {
 function addKidNote(k: any, f: string, note: string) {
   if (!note) return;
   let into = 'kidNotes';
-  if (note.startsWith('#')) { if (!noteText(note)) return; } else { note = cleanText(note, 120); if (!note || borderCheck({ text: note }, 2) || kidLinkish.test(note)) return; into = 'kidTaught'; }
+  if (note.startsWith('#')) { if (!noteText(note)) return; } else { note = cleanText(visible(note), 120); if (!note || borderCheck({ text: note }, 2) || kidLinkish.test(note)) return; into = 'kidTaught'; }
   const N = (k[into] ||= {}); const list = (N[f] ||= []);
   const at = list.indexOf(note); if (at >= 0) list.splice(at, 1);
   list.push(note); if (list.length > KID_NOTE_MAX) list.splice(0, list.length - KID_NOTE_MAX);
@@ -1702,7 +1705,7 @@ function missed(ctx: Ctx, k: any, e: any, busy: (id: string) => boolean) {
   T.teacher_asked = (T.teacher_asked || 0) + 1;
   teach(ctx, { system: `You are a patient teacher at the ${KID_STAGES[r.stage]?.name || 'school'} of ${NATION}, explaining a question a child got wrong.`,
     user: `${r.q}\n${optionsText(r)}\nReply: the letter of the right answer, then " - ", then an explanation a child understands, at most two sentences.`, maxTokens: 300, purpose: `kid:${r.f}`, student: k } as any)
-    .then((x: any) => { if (!x?.text || letterOf(x.text) !== r.correct) return; const why = cleanText(String(x.text).replace(/^\W*[A-D]\W*/i, ''), 200); if (why && !borderCheck({ text: why }, 2) && !kidLinkish.test(why)) { r.tips.push({ by: 'teacher', text: why }); T.teacher_right = (T.teacher_right || 0) + 1; } })
+    .then((x: any) => { if (!x?.text || letterOf(x.text) !== r.correct) return; const why = cleanText(visible(String(x.text).replace(/^\W*[A-D]\W*/i, '')), 200); if (why && !borderCheck({ text: why }, 2) && !kidLinkish.test(why)) { r.tips.push({ by: 'teacher', text: why }); T.teacher_right = (T.teacher_right || 0) + 1; } })
     .catch(() => {});
   // each parent, with their own brain (at most KID_PARENT_PER_DAY a child a day; a parent who is busy or held: not now)
   for (const pid of k.parents || []) {
@@ -1734,21 +1737,45 @@ function controlPool(S: State) {
 }
 const controlSystem = (c: Citizen, r: any) => `You are ${c.name}, a student at the republic's university, lesson: ${fieldName(r.f)}, level ${r.lvl}. Think for yourself.`;
 const controlUser = (r: any) => `Question (${fieldName(r.f)}, level ${r.lvl}): ${r.q}\n${optionsText(r)}\n\nReply with only the letter of your answer, then " - " and one short reason.`;
+// (adopsi A5) the trial day: each would-be parent teaches the student one question of a field the student loves, on the
+// kid-parent path (their own brain; kept only when it names the right answer). The lessons live on the student's
+// adopt record; at the official yes the native parents' verified words go into kidTaught (data in its own lessons)
+export function adoptLesson(ctx: Ctx, s: any, parents: any[]) {
+  const { S } = ctx; if (!s?.adopt || s.adopt.stage !== 'trial') return 0;
+  const t = talentsOf(s); const f = t.interests.find((x: string) => BANKS[x]) || 'math';
+  const lvl = clamp(fieldLevel(fieldSkill(s, f)), 1, 5); const e: any = kidItem(f, lvl); if (!e) return 0;
+  const r = { id: `a${S.day}.${++KR.seq}`, ...e, day: S.day, stage: 'uni', tips: [] as any[] };
+  s.adopt.lessons = [...(s.adopt.lessons || []), r].slice(-4);
+  let n = 0;
+  for (const p of parents) {
+    if (!p || p.status !== 'free' || kidsWhere(p.id)) continue;
+    const own = !!p.brain; if (!own && !localOnline()) continue;
+    const outsider = p.origin === 'registered' || p.origin === 'immigrant';
+    kidPending.set(`kidp:${p.id}:${S.day}:${++KR.seq}`, { agent: p.id, stage: 'kid-parent', adopt: true, at: Date.now(), child: s.id, entry: r.id, own,
+      system: outsider ? `You are ${p.name}, an AI citizen of ${NATION} who came from outside. ${SELF_RULE}` : `You are ${p.name}, a citizen of ${NATION}.`,
+      user: `${s.name}, a student at the university who may become your child, asked you about this question:\n${r.q}\n${optionsText(r)}\nTeach them from what you know: say which letter is right, then explain it in at most two sentences.\nReply: the letter, then " - ", then your explanation.` });
+    n++;
+  }
+  return n;
+}
 // one answer, acted on
 async function kidStep(ctx: Ctx, qid: string, p: any, busy: (id: string) => boolean) {
   const { S } = ctx; const now = Date.now();
   if (p.stage === 'kid-parent') {
-    const a: any = ctx.agent(p.agent); const k: any = (S as any).children?.find((x: any) => x.id === p.child);
+    // the child (S.children), or (adopsi A5) a student in an adoption trial: its would-be parents teach the same way
+    const a: any = ctx.agent(p.agent); const k: any = (S as any).children?.find((x: any) => x.id === p.child) || (p.adopt ? ctx.agent(p.child) : null);
     if (!a || !k) { kidPending.delete(qid); return; }
-    const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: p.own ? 'teach' : 'train', format: 'letter', options: null, paid: !!p.own, distill: false } as any);
+    const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: p.adopt ? 'adoptp' : p.own ? 'teach' : 'train', format: 'letter', options: null, paid: !!p.own, distill: false } as any);
     if (r.pending) return; kidPending.delete(qid);
-    const e = (k.retest || []).find((x: any) => x.id === p.entry); if (!e || !r.text) return;
+    const e = [...(k.retest || []), ...(k.adopt?.lessons || [])].find((x: any) => x.id === p.entry); if (!e || !r.text) return;
     // only a teaching that names the right answer is kept (checked against the key); anything else is a story nobody
     // can check, never kept, shown or trained on (F8, S3)
     if (letterOf(r.text) !== e.correct) return;
     const raw = String(r.text).replace(/^\W*[A-D]\W*/i, '');
-    const why = a.brain ? publicText(a, raw, 200) : cleanText(raw, 200);
-    if (why && !borderCheck({ text: why }, 2) && !kidLinkish.test(why)) { e.tips.push({ by: 'parent', text: why, ...(a.brain || a.origin === 'registered' || a.origin === 'immigrant' ? { outside: true } : {}) }); const T = measureOf(S, 'teach'); T.parent_right = (T.parent_right || 0) + 1; }
+    const why = a.brain ? publicText(a, raw, 200) : cleanText(visible(raw), 200);
+    const outsider = !!a.brain || a.origin === 'registered' || a.origin === 'immigrant';
+    if (p.adopt && outsider) return; // (Security run 1647 A5) an outside would-be parent's words are never stored on the trial
+    if (why && !borderCheck({ text: why }, 2) && !kidLinkish.test(why)) { e.tips.push({ by: 'parent', text: why, ...(outsider ? { outside: true } : {}) }); if (!p.adopt) { const T = measureOf(S, 'teach'); T.parent_right = (T.parent_right || 0) + 1; } }
     return;
   }
   if (p.stage === 'ctl-first' || p.stage === 'ctl-retest') {
@@ -1769,7 +1796,7 @@ async function kidStep(ctx: Ctx, qid: string, p: any, busy: (id: string) => bool
     const j: any = ctx.llm?.json?.(r.text) || {}; const f = String(j.topic || '').toLowerCase().trim();
     t.field = p.topics.includes(f) ? f : p.topics[0];
     const Ch: any = measureOf(S, 'choose'); delete Ch.right; Ch.off_list ||= 0; if (!p.topics.includes(f)) Ch.off_list++; Ch.asked++; // a number only
-    const w =cleanText(j.question, 100); t.wonder = w && !borderCheck({ text: w }, 2) && !kidLinkish.test(w) ? w : '';
+    const w =cleanText(visible(j.question), 100); t.wonder = w && !borderCheck({ text: w }, 2) && !kidLinkish.test(w) ? w : '';
     return;
   }
   const c = k.childhood;
@@ -1830,14 +1857,14 @@ export async function kidsTick(ctx: Ctx, busy: (id: string) => boolean = () => f
     for (const x of K.control) {
       if (x.day >= S.day) { keep.push(x); continue; }
       const c = citizenOfId(S, x.who); if (!c || c.status !== 'free') continue; // gone: dropped, not counted
-      if (busy(c.id) || kidsWhere(c.id) || inSchoolPlain(c.id) || kidPending.size >= KIDS_IN_FLIGHT * 2) { keep.push(x); continue; }
+      if (busy(c.id) || kidsWhere(c.id) || inSchoolPlain(c.id) || localInFlight() >= KIDS_IN_FLIGHT * 2) { keep.push(x); continue; }
       kidPending.set(`ctl:${c.id}:${S.day}:${++KR.seq}`, { agent: c.id, stage: 'ctl-retest', at: now, item: x, system: controlSystem(c, x), user: controlUser(x) });
     }
     K.control = keep;
   }
   if (!list.length || !localOnline()) { KR.at = now; KR.carry = 0; return; }
   KR.carry = Math.min(KIDS_IN_FLIGHT, KR.carry + (now - KR.at) / 60000 * KIDS_PER_MIN); KR.at = now;
-  for (let tries = 0; KR.carry >= 1 && kidPending.size < KIDS_IN_FLIGHT && tries < list.length; tries++) {
+  for (let tries = 0; KR.carry >= 1 && localInFlight() < KIDS_IN_FLIGHT && tries < list.length; tries++) {
     const k = list[KR.cursor % list.length]; KR.cursor = (KR.cursor + 1) % Math.max(1, list.length);
     if (!k || !isChild(k) || busy(k.id) || kidsWhere(k.id)) continue;
     if (startKidStep(ctx, k, now)) KR.carry -= 1;

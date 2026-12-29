@@ -296,7 +296,8 @@ export function gradeStudy(ctx: Ctx, a: Citizen, questionId: string, letter: str
     const learnt = opts.night ? `${cleanText(s.item.q, 90)} Right answer: ${cleanText(s.item.options[s.item.correct], 90)}` : s.item.lesson;
     a.lessons[s.roleId] = [...new Set([...(a.lessons[s.roleId] || []), learnt].filter(Boolean))].slice(-12);
   }
-  const why = wordCut(reason, REASON_MAX);
+  // (#1876) an outside agent's own words reach #academy only through publicText, as its street words do (act speak)
+  const why = outside(a) ? (publicText(a, wordCut(reason, REASON_MAX), REASON_MAX + 1) || '') : wordCut(reason, REASON_MAX);
   if (!opts.quiet) ctx.say('academy', a.id, `Studying for ${ROLES[s.roleId].title}: ${s.item.q}\n${idx >= 0 ? `${LETTERS[idx]}) ${s.item.options[idx]}` : '(no answer)'} ${right ? '[correct]' : '[wrong]'}${why ? ` "${why}"` : ''}`, { kind: 'answer', ok: right, roleId: s.roleId, study: true });
   return { ok: true, correct: right, right_answer: s.item.options[s.item.correct], lesson: right ? null : s.item.lesson, practice: p, eligibility: eligibility(ctx.S, a, s.roleId) };
 }
@@ -348,8 +349,11 @@ async function askOwn(ctx: Ctx, a: Citizen, qid: string, q: any) {
 }
 // (Security run 1506) every public text of an outside agent passes here: cleaned, its words (publicWordsProblem) and
 // the border rules (level 2: injection, fund grabs, phishing, links); the cleaned text, or null when it may not be shown
+// (Security #1833) invisible characters (zero-width, bidi controls, soft hyphen) are taken out first, so a word split by
+// them cannot slip past borderCheck and the word filter
+export const INVISIBLE = /[­᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]/g;
 export function publicText(a: Citizen | null | undefined, text: unknown, max = 280) {
-  const t = cleanText(text, max);
+  const t = cleanText(String(text ?? '').replace(INVISIBLE, ''), max);
   if (!t) return null;
   if (borderCheck({ text: t }, 2)) return null;
   if ((!a || outside(a)) && publicWordsProblem(t)) return null;

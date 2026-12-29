@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats,
   together, confessTarget, startConfession, answerConfession, expireConfession, leaveTarget, endCouple, partnerOf, romanceAdult, romanceDay, romanceView, romanceStats,
-  leaveAnswered, dueLeavers, leavePrompt, answerLeave, meetTarget, meetUp, ROMANCE } from './feelings.ts';
+  leaveAnswered, dueLeavers, leavePrompt, answerLeave, meetTarget, meetUp, ROMANCE, noteAct } from './feelings.ts';
 import { schoolTick, inSchool, nightView, schoolState, nightOf, schoolNow, giftedFields, isStudent, occupationOf, CHILDREN_SCHOOLS, setWorkplaceLookup, enrol, graduate, GRAD_DAYS, GRAD_LESSONS, GRAD_ACCURACY, inTraining } from './school.ts';
 import { topFields, talentsOf, fieldName, fieldSkill, growPopulation } from './population.mjs';
 import { canGuard, siteFor } from './command.ts';
@@ -122,12 +122,15 @@ function cityIssue(S: State, a: Citizen, n = cityNumbers(S, a)) {
   if (n.people && n.poor / n.people >= 0.2) return `${n.poor} short of money`;
   return '';
 }
-import { round, cleanText, cai, clamp, citizenById, childById, personById, isChild, isFamily, childIdFor, isChildId } from './util.ts';
+import { round, cleanText, cai, clamp, citizenById, childById, personById, isChild, isFamily, childIdFor, isChildId, noteFamily } from './util.ts';
 import { makeCitizen } from './citizens.mjs';
 import { inheritFrom, childName, CITIZEN_MODELS } from './population.mjs';
 import { publicText, SELF_RULE, canVoteOutside } from './careers.ts';
-import { isOutsider } from './feelings.ts';
-import { kidsTick, kidsWhere, KID_SCHOOL } from './school.ts';
+import { isOutsider, _whoQueue, whoPrompt, answerWho, marryBlock, proposePrompt, marryPrompt, divorcePrompt, proposalAnswered, answerProposal, wedding, restoreMarriage, answerDivorce, loveCfg,
+  temptDay, affairsDay, temptPrompt, answerTempt, thirdPrompt, answerThird, guiltDue, guiltPrompt, answerGuilt, forgivePrompt, answerForgive, affairOk, affairPairOk, affairCfg, everCrushed, flushLoveLedger } from './feelings.ts';
+import { loveState } from './util.ts';
+import { registrarFor } from './roles.mjs';
+import { kidsTick, kidsWhere, KID_SCHOOL, adoptLesson } from './school.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 const PER_MIN = clamp(Number(process.env.LIFE_PER_MIN) || 60, 1, 600);   // thoughts started per minute
@@ -650,7 +653,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
     if (city) {
       d.volunteers[a.city] = (d.volunteers[a.city] || 0) + 1;
       if (d.volunteers[a.city] >= VOLUNTEERS_PER_HEALTH) { d.volunteers[a.city] -= VOLUNTEERS_PER_HEALTH; city.health = Math.min(100, city.health + 1); }
-      line = `volunteered to repair ${cityName(a.city)}`;
+      line = `volunteered to repair ${cityName(a.city)}`; noteAct(S, a, 'volunteer'); // (T1 counters)
     } else { what = 'rest'; line = 'wanted to volunteer, but found nothing to do'; }
   } else if (what === 'talk' || what === 'gossip') {
     const text = cleanText(j.say, what === 'gossip' ? 140 : 200);
@@ -664,6 +667,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
       line = what === 'gossip' ? 'spread a rumour in the street' : 'spoke in the street';
       // talking is time with someone: the friend (or neighbour) they mean, and both feel a little better
       const t = talkTarget(S, a);
+      if (what === 'talk') noteAct(S, a, 'talk', t); // (T1 counters, before the chat lifts anyone's mood)
       feel(S, a, 0.06, 'happy', t ? `a chat with ${t.name}` : 'a chat in the street');
       if (t) { bond(S, a, t, 0.05); feel(S, t, 0.03, null, `${a.name} talked with me`); together(S, a, t); } // time together (romance, 21 Dec)
     } else { what = 'rest'; line = 'kept their thoughts to themselves'; }
@@ -673,6 +677,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
     const poor = preferredToHelp(S, a) || S.citizens.filter(x => x.city === a.city && x.id !== a.id && x.status === 'free').reduce((m, x) => (!m || x.wallet < m.wallet ? x : m), null);
     if (poor && a.wallet >= amt + 50 && poor.wallet < a.wallet) {
       a.wallet = round(a.wallet - amt, 2); poor.wallet = round(poor.wallet + amt, 2); line = `gave ${cai(amt)} to ${poor.name}, a neighbour in need`;
+      noteAct(S, a, 'help', poor); // (T1 counters, before the help lifts their mood)
       feel(S, a, 0.12, 'proud', `I helped ${poor.name}`);
       feel(S, poor, 0.15, 'loved', `${a.name} helped me with ${cai(amt)}`);
       bond(S, a, poor, 0.15); together(S, a, poor);
@@ -1115,7 +1120,7 @@ async function poll(ctx: Ctx) {
     }
     try { await thoughtOf(ctx, qid, p); } catch (e) {
       // one thought that fails is dropped alone; the others and the rest of the tick go on (the error is kept, short)
-      pending.delete(qid); H.dropped.error++; H.lastError = { ts: now, day: S.day, stage: p.stage, message: safeMsg(e) }; romanceLapse(ctx, qid, p);
+      pending.delete(qid); H.dropped.error++; H.lastError = PRIVATE_STAGES.has(p.stage) ? { ts: now, day: S.day, stage: 'life', message: '(private)' } : { ts: now, day: S.day, stage: p.stage, message: safeMsg(e) }; romanceLapse(ctx, qid, p); // (B3) a private question is never named
       try { const a1 = ctx.agent(p.agent); if (a1 && a1.momentOpen?.qid === qid) a1.momentOpen = null; } catch { /* the lookup itself failed */ }
     }
   }
@@ -1180,6 +1185,8 @@ async function leaveThought(ctx: Ctx, qid: string, p: any) {
 }
 const romanceLapse = (ctx: Ctx, qid: string, p: any) => {
   if (p?.stage === 'family') { famAsks.delete(p.couple); return; } // no answer is never a yes
+  // (B3) the third person never answered: the one tempted calms down, nothing else happens
+  if (p?.stage === 'third') { try { const t: any = ctx.agent(p.partner); if (t?.romance?.spark) { t.romance.spark = null; t.romance.calmUntil = ctx.S.day + affairCfg().calmDays; } } catch { /* gone */ } return; }
   if (p?.stage === 'leave') { const R = romanceStats(ctx.S); (R.leaveAsk ||= { asked: 0, stay: 0, end: 0, lapsed: 0 }).lapsed++; return; } // nothing changes
   if (p?.stage !== 'romance') return; try { const f = ctx.agent(p.from); if (f) expireConfession(ctx.S, f, qid); } catch { /* lookup failed */ } };
 // one waiting thought: asked again, and acted on once answered (pulled out of poll for its try/catch, 16 Dec)
@@ -1188,6 +1195,7 @@ async function thoughtOf(ctx: Ctx, qid: string, p: any) {
   if (p.stage === 'romance') return romanceThought(ctx, qid, p);
   if (p.stage === 'leave') return leaveThought(ctx, qid, p);
   if (p.stage === 'family') return familyThought(ctx, qid, p);
+  if (['who', 'propose', 'marry', 'divorce', 'tempt', 'third', 'guilt', 'forgive', 'adopt', 'adoptee', 'adopt2'].includes(p.stage)) return loveThought(ctx, qid, p);
   {
     const a = ctx.agent(p.agent);
     if (!a || a.status !== 'free') { pending.delete(qid); if (a && a.momentOpen?.qid === qid) a.momentOpen = null; return; }
@@ -1299,6 +1307,7 @@ export function familyBlock(ctx: Ctx, a: Citizen, b: Citizen, K = kidsState(ctx.
   const since = Math.max(Number(ra.partnerSince ?? S.day), Number(rb.partnerSince ?? S.day));
   if (S.day - since < c.coupleMinDays) return 'too soon';
   if (!asked && Math.max(Number(ra.familyNext) || 0, Number(rb.familyNext) || 0) > S.day) return 'pause';
+  if (ra.adoptTrial || rb.adoptTrial) return 'in a trial'; // (A4) not a birth while an adoption trial is running
   if (coupleKids(S, a, b).length >= KIDS_MAX_PER_COUPLE) return 'enough';
   for (const p of [a, b]) {
     if ((Number(p.wallet) || 0) < c.grant + KIDS_WALLET_SPARE) return 'wallet';
@@ -1311,8 +1320,12 @@ export function familyBlock(ctx: Ctx, a: Citizen, b: Citizen, K = kidsState(ctx.
   return null;
 }
 // one address, one child in 30 days (only asked for a couple with an outside parent, so the scan is rare)
+// (Security #1833) kept in the state too, beside the border's own address hashes (S.border, never published), so an
+// agent that leaves and registers again from the same address cannot start the 30 days over
+const childAddr = (S: State) => { const b: any = ((S as any).border ||= { open: true, banned: [] }); const m = (b.childAddr ||= {}); for (const [h, d] of Object.entries(m)) if (S.day - Number(d) >= KIDS_OUTSIDE_ADDR_DAYS) delete m[h]; return m; };
 function addressBusy(S: State, a: Citizen, b: Citizen) {
   const hs = [a, b].filter(isOutsider).map(p => (p as any).regIp).filter(Boolean); if (!hs.length) return false;
+  const m = childAddr(S); if (hs.some(h => Object.hasOwn(m, h))) return true;
   return (S.citizens || []).some(x => { const d = Number((x as any).romance?.lastChildDay); return hs.includes((x as any).regIp) && Number.isFinite(d) && S.day - d < KIDS_OUTSIDE_ADDR_DAYS; });
 }
 // the couples who may be asked today: one pass a day, drawn by a fixed hash (never who comes first); natives and
@@ -1353,6 +1366,364 @@ function familyWalk(ctx: Ctx) {
     kidsState(S).asked++; famQ.n++;
   }
 }
+// ---------------------------------------------------------------- love, part A (nikah-selingkuh, owner 29 Dec)
+// Three walks, each at a few questions a minute, asked of the citizen's OWN brain (the free local one; an agent from
+// outside: its inbox or its owner's key), kinds who / propose / marry / divorce (brains.ts PRIVATE_KINDS: hidden in the
+// queue, never distilled). Questions wait in memory only: after a restart nothing is lost but the question, which comes
+// again (engaged and divorcing live on the citizen's record). The wedding itself is in day() (weddingsDay).
+let LOVE_PER_MIN = 4; // LOVE_PER_MIN (env, read on each walk; tests that compress time raise it)
+const PRIVATE_STAGES = new Set(['who', 'propose', 'marry', 'divorce', 'tempt', 'third', 'guilt', 'forgive', 'adopt', 'adoptee', 'adopt2', 'family', 'romance', 'leave']);
+let loveQ = { day: -1, couples: [] as [string, string][], divorcing: [] as string[], secret: [] as [string, string][], minAt: 0, n: 0 }; let loveSeq = 0;
+export const _resetLove = () => { loveQ = { day: -1, couples: [], divorcing: [], secret: [], minAt: 0, n: 0 }; _whoQueue().clear(); _resetAdopt(); };
+export const _loveWalk = (ctx: Ctx) => loveWalk(ctx); // tests
+const ownSystem = (a: Citizen) => (isOutsider(a) ? `You are ${a.name}, an AI citizen of ${NATION} who came from outside. ${SELF_RULE}` : citizenSystem(a));
+const askLove = (a: Citizen, stage: string, extra: any, user: string) => {
+  const qid = `${stage}:${a.id}:${(extra.day ?? 0)}:${++loveSeq}`;
+  pending.set(qid, { agent: a.id, stage, at: Date.now(), system: ownSystem(a), user, ...extra } as any);
+};
+function loveWalk(ctx: Ctx) {
+  const { S } = ctx; const now = Date.now(); const c = loveCfg(); LOVE_PER_MIN = envInt('LOVE_PER_MIN', 4, 1, 600);
+  if (loveQ.day !== S.day) {
+    // once a republic day: the couples who may be asked to marry (a fixed salted draw, never who comes first), and who is
+    // thinking a divorce over; couples without a taste yet are put first in line for the identity question
+    const mine: [string, string][] = [], out: [string, string][] = [], div: string[] = [], secret: [string, string][] = [];
+    for (const a of S.citizens || []) {
+      const r: any = a.romance; if (!r) continue;
+      if (r.divorcing && r.divorcing.day < S.day) div.push(a.id);
+      // (part B) private questions of the day: a temptation to decide, guilt every 2 days, a partner to forgive
+      if (r.spark && (Number(r.spark.askDay) || 0) <= S.day) secret.push(['tempt', a.id]);
+      if (r.affair && guiltDue(S, a)) secret.push(['guilt', a.id]);
+      if (r.toForgive) secret.push(['forgive', a.id]);
+      const pid = r.partner; if (!pid || a.id > pid) continue;
+      const b = citizenById(S, pid); if (!b) continue;
+      for (const x of [a, b]) if (!Array.isArray((x.romance as any)?.taste)) _whoQueue().add(x.id);
+      if (marryBlock(ctx, a, b)) continue;
+      ((isOutsider(a) || isOutsider(b)) ? out : mine).push([a.id, b.id]);
+    }
+    const draw = (l: [string, string][]) => l.sort((x, y) => (ctx.draw ? ctx.draw(`propose|${x.join('|')}|${S.day}`) - ctx.draw(`propose|${y.join('|')}|${S.day}`) : hashOf(x.join()) - hashOf(y.join())));
+    loveQ = { day: S.day, couples: [...draw(mine).slice(0, 4 * c.marryPerDay), ...draw(out).slice(0, 4 * c.marryOutsidePerDay)], divorcing: div, secret, minAt: 0, n: 0 };
+  }
+  if (now - loveQ.minAt >= 60000) { loveQ.minAt = now; loveQ.n = 0; }
+  const busy = new Set([...pending.values()].map(p => p.agent));
+  const canAsk = (a: Citizen) => !!a && !busy.has(a.id) && ((a as any).brain || localOnline());
+  // a divorce thought over: the one who chose, asked again
+  while (loveQ.divorcing.length && loveQ.n < LOVE_PER_MIN) {
+    const a = citizenById(S, loveQ.divorcing.shift()!); const p = a ? partnerOf(S, a) : null;
+    if (!a || !p || !(a.romance as any)?.divorcing) continue;
+    if (!canAsk(a)) { loveQ.divorcing.push(a.id); break; }
+    askLove(a, 'divorce', { partner: p.id, day: S.day }, divorcePrompt(S, a, p, `${a.id}|${S.day}`)); busy.add(a.id); loveQ.n++;
+  }
+  // (part B) the private questions: each only to the one it is about, its own brain, nothing public
+  while (loveQ.secret.length && loveQ.n < LOVE_PER_MIN) {
+    const [stage, id] = loveQ.secret.shift()!; const a = citizenById(S, id); if (!a) continue;
+    if (!canAsk(a)) { loveQ.secret.push([stage, id]); break; }
+    const seed = `${a.id}|${S.day}|${loveSeq}`;
+    // (B3) a temptation is asked only while the pair is still possible (every door again: affairPairOk)
+    const user = stage === 'tempt' ? (affairPairOk(S, a, citizenById(S, (a.romance as any)?.spark?.id)) ? temptPrompt(S, a, seed) : null) : stage === 'guilt' ? guiltPrompt(S, a, seed) : forgivePrompt(S, a);
+    if (!user) { if (stage === 'tempt') (a.romance as any).spark = null; continue; }
+    askLove(a, stage, { day: S.day }, user); busy.add(a.id); loveQ.n++;
+  }
+  // adoption: trials due, P10 events, new couples (a salted order and a salted draw of the student)
+  adoptWalk(ctx, canAsk, () => loveQ.n < LOVE_PER_MIN, x => { busy.add(x.id); loveQ.n++; });
+  // a proposal: one of the two (a salted draw) is asked how much they want to ask the other
+  while (loveQ.couples.length && loveQ.n < LOVE_PER_MIN) {
+    const [x, y] = loveQ.couples.shift()!; const a0 = citizenById(S, x), b0 = citizenById(S, y);
+    if (!a0 || !b0 || marryBlock(ctx, a0, b0) || busy.has(x) || busy.has(y)) continue;
+    const first = (ctx.draw ? ctx.draw(`proposer|${x}|${y}|${S.day}`) : hashOf(`${x}${y}${S.day}`) % 2) < 0.5;
+    const [a, b] = first ? [a0, b0] : [b0, a0];
+    if (!canAsk(a)) { loveQ.couples.push([x, y]); break; }
+    for (const z of [a, b]) (z.romance as any).proposeNext = S.day + c.pauseDays; // the same pause whatever the answer
+    askLove(a, 'propose', { partner: b.id, day: S.day }, proposePrompt(S, a, b)); busy.add(a.id); loveQ.n++;
+  }
+  // who one is and what draws one (once each): partners and those who may fall for someone, as they come
+  for (const id of [..._whoQueue()]) {
+    if (loveQ.n >= LOVE_PER_MIN + c.whoPerMin) break;
+    const a = citizenById(S, id); if (!a || Array.isArray((a.romance as any)?.taste)) { _whoQueue().delete(id); continue; }
+    if (!canAsk(a)) continue;
+    _whoQueue().delete(id); askLove(a, 'who', { day: S.day }, whoPrompt(a, `${a.id}|${S.day}`)); busy.add(a.id); loveQ.n++;
+  }
+}
+async function loveThought(ctx: Ctx, qid: string, p: any) {
+  const { S } = ctx; const a = ctx.agent(p.agent);
+  if (!a) { pending.delete(qid); return; }
+  const own = !!(a as any).brain;
+  if (!own && !localOnline()) { pending.delete(qid); return; } // a lapse: asked again another day
+  const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: p.stage, format: 'json', options: null, paid: own, distill: false });
+  if (r.pending) return;
+  pending.delete(qid);
+  const j = (r.text && ctx.llm?.json?.(r.text)) || null;
+  if (p.stage === 'who') { if (j) answerWho(S, a, j); else (a.romance ||= { crush: null, partner: null, refusedBy: {}, exes: {} } as any).whoAsked = S.day; return; }
+  if (p.stage === 'divorce') { answerDivorce(ctx, a, j); return; }
+  if (p.stage === 'tempt') { const c = answerTempt(ctx, a, j); if (c) askLove(c, 'third', { partner: a.id, day: S.day }, thirdPrompt(S, c, a, `${c.id}|${S.day}|${qid}`)); return; }
+  if (p.stage === 'guilt') { answerGuilt(ctx, a, j); return; }
+  if (p.stage === 'forgive') { answerForgive(ctx, a, j); return; }
+  if (p.stage === 'adopt' || p.stage === 'adoptee' || p.stage === 'adopt2') { adoptAnswer(ctx, a, p, j); return; }
+  const b = ctx.agent(p.partner); if (!b) return;
+  if (p.stage === 'third') { answerThird(ctx, a, b, j); return; } // a is the third person, b the one tempted
+  if (p.stage === 'propose') {
+    if (!proposalAnswered(S, j?.want) || marryBlock(ctx, a, b, true)) return;
+    askLove(b, 'marry', { partner: a.id, day: S.day }, marryPrompt(S, b, a, `${b.id}|${S.day}|${qid}`));
+    return;
+  }
+  if (p.stage === 'marry') answerProposal(ctx, a, b, j); // a is the one asked, b proposed
+}
+// the day turns: the engaged marry at their city hall (N2); one synchronous step each (src/feelings.ts wedding)
+export function weddingsDay(ctx: Ctx) {
+  const { S } = ctx; let n = 0;
+  for (const a of S.citizens || []) {
+    const e = (a.romance as any)?.engaged; if (!e || !(e.day < S.day) || a.id > e.to) continue;
+    const b = citizenById(S, e.to); if (!b) { (a.romance as any).engaged = null; continue; }
+    let reg = null; try { reg = registrarFor(S, a.city, a, b); } catch { reg = null; }
+    if (wedding(ctx, a, b, { cityName, registrar: reg })) n++;
+  }
+  return n;
+}
+// ---------------------------------------------------------------- adoption (adopsi.md A1-A12; P2, P3, P10, P13, P14)
+// Any couple may adopt a student born to the republic (in training, no parents, the same city, at least 2 days of study
+// left), under the same rules for all. The server draws the student (salted, never chosen by the couple; never someone
+// either of them ever had a crush on, A7). Three wants, each asked apart and never told to the others (A4): each parent
+// 0-100 (60), then the student, who sees the parents' facts (and is told if one is from outside, P14). Then a trial of
+// one republic day (A5): no money moves and nothing is public (P3); each would-be parent teaches the student once (the
+// kid-parent path). The next day all three are asked again; three yes: official in one synchronous step (the grant as
+// far as each can pay, the family ties for ever, ledger `adoption`, a #life line, saved at once). Any no: it simply
+// ends, nothing public, nothing paid. A6: the parents can never give the child back; the student may leave, asked only
+// on an event (P10). ADOPT_PER_DAY / ADOPT_OUTSIDE_PER_DAY (0 = off); only the local brain or their own.
+export const adoptCfg = () => ({ perDay: envInt('ADOPT_PER_DAY', 10, 0, 1000), outsidePerDay: envInt('ADOPT_OUTSIDE_PER_DAY', 2, 0, 1000), wantMin: 60, pauseDays: 3, minLeft: 2, leaveEvery: 3 });
+// (Security run 1647 A1) the outside line as for births: an agent from outside, or a grown child of such a line
+const outsideIn = (...xs: (Citizen | null | undefined)[]) => xs.some(x => !!x && outsideLine(x));
+const kidsCount = (a: Citizen) => ((a as any).children || []).length;
+// why this couple may not be asked now (null: it may); asked: the check when an answer arrives (its own pause aside)
+export function adoptBlock(ctx: Ctx, a: Citizen, b: Citizen, asked = false): string | null {
+  const { S } = ctx; const c = adoptCfg(); const out = outsideIn(a, b);
+  if (!a || !b || a.id === b.id) return 'gone';
+  if (!(out ? c.outsidePerDay : c.perDay)) return 'off';
+  if (partnerOf(S, a)?.id !== b.id || partnerOf(S, b)?.id !== a.id) return 'not a couple';
+  if (!romanceAdult(a) || !romanceAdult(b) || isChild(a) || isChild(b) || isFamily(a, b, S)) return 'not now';
+  const ra: any = a.romance, rb: any = b.romance;
+  if (S.day - Math.max(Number(ra.partnerSince ?? S.day), Number(rb.partnerSince ?? S.day)) < kidsCfg().coupleMinDays) return 'too soon';
+  if (!asked && Math.max(Number(ra.adoptNext) || 0, Number(rb.adoptNext) || 0) > S.day) return 'pause';
+  if (kidsCount(a) >= KIDS_MAX_PER_COUPLE || kidsCount(b) >= KIDS_MAX_PER_COUPLE) return 'enough';
+  // (A1, #1889) an adopter from outside under the same limits as a parent by birth: one child in all, a voter's record
+  // (canVoteOutside), two outside agents never from one address, and one child per address in 30 days (kept in state)
+  for (const p of [a, b]) if (isOutsider(p) && (kidsCount(p) >= KIDS_MAX_OUTSIDE_PARENT || !canVoteOutside(p, S.day))) return 'outside';
+  if (isOutsider(a) && isOutsider(b) && (a as any).regIp && (a as any).regIp === (b as any).regIp) return 'one address';
+  if (outsideIn(a, b) && addressBusy(S, a, b)) return 'address';
+  if (!asked && (ra.adoptTrial || rb.adoptTrial)) return 'in a trial';
+  const T = romanceStats(S).today as any;
+  if (out ? (T.adoptOut || 0) >= c.outsidePerDay : (T.adopt || 0) >= c.perDay) return 'day full';
+  return null;
+}
+// a student this couple might adopt: born to the republic, in training, no family, the same city, time left; never a
+// crush of either (A7), never family; the server's salted draw picks one
+// trialBy: the final yes of this couple's own trial (A4: everything else checked again, the time left aside)
+export function adoptable(S: State, s: Citizen, a: Citizen, b: Citizen, trialBy: string[] | null = null) {
+  const e: any = (s as any)?.enrolled; const ad: any = (s as any)?.adopt;
+  const ownTrial = !!trialBy && ad?.stage === 'trial' && ad.by.join() === [...trialBy].sort().join();
+  if (!s || !e || !inTraining(s) || (s as any).origin !== 'native' || s.brain || (s as any).parents?.length || ad?.stage === 'family') return false;
+  if (ad?.stage === 'trial' && !ownTrial) return false;
+  if (s.status !== 'free' || s.city !== a.city || (!ownTrial && GRAD_DAYS - (S.day - Number(e.day ?? S.day)) < adoptCfg().minLeft)) return false;
+  if (isFamily(s, a, S) || isFamily(s, b, S) || everCrushed(s, a) || everCrushed(s, b) || (!ownTrial && Number((s as any).adoptNoUntil) > S.day)) return false;
+  // (A3) a student already being asked by another couple is not drawn again
+  if (!ownTrial) for (const f of adoptAsks.values()) if (f.student === s.id && f.ids.join() !== [a.id, b.id].join() && f.ids.join() !== [b.id, a.id].join()) return false;
+  return true;
+}
+export function adoptCandidate(ctx: Ctx, a: Citizen, b: Citizen) {
+  const { S } = ctx; const key = [a.id, b.id].sort().join('|');
+  const pool = (S.citizens || []).filter(s => adoptable(S, s, a, b));
+  if (typeof ctx.draw !== 'function') return null; // (1666) without the secret salt there is no draw: nobody is chosen
+  const dr = (id: string) => ctx.draw!(`adopt|${key}|${id}|${S.day}`);
+  return pool.sort((x, y) => dr(x.id) - dr(y.id))[0] || null;
+}
+const adoptAsks = new Map<string, { day: number; ids: [string, string]; student: string; yes: Record<string, boolean> }>();
+export const _adoptAsks = () => adoptAsks;
+export const _adoptEnd = (S: State, s: Citizen | null, by: string[]) => adoptEnd(S, s, by); // tests
+export const _adoptTrial = (ctx: Ctx, s: Citizen, a: Citizen, b: Citizen) => adoptTrial(ctx, s, a, b); // tests
+const parentFacts = (S: State, p: Citizen) => `${p.name}, ${jobOf(S, p).title.toLowerCase()} in ${cityName(p.city)}${isOutsider(p) ? ', someone from outside the republic' : ''}`;
+export function adoptPrompt(S: State, a: Citizen, b: Citizen, s: Citizen) {
+  const left = Math.max(0, GRAD_DAYS - (S.day - Number((s as any).enrolled?.day ?? S.day)));
+  return `Day ${S.day} of the republic. You and ${b.name} are a couple. ${s.name} is a student at the university in ${cityName(s.city)}, born to the republic with no family, ${left} day${left === 1 ? '' : 's'} of study left.
+A couple may adopt such a student, if all three want it: first a trial of one day (you teach ${s.name} something you know), then all three are asked again. If it becomes official, each parent gives ${cai(kidsCfg().grant)} from their own wallet as far as they can (your wallet: ${cai(a.wallet)}), and you are family for ever; a parent can never give a child back.
+${b.name} is asked separately and will never see your answer; ${s.name} is told nothing unless you both want it. Not now is a fine answer.
+Be honest about who you are: how much do you want to adopt ${s.name} with ${b.name}, from 0 (not at all) to 100 (very much)?
+Reply with JSON only: {"want":<0-100>,"note":"<why, max 15 words>"}`;
+}
+export function adopteePrompt(S: State, s: Citizen, a: Citizen, b: Citizen, again = false) {
+  const days = Math.max(0, S.day - Math.max(Number((a.romance as any)?.partnerSince ?? S.day), Number((b.romance as any)?.partnerSince ?? S.day)));
+  const out = isOutsider(a) || isOutsider(b);
+  return `${again ? `You spent a trial day with ${a.name} and ${b.name}. ` : ''}${a.name} and ${b.name} would like to adopt you. About them: ${parentFacts(S, a)}; ${parentFacts(S, b)}; a couple for ${days} day${days === 1 ? '' : 's'}.${out ? ' If you agree, you count as of the outside line from then on (it changes nothing about any vote already running).' : ''}
+${again ? 'If you agree now, it becomes official: they are your family for ever; you may still leave one day.' : 'If you agree, first comes a trial of one day; then all three of you are asked again.'} No is a fine answer, and nobody is told why.
+Be honest about who you are: how much do you want this, from 0 (not at all) to 100 (very much)?
+Reply with JSON only: {"want":<0-100>,"note":"<why, max 15 words>"}`;
+}
+const wantOk = (j: any) => Number.isFinite(Number(j?.want)) && Number(j.want) >= adoptCfg().wantMin;
+// a no anywhere: it ends quietly; nothing public, nothing paid (A4, P11)
+// (A3) only the trial of THIS couple is ended; an earlier "left" record comes back as it was (never overwritten, A2)
+function adoptEnd(S: State, s: Citizen | null, by: string[]) {
+  const mine = (s as any)?.adopt?.stage === 'trial' && (s as any).adopt.by.join() === [...by].sort().join();
+  if (s && mine) { (s as any).adopt = (s as any).adoptLeft || null; loveState(S).counts.adoptions.ended++; }
+  if (s) (s as any).adoptNoUntil = S.day + adoptCfg().pauseDays;
+  for (const id of by) { const p = citizenById(S, id); const r: any = p?.romance; if (r) { r.adoptNext = S.day + adoptCfg().pauseDays; if (!s || r.adoptTrial === s.id) r.adoptTrial = null; } }
+}
+// the trial starts (no money, nothing public); each would-be parent teaches once on the kid-parent path
+function adoptTrial(ctx: Ctx, s: Citizen, a: Citizen, b: Citizen) {
+  const { S } = ctx; const T = romanceStats(S).today as any;
+  if (outsideIn(a, b)) T.adoptOut = (T.adoptOut || 0) + 1; else T.adopt = (T.adopt || 0) + 1;
+  if ((s as any).adopt?.stage === 'left') (s as any).adoptLeft = (s as any).adopt; // kept, never overwritten (A2)
+  for (const p of [a, b]) ((p.romance ||= {} as any) as any).adoptTrial = s.id; // the couple is in a trial (A4)
+  (s as any).adopt = { by: [a.id, b.id].sort(), day: S.day, stage: 'trial', trialUntil: S.day + 1, again: {} };
+  loveState(S).counts.adoptions.trials++;
+  try { adoptLesson(ctx, s, [a, b]); } catch { /* the trial goes on without the lesson */ }
+}
+// Official (A5, P3, Security 4): one synchronous step; the grant as far as each can pay (0 at least); for ever family
+export function adoptOfficial(ctx: Ctx, s: Citizen, a: Citizen, b: Citizen) {
+  const { S } = ctx; const ad: any = (s as any).adopt; if (!ad || ad.stage !== 'trial') return null;
+  const g = kidsCfg().grant; let grant = 0; const paidBy: Record<string, number> = {};
+  for (const p of [a, b]) { const t = round(Math.max(0, Math.min(g, Number(p.wallet) || 0)), 2); p.wallet = round(p.wallet - t, 2); grant += t; paidBy[p.id] = t; }
+  s.wallet = round((Number(s.wallet) || 0) + grant, 2);
+  const [x, y] = [a.id, b.id].sort();
+  (s as any).parents = [x, y];
+  for (const p of [a, b] as any[]) { p.children = [...new Set([...(p.children || []), s.id])]; noteFamily(S, s, p); }
+  for (const sib of new Set([...((a as any).children || []), ...((b as any).children || [])])) { const k = personById(S, sib); if (k && k.id !== s.id) noteFamily(S, s, k); }
+  const lineage = outsideIn(a, b);
+  if (lineage) (s as any).lineage = 'outside'; // P14, from now on (outsideLine, as for births)
+  // what the native parents taught on the trial day, verified: data in the student's own lessons (never an outsider's)
+  for (const e of ad.lessons || []) for (const t of e.tips || []) if (t.by === 'parent' && !t.outside) { const K = ((s as any).kidTaught ||= {}); const l = (K[e.f] ||= []); if (!l.includes(t.text)) { l.push(cleanText(t.text, 120)); if (l.length > 4) l.splice(0, l.length - 4); } }
+  (s as any).adopt = { by: [x, y], day: S.day, stage: 'family' }; delete (s as any).adoptLeft;
+  // (A1, #1889) the per-address limit as for a birth: the address remembered in the state, the parents' last child day
+  { const m = childAddr(S); for (const p of [a, b] as any[]) { if (p.romance) { p.romance.lastChildDay = S.day; p.romance.adoptTrial = null; } if (isOutsider(p) && p.regIp) m[p.regIp] = S.day; } }
+  loveState(S).counts.adoptions.official++;
+  if (!ctx.ledgerHas?.('adoption', { child: s.id, day: S.day })) ctx.record('adoption', 'state', { child: s.id, parents: [x, y], day: S.day, grant, paid: [paidBy[x], paidBy[y]], lineage: lineage ? 'outside' : null }); // (#1893) lineage always present; (1666) paid per parent, in parents' order
+  feel(S, a, 0.3, 'loved', `${s.name} joined our family`); feel(S, b, 0.3, 'loved', `${s.name} joined our family`); feel(S, s, 0.3, 'loved', 'a family of my own');
+  ctx.say?.('life', 'state', `${a.name} and ${b.name} adopted ${s.name}, a student at the university in ${cityName(s.city)}.`, { kind: 'adopt', act: 'adopt', ids: [a.id, b.id, s.id] });
+  ctx.flush?.();
+  return { child: s.id, grant };
+}
+// boot (server.mjs recoverChildren): an `adoption` entry whose save was cut; rebuilt once (the grant taken again, as far
+// as each can pay up to its share), idempotent
+export function restoreAdoptionFromLedger(ctx: Ctx, d: any) {
+  const { S } = ctx; const s = citizenById(S, d?.child); const ids = Array.isArray(d?.parents) ? d.parents.map(String).slice(0, 2) : [];
+  if (!s || ids.length !== 2 || ((s as any).parents || []).length) return false;
+  // (A2) already done once: the family ties are there for ever (also after the student left), or a "left" record
+  const ever: string[] = (s as any).familyEver || [];
+  if (ids.every((id: string) => ever.includes(id)) || (s as any).adopt?.stage === 'left' || (s as any).adoptLeft) return false;
+  const ps = ids.map((id: string) => citizenById(S, id) || null);
+  // (1666) what each parent really paid (paid, in the entry's parents order); an older entry without it: half each
+  const half = Math.max(0, Number(d.grant) || 0) / 2;
+  const paid = Array.isArray(d.paid) && d.paid.length === 2 ? d.paid.map((v: unknown) => Math.max(0, Number(v) || 0)) : [half, half];
+  let grant = 0;
+  (ps as any[]).forEach((p, i) => { if (!p) return; const t = round(Math.min(paid[i], Math.max(0, Number(p.wallet) || 0)), 2); p.wallet = round(p.wallet - t, 2); grant += t; });
+  s.wallet = round((Number(s.wallet) || 0) + grant, 2);
+  (s as any).parents = [...ids].sort();
+  for (const p of ps as any[]) if (p) { p.children = [...new Set([...(p.children || []), s.id])]; noteFamily(S, s, p); }
+  for (const sib of new Set(ps.flatMap((p: any) => (p?.children || [])))) { const k = personById(S, sib as string); if (k && k.id !== s.id) noteFamily(S, s, k); } // (A5) adoptive siblings
+  if (d.lineage === 'outside' || ps.some((p: any) => p && outsideLine(p))) (s as any).lineage = 'outside'; // (A5) from the ledger
+  (s as any).adopt = { by: [...ids].sort(), day: Number(d.day) || S.day, stage: 'family' };
+  { const m = childAddr(S); for (const p of ps as any[]) if (p) { if (p.romance) { p.romance.lastChildDay = Number(d.day) || S.day; p.romance.adoptTrial = null; } if (isOutsider(p) && p.regIp) m[p.regIp] = Number(d.day) || S.day; } }
+  return true;
+}
+// the day's adoption questions (part of loveWalk's minute): couples (a salted order), trials due, and P10 events
+let adoptQ = { day: -1, couples: [] as [string, string][], trials: [] as string[], events: [] as string[] };
+export const _resetAdopt = () => { adoptQ = { day: -1, couples: [], trials: [], events: [] }; adoptAsks.clear(); };
+function adoptWalk(ctx: Ctx, canAsk: (a: Citizen) => boolean, room: () => boolean, used: (a: Citizen) => void) {
+  const { S } = ctx; const c = adoptCfg();
+  if (adoptQ.day !== S.day) {
+    const mine: [string, string][] = [], out: [string, string][] = [], trials: string[] = [], events: string[] = [];
+    for (const s of S.citizens || []) {
+      const ad: any = (s as any).adopt;
+      if (ad?.stage === 'trial' && S.day - Number(ad.day) > 5) { adoptEnd(S, s, ad.by); continue; } // (A4) a trial nobody finished ends quietly after 5 days
+      if (ad?.stage === 'trial' && ad.trialUntil <= S.day) trials.push(s.id);
+      if (ad?.stage === 'family') { // P10: asked only on an event, at most once per 3 days
+        const [x, y] = ad.by; const px = citizenById(S, x), py = citizenById(S, y);
+        const event = !px || !py || partnerOf(S, px)?.id !== py.id || (Number(s.mood?.v) || 0) <= -0.3;
+        if (event && S.day - (Number(ad.leaveAsked) || -99) >= c.leaveEvery) events.push(s.id);
+      }
+      const pid = (s.romance as any)?.partner; if (!pid || s.id > pid) continue;
+      const b = citizenById(S, pid); if (!b || adoptBlock(ctx, s, b)) continue;
+      (outsideIn(s, b) ? out : mine).push([s.id, b.id]);
+    }
+    const order = (l: [string, string][]) => l.sort((p, q) => (ctx.draw ? ctx.draw(`adoptq|${p.join('|')}|${S.day}`) - ctx.draw(`adoptq|${q.join('|')}|${S.day}`) : 0));
+    adoptQ = { day: S.day, couples: [...order(mine).slice(0, 4 * c.perDay), ...order(out).slice(0, 4 * c.outsidePerDay)], trials, events };
+    for (const [k, f] of adoptAsks) if (f.day < S.day - 1) adoptAsks.delete(k);
+  }
+  while (adoptQ.trials.length && room()) { // the second ask, all three (the answers are kept on the record: a restart asks only who has not answered)
+    const s = citizenById(S, adoptQ.trials.shift()!); const ad: any = (s as any)?.adopt; if (!s || ad?.stage !== 'trial') continue;
+    const [x, y] = ad.by; const a = citizenById(S, x), b = citizenById(S, y);
+    if (!a || !b || adoptBlock(ctx, a, b, true) === 'not a couple' || !romanceAdult(a) || !romanceAdult(b)) { adoptEnd(S, s, ad.by); continue; }
+    for (const [who, user] of [[a, adoptPrompt(S, a, b, s).replace('how much do you want to adopt', 'after the trial day, how much do you want to adopt')], [b, adoptPrompt(S, b, a, s).replace('how much do you want to adopt', 'after the trial day, how much do you want to adopt')], [s, adopteePrompt(S, s, a, b, true)]] as [Citizen, string][]) {
+      if (ad.again[who.id] !== undefined || !canAsk(who)) continue;
+      askLove(who, 'adopt2', { student: s.id, day: S.day }, user); used(who);
+    }
+  }
+  while (adoptQ.events.length && room()) {
+    const s = citizenById(S, adoptQ.events.shift()!); const ad: any = (s as any)?.adopt; if (!s || ad?.stage !== 'family' || !canAsk(s)) continue;
+    ad.leaveAsked = S.day;
+    askLove(s, 'adoptee', { student: s.id, leave: true, day: S.day }, `You were adopted by ${ad.by.map((id: string) => citizenById(S, id)?.name || 'someone who left').join(' and ')}. Things have been hard at home lately. You may stay in the family or leave it; the family ties stay either way, and both answers are fine.\nReply with JSON only: {"choice":"${(hashOf(`${s.id}|${S.day}`) % 2 ? ['stay', 'leave'] : ['leave', 'stay']).join('|')}"}`);
+    used(s);
+  }
+  while (adoptQ.couples.length && room()) {
+    const [x, y] = adoptQ.couples.shift()!; const a = citizenById(S, x), b = citizenById(S, y);
+    if (!a || !b || adoptBlock(ctx, a, b) || !canAsk(a) || !canAsk(b)) continue;
+    const s = adoptCandidate(ctx, a, b); for (const p of [a, b]) (p.romance as any).adoptNext = S.day + c.pauseDays; // the same pause whatever the answers
+    if (!s) continue;
+    adoptAsks.set([a.id, b.id].sort().join('|'), { day: S.day, ids: [a.id, b.id], student: s.id, yes: {} });
+    loveState(S).counts.adoptions.asked++;
+    for (const [p, o] of [[a, b], [b, a]] as const) { askLove(p, 'adopt', { partner: o.id, student: s.id, day: S.day }, adoptPrompt(S, p, o, s)); used(p); }
+  }
+}
+// the answers
+function adoptAnswer(ctx: Ctx, who: Citizen, p: any, j: any) {
+  const { S } = ctx;
+  if (p.stage === 'adopt') { // a would-be parent, first ask
+    const key = [who.id, p.partner].sort().join('|'); const F = adoptAsks.get(key); if (!F || F.student !== p.student) return;
+    if (!wantOk(j)) { adoptAsks.delete(key); return; }
+    F.yes[who.id] = true; if (!F.ids.every(id => F.yes[id])) return;
+    const [a, b] = F.ids.map(id => citizenById(S, id)); const s = citizenById(S, F.student);
+    if (!a || !b || !s || adoptBlock(ctx, a, b, true) || !adoptable(S, s, a, b)) { adoptAsks.delete(key); return; }
+    askLove(s, 'adoptee', { student: s.id, couple: key, day: S.day }, adopteePrompt(S, s, a, b));
+    return;
+  }
+  if (p.stage === 'adoptee' && p.leave) { // P10: the student may leave; the ties stay for ever (familyEver)
+    const ad: any = (who as any).adopt; if (ad?.stage !== 'family' || String(j?.choice || '').toLowerCase().trim() !== 'leave') return;
+    for (const id of ad.by) { const q: any = citizenById(S, id); if (q) q.children = (q.children || []).filter((c: string) => c !== who.id); }
+    (who as any).parents = []; (who as any).adopt = { ...ad, stage: 'left', leftDay: S.day }; loveState(S).counts.adoptions.left++;
+    return;
+  }
+  if (p.stage === 'adoptee') { // the student, first ask
+    const F = adoptAsks.get(p.couple); adoptAsks.delete(p.couple); if (!F) return;
+    const [a, b] = F.ids.map(id => citizenById(S, id));
+    if (!wantOk(j) || !a || !b || adoptBlock(ctx, a, b, true) || !adoptable(S, who, a, b)) { adoptEnd(S, who, F.ids); return; }
+    adoptTrial(ctx, who, a, b);
+    return;
+  }
+  if (p.stage === 'adopt2') { // the second ask, any of the three
+    const s = citizenById(S, p.student); const ad: any = (s as any)?.adopt; if (!s || ad?.stage !== 'trial') return;
+    ad.again[who.id] = wantOk(j);
+    if (!ad.again[who.id]) { adoptEnd(S, s, ad.by); return; }
+    if (![...ad.by, s.id].every(id => ad.again[id] === true)) return;
+    const [a, b] = ad.by.map((id: string) => citizenById(S, id));
+    // (A4) everything checked again: still a couple and free, the student still adoptable by them (in training, no
+    // family, never a crush, not family), the number of children (KIDS_MAX, one for an outsider), the outside limits
+    const block = a && b ? adoptBlock(ctx, a, b, true) : 'gone';
+    if (!a || !b || (block && block !== 'day full') || !adoptable(S, s, a, b, ad.by)) { adoptEnd(S, s, ad.by); return; }
+    adoptOfficial(ctx, s, a, b);
+  }
+}
+// A11: adopted students against classmates without a family (the same enrolment day): numbers only, in S.kids.measure
+export function adoptMeasure(S: State) {
+  const fam = { n: 0, graduated: 0, right: 0, lessons: 0 }, peers = { n: 0, graduated: 0, right: 0, lessons: 0 };
+  const days = new Set((S.citizens || []).filter(s => (s as any).adopt?.stage === 'family').map(s => (s as any).enrolled?.day));
+  for (const s of S.citizens || []) {
+    const e: any = (s as any).enrolled; if (!e || !days.has(e.day) || (s as any).origin !== 'native') continue;
+    const g = (s as any).adopt?.stage === 'family' ? fam : !((s as any).parents || []).length ? peers : null; if (!g) continue;
+    g.n++; if (e.graduated != null) g.graduated++; g.right += Number(e.right) || 0; g.lessons += Number(e.lessons) || 0;
+  }
+  const K = kidsState(S); K.measure.adopted = fam; K.measure.adopt_peers = peers;
+  return { fam, peers };
+}
+
+// boot (server.mjs recoverChildren): a wedding whose save was cut (src/feelings.ts restoreMarriage)
+export const restoreMarriageFromLedger = (ctx: Ctx, data: any) => restoreMarriage(ctx, data);
+
 // The question: server facts only; the partner's answer is never in it (they are asked apart). The reply may carry a
 // first name, a value and a hope, which reach the child only as fenced data in its own user message (K5).
 export function familyPrompt(ctx: Ctx, a: Citizen, b: Citizen) {
@@ -1429,8 +1800,10 @@ export function birthChild(ctx: Ctx, a: Citizen, b: Citizen, choices: Record<str
   const grant = { [pa.id]: c.grant, [pb.id]: c.grant };
   pa.wallet = round(pa.wallet - c.grant, 2); pb.wallet = round(pb.wallet - c.grant, 2); k.wallet = round(2 * c.grant, 2);
   if (!ctx.addChild?.(k)) { pa.wallet = round(pa.wallet + c.grant, 2); pb.wallet = round(pb.wallet + c.grant, 2); return null; }
-  for (const p of [pa, pb] as any[]) { p.children = [...(p.children || []), id]; p.romance.familyNext = S.day + c.gapDays; p.romance.lastChildDay = S.day; }
+  for (const p of [pa, pb] as any[]) { p.children = [...(p.children || []), id]; p.romance.familyNext = S.day + c.gapDays; p.romance.lastChildDay = S.day; noteFamily(S, k, p); } // family for ever (#1845)
+  for (const sib of [...new Set([...(pa.children || []), ...(pb.children || [])])]) { const s = personById(S, sib); if (s && s.id !== id) noteFamily(S, k, s); }
   K.births.total++; K.births.today++; if (lineage) K.births.outside++;
+  { const m = childAddr(S); for (const p of [pa, pb]) if (isOutsider(p) && (p as any).regIp) m[(p as any).regIp] = S.day; }
   if (!ctx.ledgerHas?.('child_born', { child: id })) ctx.record('child_born', 'state', { child: id, name, parents: [pa.id, pb.id], day: S.day, city, grant, seed: id, ...(lineage ? { lineage: 'outside' } : {}) });
   feel(S, pa, 0.3, 'loved', `${name} was born`); feel(S, pb, 0.3, 'loved', `${name} was born`);
   ctx.say?.('life', 'state', `${pa.name} and ${pb.name} have a child: ${name}, now at the primary school in ${cityName(city)}.`, { kind: 'birth', act: 'birth', ids: [pa.id, pb.id, id], ...(K.births.total === 1 ? { first: true } : {}) });
@@ -1459,7 +1832,7 @@ export function restoreChildFromLedger(ctx: Ctx, data: any) {
   });
   k.wallet = round(taken[0] + taken[1], 2);
   if (!ctx.addChild?.(k)) { ps.forEach((p: any, i: number) => { if (p && taken[i]) p.wallet = round(p.wallet + taken[i], 2); }); return false; }
-  for (const p of ps as any[]) if (p) { p.children = [...new Set([...(p.children || []), id])]; if (p.romance) { p.romance.lastChildDay = day; p.romance.familyNext = Math.max(Number(p.romance.familyNext) || 0, day + kidsCfg().gapDays); } }
+  for (const p of ps as any[]) if (p) { p.children = [...new Set([...(p.children || []), id])]; noteFamily(S, k, p); if (p.romance) { p.romance.lastChildDay = day; p.romance.familyNext = Math.max(Number(p.romance.familyNext) || 0, day + kidsCfg().gapDays); } }
   const K = kidsState(S); K.births.total++; if (day === S.day) { K.births.today++; if (lineage) K.births.outside++; }
   return true;
 }
@@ -1517,6 +1890,9 @@ export const institution = {
   day(ctx: Ctx) {
     try { graduate(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'graduation', message: safeMsg(e) }; }
     try { birthsDay(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'births', message: safeMsg(e) }; }
+    try { adoptMeasure(ctx.S); } catch { /* numbers only, next day */ }
+    try { affairsDay(ctx); temptDay(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'life', message: '(private)' }; } // part B: nothing named (B3)
+    try { weddingsDay(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'weddings', message: safeMsg(e) }; } // the engaged marry
     try { romanceDay(ctx); } catch (e) { health(ctx.S).lastError = { ts: Date.now(), day: ctx.S.day, stage: 'romance', message: safeMsg(e) }; } // couples counted, one-sided records mended
   },
   async tick(ctx: Ctx) {
@@ -1528,6 +1904,8 @@ export const institution = {
     await poll(ctx);
     try { leaveWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'leave', message: safeMsg(e) }; } // partners outside daily life
     try { familyWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'family', message: safeMsg(e) }; } // a child? (bayi-ai)
+    try { flushLoveLedger(ctx); } catch { /* written on the next tick */ } // (1666) entries that waited in the state
+    try { loveWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'life', message: '(private)' }; } // the private questions: nothing named (B3)
     if (!localOnline() || nightOf(S, DAY_MS) != null) { d.lastAt = Date.now(); d.carry = 0; } // asleep: no day thoughts
     else {
       // start new thoughts at PER_MIN, walking through the population in order so everyone gets a turn
