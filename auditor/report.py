@@ -53,6 +53,10 @@ def build(obs: list[dict], ledger: list[dict] | None, names: dict[str, str] | No
         w(f"- `/api/state` latency: median {statistics.median(lat):.0f} ms, max {max(lat)} ms.")
     if down:
         w(f"- Unreachable at: {', '.join(_fmt_ts(o['ts']) for o in down[:10])}.")
+    restarts = [o for o in ok_obs if o.get("startingWaitS")]
+    if restarts:  # 503 {starting: true}: a release replacing the server, waited out (not an outage)
+        w(f"- Waited out a server being replaced in {len(restarts)} observation(s), longest "
+          f"{max(o['startingWaitS'] for o in restarts):.0f} s.")
     w(f"- Engine step errors at the end: {last.get('stepErrors') or 0}"
       + (f" (last: `{(last.get('lastStepError') or {}).get('message')}`)" if last.get("lastStepError") else "") + ".")
     builds = [o["build"] for o in ok_obs if o.get("build")]

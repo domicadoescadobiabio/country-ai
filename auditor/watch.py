@@ -20,7 +20,12 @@ SCHOOL_WINDOW_S = 3600      # lessons / train queue are judged over the last hou
 QUEUE_GROWTH = 10           # queuedTrain rising at every observation by at least this much in total
 BUDGET_FULL_SHARE = 0.9     # a share of the model purse this full counts as spent
 BUDGET_PACE_MARGIN = 0.35   # government spending this far ahead of the hour of the day is a warning
-AFFAIRS_SHARE = 0.30       # active affairs above this share of the couples
+IDEAS_TOP3_SHARE = 0.80    # the 3 biggest topics' share of the week's ideas (K8 target < 0.5)
+IDEAS_MIN_DAYS = 7         # ... judged only after this many days of data
+IDEAS_MIN = 30             # ... and this many ideas
+IDEAS_REVIEW_DAYS = 4      # an idea waiting longer than this for its review
+IDEAS_CLEAR_PER_DAY = 40   # ASPIRATION_LIMITS.overduePerDay: the offline rule clears this many overdue ideas a day
+AFFAIRS_SHARE = 0.30      # active affairs above this share of the couples
 LOVE_MIN_ANSWERS = 20      # a question needs this many answers before 0% / 100% means something
 # Reference (#1883): one owner's agents win the presidency at WINNING SHARE 0.144 of 11,000 citizens (printed by
 # `node scripts/smoke-institutions.mjs --offline`). These three thresholds stay below it: review them if that number
@@ -766,6 +771,58 @@ def family_alarm(fl) -> list[dict]:
                    + (f" (+{len(bad) - 5} more)" if len(bad) > 5 else ""))]
 
 
+# ---------------------------------------------------------------- creative ideas (kreatif K8) and releases
+def creative_checks(state: dict, memo: dict) -> tuple[dict | None, list[dict]]:
+    """`/api/state.daily.ideas.creative` (K8). top3Share is a 7-day share: judged only after IDEAS_MIN_DAYS republic
+    days of data (counted from the first day this auditor saw the field) and with at least IDEAS_MIN ideas; an idea
+    waiting for review more than IDEAS_REVIEW_DAYS days alarms at once. Before the release the field is absent:
+    no view, no alarm."""
+    c = (((state.get("daily") or {}).get("ideas")) or {}).get("creative")
+    if not isinstance(c, dict):
+        return None, []
+    day = state.get("day")
+    if isinstance(day, int):
+        since = memo.setdefault("ideasSince", day)
+        if day < since:
+            memo["ideasSince"] = since = day  # a refound: the count of days starts again
+    else:
+        since = None
+    days = (day - since) if isinstance(day, int) and since is not None else 0
+    out = []
+    share, ideas = _num(c.get("top3Share")), _num(c.get("ideas"))
+    if share is not None and share > IDEAS_TOP3_SHARE and days >= IDEAS_MIN_DAYS and (ideas or 0) >= IDEAS_MIN:
+        out.append(_alarm("rakyat:ideas-monotone", "rakyat",
+                          f"the top 3 topics hold {100 * share:.0f}% of the citizens' ideas over 7 days "
+                          f"(limit {100 * IDEAS_TOP3_SHARE:.0f}%; {ideas:.0f} ideas, {c.get('distinctTopics7d')} topics)"))
+    oldest, overdue = _num(c.get("oldestReviewDays")), _num(c.get("overdue"))
+    # overdue by day (the last value seen that day), to tell an old queue being drained from a clearing that stopped
+    by_day = memo.setdefault("overdueByDay", {})
+    yesterday = by_day.get(day - 1) if isinstance(day, int) else None
+    if overdue is not None and isinstance(day, int):
+        by_day[day] = overdue
+        for d in [d for d in by_day if d < day - 1]:
+            del by_day[d]
+    if oldest is not None and oldest > IDEAS_REVIEW_DAYS:
+        if overdue is None:
+            stuck = True  # a server without `overdue` (#1913): the plain rule
+        else:
+            # #1913/#1922: the offline rule clears IDEAS_CLEAR_PER_DAY a day; more than that and falling = draining
+            stuck = overdue <= IDEAS_CLEAR_PER_DAY or (yesterday is not None and overdue >= yesterday)
+        if stuck:
+            out.append(_alarm("rakyat:ideas-waiting", "rakyat",
+                              f"an idea has waited {oldest:.0f} days for its review (limit {IDEAS_REVIEW_DAYS})"
+                              + (f"; {overdue:.0f} overdue" + (f", yesterday {yesterday:.0f}" if yesterday is not None else "")
+                                 if overdue is not None else "")))
+    return {**c, "daysWatched": days, "overdueYesterday": yesterday}, out
+
+
+def starting_alarm(waited: float) -> dict:
+    """The server kept answering 503 {starting: true} for longer than a release takes (source.STARTING_MAX_S)."""
+    return _alarm("negara:starting-too-long", "negara",
+                  f"the server has answered 503 'starting' for over {int(waited)} s: a release that never finished "
+                  f"loading (or a boot that hangs)")
+
+
 def outside_agents(state: dict, memo: dict, now: float, border_switch: dict | None = None) -> list[dict]:
     """Agents registered from outside (`config.outside`, no total cap: 5 per address and a surge brake).
 
@@ -922,6 +979,8 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
     alarms += kid_alarms
     memo["loveView"], love_alarms = love_checks(state)
     alarms += love_alarms
+    memo["ideasView"], idea_alarms = creative_checks(state, memo)
+    alarms += idea_alarms
     alarms += outside_voting_power(state)
     alarms += owner_clusters(state, election_metrics)
     alarms += secret_leaks({"/api/state": state, **(public_docs or {})})
@@ -947,6 +1006,7 @@ def evaluate(state: dict, health: dict | None, ledger_by_kind: dict | None, memo
             "streets": rep, "acts": memo.get("actsWindow"), "runway": memo.get("runway"),
             "school": memo.get("schoolWindow"), "budget": memo.get("budgetView"), "save": memo.get("saveView"),
             "outside": memo.get("outsideView"), "kids": memo.get("kidsView") or None, "love": memo.get("loveView"),
+            "ideas": memo.get("ideasView"),
             "family": family_ledger.summary() if family_ledger is not None else None,
             "mischief": memo.get("mischiefView"), "mischiefDays": memo.get("mischiefDays"), "today": memo.get("today"),
             "ledgerOnce": dup}

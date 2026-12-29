@@ -20,6 +20,23 @@ RATE_LIMIT_MAX_WAIT = 60.0  # never wait longer than this on one 429, whatever t
 RATE_LIMIT_DEFAULT = 5.0    # wait when the server sends no usable `retry-after`
 
 
+STARTING_RETRY_S = 3.0      # 503 {starting: true} without a retry-after: ask again after this
+STARTING_MAX_S = 300.0      # a server still starting after 5 minutes is an alarm, not a restart
+
+
+class ServerStarting(ConnectionError):
+    """The server answered 503 {starting: true} (being replaced) for longer than STARTING_MAX_S."""
+
+
+def _is_starting(e: urllib.error.HTTPError) -> bool:
+    """A 503 from the starting worker (src/starting.mjs): JSON {starting: true} for /api/*. Any other 503 is not."""
+    try:
+        body = json.loads((e.read() or b"{}").decode("utf-8", "replace"))
+    except (ValueError, OSError):
+        return False
+    return isinstance(body, dict) and body.get("starting") is True
+
+
 def retry_after(value: str | None, now: float | None = None) -> float:
     """Seconds to wait from a `retry-after` header (delta-seconds or an HTTP date), capped at 60 s."""
     wait = RATE_LIMIT_DEFAULT
@@ -46,6 +63,7 @@ class ApiSource:
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.retries = retries
+        self.starting_waited = 0.0  # seconds spent waiting on 503 {starting: true}; the monitor resets it per round
 
     def get(self, path: str, **params: Any) -> Any:
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
@@ -61,6 +79,17 @@ class ApiSource:
                 if e.code == 404:
                     return None
                 last = e
+                if e.code == 503 and _is_starting(e):
+                    # the server is being replaced (src/starting.mjs: 503 {starting: true}): not down. Wait as told
+                    # and ask again, without spending a retry, for up to STARTING_MAX_S in all
+                    header = e.headers.get("retry-after") if e.headers else None
+                    wait = retry_after(header) if header else STARTING_RETRY_S
+                    if self.starting_waited + wait > STARTING_MAX_S:
+                        raise ServerStarting(f"GET {url}: the server has been starting for over "
+                                             f"{int(self.starting_waited)} s (503 starting)") from e
+                    self.starting_waited += wait
+                    self.sleep(wait)
+                    continue
                 if e.code == 429 and limited < RATE_LIMIT_RETRIES:
                     # rate limited (the archive allows 60 requests a minute per IP): wait as told, then try
                     # again without spending one of the normal retries

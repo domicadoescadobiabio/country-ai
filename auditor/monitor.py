@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from .canon import GENESIS, entry_hash
 from .invariants import run_all
 from .recount import recount
-from .source import ApiSource
+from .source import ApiSource, ServerStarting
 from . import watch
 from .family import FamilyLedger
 
@@ -60,9 +60,18 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
     memo = {} if memo is None else memo
     t0 = time.time()
     obs: dict = {"ts": int(t0 * 1000)}
+    src.starting_waited = 0.0  # 503 {starting: true} waits of this round (a release in progress)
     try:
         st = src.state()
         obs["latencyMs"] = int((time.time() - t0) * 1000)
+    except ServerStarting as exc:
+        # still "starting" after 5 minutes: not a release any more, an alarm
+        obs["error"] = f"state unreachable: {exc}"
+        a = watch.starting_alarm(src.starting_waited)
+        before = set(memo.get("open") or [])
+        memo["open"] = sorted(before | {a["key"]})
+        obs["watch"] = {"alarms": [a], "opened": [] if a["key"] in before else [a["key"]], "closed": []}
+        return obs
     except Exception as exc:
         obs["error"] = f"state unreachable: {exc}"
         return obs
@@ -178,6 +187,8 @@ def observe(src: ApiSource, cursor: ChainCursor, recounted: set[int], memo: dict
                 recounted.add(e["id"])
                 obs["recounts"].append(r.as_dict())
     obs["elections"] = [{k: e.get(k) for k in ("id", "office", "city", "kind", "stage", "voted", "electorate")} for e in st.get("elections") or []]
+    if src.starting_waited:
+        obs["startingWaitS"] = round(src.starting_waited, 1)  # waited out a server being replaced: not an outage
     return obs
 
 

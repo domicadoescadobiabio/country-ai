@@ -12,6 +12,7 @@ Older servers have none of these kinds: nothing to check, no alarm.
 from __future__ import annotations
 
 KINDS = ("marriage", "divorce", "adoption", "child_born")
+RESETS = ("genesis", "refounded")  # entries that start a new republic: the family ledger starts empty again
 GRANT_EACH = 150      # KIDS_GRANT_EACH: an adoption moves at most this much from each parent
 GRANT_SLACK = 0.01    # rounding of a published amount
 
@@ -22,8 +23,9 @@ class FamilyLedger:
         self._seen: set[int] = set()
 
     def feed(self, e: dict) -> None:
-        if e.get("kind") == "genesis":
-            # a (re)founded republic starts a new ledger and new people: the old marriages say nothing about them
+        if e.get("kind") in RESETS:
+            # a (re)founded republic has new people: the old marriages say nothing about them. A refound writes
+            # `genesis` in a new ledger (server.mjs refound); /api/admin/reset writes `refounded` in the same one
             self.entries, self._seen = [], set()
             return
         if e.get("kind") in KINDS and e.get("seq") not in self._seen:

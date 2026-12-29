@@ -111,6 +111,24 @@ class HardeningTest(unittest.TestCase):
                                                    "identity": {"gender": "woman", "loves": "anyone"}}}}}
         self.assertEqual(watch.secret_leaks(public), [])
 
+    def test_admin_reset_refounded_empties_it_too(self):
+        # /api/admin/reset writes `refounded` in the same ledger (seq goes on)
+        fl = fam(e(1, "marriage", a="ann", b="bob"), {"seq": 2, "kind": "refounded", "data": {"reason": "admin reset"}},
+                 e(3, "marriage", a="ann", b="cid"))
+        self.assertEqual(fl.violations(), [])
+
+    def test_one_off_watch_merges_resets_in_seq_order(self):
+        from auditor import __main__ as cli
+        ledger = [e(1, "marriage", a="ann", b="bob"), {"seq": 2, "kind": "refounded", "data": {}},
+                  e(3, "marriage", a="ann", b="cid"), e(4, "divorce", a="ann", b="cid")]
+
+        class Src:
+            def ledger_kind(self, kind, after=0):
+                return [x for x in ledger if x["kind"] == kind]
+        fl = cli.family_ledger(Src())
+        self.assertEqual(fl.violations(), [])  # fed per kind it would say "ann is already married"
+        self.assertEqual(fl.summary(), {"marriages": 1, "divorces": 1, "adoptions": 0})
+
     def test_genesis_empties_the_family_ledger(self):
         fl = fam(e(1, "marriage", a="ann", b="bob"))
         fl.feed({"seq": 1, "kind": "genesis", "data": {"refounded": True}})

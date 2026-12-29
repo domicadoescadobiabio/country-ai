@@ -17,7 +17,7 @@ import os
 import sys
 
 from . import invariants, monitor, recount, report, watch
-from .family import KINDS, FamilyLedger
+from .family import KINDS, RESETS, FamilyLedger
 from .ledger import summarise, verify_chain
 from .source import ApiSource, open_source
 
@@ -70,16 +70,22 @@ def kids_ledger(src: ApiSource) -> "watch.KidsLedger":
     return kl
 
 
+def family_ledger(src: ApiSource) -> FamilyLedger:
+    """The family kinds and the resets (genesis, refounded) read per kind, then fed together in seq order, so a reset
+    empties what came before it in the one-off run too (#1899)."""
+    fam = FamilyLedger()
+    for e in sorted((e for k in (*KINDS, *RESETS) for e in src.ledger_kind(k)), key=lambda e: e.get("seq") or 0):
+        fam.feed(e)
+    return fam
+
+
 def cmd_watch(a) -> int:
     src = ApiSource(a.url)
     by_kind = {k: list(src.ledger_kind(k)) for k in watch.EXPECTED_ONCE}
     ubi = list(src.ledger_kind("ubi"))[-1:]
     trials = watch.criminal_trials_by_day(list(src.ledger_kind("court_case")))
     switch = (list(src.ledger_kind("border_switched")) or [None])[-1]
-    fam = FamilyLedger()
-    for k in KINDS:
-        for e in src.ledger_kind(k):
-            fam.feed(e)
+    fam = family_ledger(src)
     metrics = {(e.get("data") or {}).get("election"): e["data"]["metrics"] for e in src.ledger_kind("election_result")
                if isinstance((e.get("data") or {}).get("metrics"), dict)}
     st = src.state()
