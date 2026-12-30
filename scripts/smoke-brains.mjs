@@ -761,6 +761,79 @@ try {
   const dj = Object.fromEntries(workerPull(16).map(j => [j.id, j]));
   check('local queue: a school job carries its field (domain) to the runner; malformed or missing fields are left out', dj['q-dom-ok']?.domain === 'math' && !('domain' in (dj['q-dom-bad'] || {})) && !('domain' in (dj['q-dom-caps'] || {})) && !('domain' in (dj['q-dom-none'] || {})), JSON.stringify(Object.values(dj).map(j => [j.id, j.domain])));
   _resetLocal();
+
+  // --- pelajaran-praktik (#1962): a coding practice is a local job with its tests (`check`), only for a runner that
+  // tests code (practice >= 1); the server never runs code, it only keeps a report of exactly the contract's shape
+  {
+    const B = await import('../src/brains.ts');
+    const { CHECK_JOBS, cleanCheckJob, cleanCheckResult, cleanRunner: crn } = B;
+    const job = { v: 1, mode: 'write', fn: 'countLetter', tests: [{ a: ['Axaya'], w: 3 }, { a: ['zzz'], w: 0 }, { a: [''], w: 0 }] };
+    const v11 = { version: 11, practice: 1 }, old = { version: 10 };
+    check('practice: CHECK_JOBS = 1; the runner\'s practice is kept as a whole number 0-10 (an older runner: none)',
+      CHECK_JOBS === 1 && crn(v11).practice === 1 && crn({ version: 11, practice: 99 }).practice === 10 && crn({ version: 11, practice: 'yes' }).practice === undefined && !('practice' in (crn(old) || {})));
+    const big = { ...job, tests: Array.from({ length: 20 }, (_, i) => ({ a: ['x'.repeat(400) + i], w: 'y'.repeat(400) })) };
+    check('practice: a check job is held to its contract (<= 6 KB, <= 20 tests, mode, fn an identifier, plain JSON values); anything else is no check job',
+      !!cleanCheckJob(job) && cleanCheckJob(big) === null && cleanCheckJob({ ...job, fn: 'a;b' }) === null && cleanCheckJob({ ...job, mode: 'run' }) === null && cleanCheckJob({ ...job, v: 2 }) === null
+        && cleanCheckJob({ ...job, tests: [{ a: 'x', w: 1 }] }) === null && JSON.stringify(cleanCheckJob({ ...job, extra: 'x' })).indexOf('extra') < 0);
+    // an older runner: a check job is never queued while it pulls, and one already queued never reaches it and lapses at once
+    _resetLocal(); workerPull(0, null, old);
+    const rOld = await think(qctx, cit('p1'), 'q-chk-old', { system: 's', user: 'u', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    workerPull(0, null, v11);
+    const rQ = await think(qctx, cit('p2'), 'q-chk-1', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    const toOld = workerPull(16, null, old).map(j => j.id);
+    const lapsed = await think(qctx, cit('p2'), 'q-chk-1', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    check('practice: an older runner never gets a check job: none is queued while it pulls, and one queued before lapses at once (its citizen is free, nothing waits)',
+      !rOld?.pending && rQ?.pending === true && !toOld.includes('q-chk-1') && !lapsed?.pending && !lapsed?.text && localStatus().check.lapsed >= 1 && localStatus().check.queued === 0, JSON.stringify({ rOld, rQ, toOld, lapsed, st: localStatus().check }));
+    // a runner that tests code: the job carries its tests; the answer keeps the code whole, with the runner's report
+    _resetLocal(); workerPull(0, null, v11);
+    await think(qctx, cit('p3'), 'q-chk-2', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    const handed = workerPull(16, null, v11).find(j => j.id === 'q-chk-2');
+    const code = 'Idea: count both cases\n```js\nfunction countLetter(text) {\n  let n = 0;\n  for (const ch of text.toLowerCase()) if (ch === "a") n++;\n  return n;\n}\n```\n' + '// padding\n'.repeat(250);
+    const report = { v: 1, ok: true, runs: [{ pass: 3, total: 3, results: [{ a: ['Axaya'], got: 3, w: 3, ok: true }] }], codes: ['function countLetter(text) {\n  return 1;\n}'], extra: 'dropped', evil: { __proto__: { x: 1 } } };
+    workerAnswer('q-chk-2', code, 'm', report);
+    const got = await think(qctx, cit('p3'), 'q-chk-2', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    check('practice: a runner that tests code gets the job with its tests; the answer comes back whole (new lines kept, up to 4,000 characters, never cut short) with the report, unknown fields dropped',
+      handed?.check?.fn === 'countLetter' && handed.check.tests.length === 3 && got?.text?.includes('function countLetter(text) {\n  let n = 0;') && got.text.length === Math.min(4000, code.trim().length) && got.text.length > 900
+        && got.check?.ok === true && got.check.runs[0].pass === 3 && !('extra' in got.check) && !('evil' in got.check) && got.check.codes[0].includes('\n'), JSON.stringify({ handed: handed?.check, len: got?.text?.length, chk: got?.check }));
+    // false or oversized reports are refused (the practice is then not counted): every one of these must give null
+    const fakes = {
+      passOverTotal: { v: 1, ok: true, runs: [{ pass: 5, total: 3, results: [] }], codes: [] },
+      wrongTotal: { v: 1, ok: true, runs: [{ pass: 1, total: 1, results: [] }], codes: [] },
+      threeRuns: { v: 1, ok: true, runs: [{ pass: 3, total: 3 }, { pass: 3, total: 3 }, { pass: 3, total: 3 }], codes: [] },
+      tooBig: { v: 1, ok: true, runs: [{ pass: 3, total: 3, results: [] }], codes: ['x'.repeat(2999), 'y'.repeat(2999)], error: 'z'.repeat(199), pad: 'p'.repeat(3000) },
+      longCode: { v: 1, ok: true, runs: [{ pass: 3, total: 3, results: [] }], codes: ['x'.repeat(3001)] },
+      okString: { v: 1, ok: 'true', runs: [{ pass: 3, total: 3 }], codes: [] },
+      manyResults: { v: 1, ok: true, runs: [{ pass: 3, total: 3, results: Array.from({ length: 7 }, () => ({ ok: true })) }], codes: [] },
+      fn: { v: 1, ok: true, runs: [{ pass: 3, total: 3, results: [{ a: [1], got: 1, w: 1, ok: true, err: { toString: 1 } }] }], codes: [] },
+      notV1: { v: 2, ok: true, runs: [], codes: [] },
+      badCreate: { v: 1, ok: true, runs: [], codes: [], create: { examples: [], examplesOk: 'yes', distinct: true, depends: true } },
+    };
+    const res = Object.fromEntries(Object.entries(fakes).map(([k, v]) => [k, cleanCheckResult(v, job)]));
+    _resetLocal(); workerPull(0, null, v11);
+    await think(qctx, cit('p4'), 'q-chk-3', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job }); workerPull(16, null, v11);
+    const ref0 = localStatus().check.refused; workerAnswer('q-chk-3', 'Idea: x\n```js\nfunction countLetter(){return 3}\n```', 'm', fakes.passOverTotal);
+    const g3 = await think(qctx, cit('p4'), 'q-chk-3', { system: 's', user: 'Write it', kind: 'train', paid: false, domain: 'practice_code', check: job });
+    check('practice: a false or oversized test report is refused (pass > total, a total that is not the job\'s, too many runs or results, over 8 KB, code over 3,000 characters, wrong types, not v1); the answer then carries check null and the refusal is counted',
+      Object.values(res).every(v => v === null) && g3?.text && g3.check === null && localStatus().check.refused === ref0 + 1, JSON.stringify({ res, g3: g3?.check, refused: localStatus().check.refused }));
+    // a job without tests ignores a check sent with it, and its answer stays one cleaned line of at most 900 characters
+    _resetLocal(); workerPull(0, null, v11);
+    await think(qctx, cit('p5'), 'q-nochk', { system: 's', user: 'u', kind: 'life', paid: false }); workerPull(16, null, v11);
+    workerAnswer('q-nochk', 'line one\nline two ' + 'x'.repeat(2000), 'm', fakes.passOverTotal);
+    const g5 = await think(qctx, cit('p5'), 'q-nochk', { system: 's', user: 'u', kind: 'life', paid: false });
+    check('practice: any other job is unchanged (one line, at most 900 characters, no check field)', g5?.text?.length === 900 && !g5.text.includes('\n') && !('check' in g5), JSON.stringify({ len: g5?.text?.length }));
+    // the dataset: a practice that passed its tests is kept with its lines; the practice exam's tasks never are
+    const kept = []; const pctx = { S: { day: 1 }, cfg: {}, trainExample: e => { kept.push(e); return kept.length; } };
+    B._resetPracticeBenchQuestions();
+    const nodeFs = await import('node:fs');
+    const benchQ = JSON.parse(nodeFs.readFileSync(path.join(ROOT, 'db', 'practice-bench.jsonl'), 'utf8').split('\n')[0]).q;
+    const s1 = saveExample(pctx, { question: 'You are X.\nWrite a function sumTo(n)', teacher: code, purpose: 'practice:code', domain: 'practice_code', verified: 'tests', score: 1 });
+    const s2 = saveExample(pctx, { question: 'q', teacher: 'Answer: 4', purpose: 'practice:math', domain: 'math', verified: 'tests', score: 1 });
+    const s3 = saveExample(pctx, { question: `You are Y.\n${benchQ}`, teacher: code, purpose: 'practice:code', domain: 'practice_code', verified: 'tests', score: 1 });
+    const s4 = saveExample(pctx, { question: 'You are Y.\nanother', teacher: code, purpose: 'bench', domain: 'practice_code', verified: 'tests', score: 1 });
+    check('practice: saveExample keeps a practice that passed its tests (verified tests, a practice_* domain, the code\'s lines kept); tests outside a practice domain, a practice exam task and the exam\'s purpose are refused',
+      s1 === true && kept[0]?.verified === 'tests' && kept[0].domain === 'practice_code' && kept[0].teacher.includes('\n  let n = 0;') && s2 === false && s3 === false && s4 === false && kept.length === 1, JSON.stringify({ s1, s2, s3, s4, n: kept.length }));
+    _resetLocal();
+  }
   const { cleanRunner: cr } = await import('../src/brains.ts');
   const rOk = cr({ version: 3, backend: 'llamacpp', adapter: 'philosophy', loraScale: 3.7 }), rNone = cr({ version: 3, backend: 'ollama', adapter: 'none', loraScale: 0.5 });
   const rBad = cr({ version: 3, backend: 'vllm; rm -rf', adapter: '../../etc/passwd', loraScale: 'high' });

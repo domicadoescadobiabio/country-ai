@@ -1109,6 +1109,110 @@ try {
     } finally { try { fs.rmSync(ED, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
   }
 
+  // pelajaran-praktik (#1962) on a real server: the worker's answer may carry code and a test report (more than the
+  // 8 KB of other bodies, only after the token); an older runner never gets a check job, a v11 runner does (with its
+  // tests) and the weekly practice exam starts at once for it; a profile carries practice; the practice exam's tasks
+  // appear in no GET; the gallery (creations, posters) is on /api/state but never on the live stream; /api/state's size
+  // with a full gallery is measured
+  async function practiceServerChecks() {
+    const { openStore } = await import('../src/db.ts');
+    const PD = fs.mkdtempSync(path.join(os.tmpdir(), 'country-practice-'));
+    const WT = 'smoke-worker-token-practice';
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const boot = async () => {
+      const port = await freePort();
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: PD, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, WORKER_TOKEN: WT, SSE_STATE_MS: '1000', PRACTICE_PER_MIN: '60' } });
+      let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
+      const B = `http://127.0.0.1:${port}`;
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
+      return { ch, B, log: () => log };
+    };
+    const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
+    const benchTasks = fs.readFileSync(path.join(ROOT, 'db', 'practice-bench.jsonl'), 'utf8').split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+    try {
+      let s = await boot();
+      const post = (p, body, token = WT) => fetch(s.B + p, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { 'x-worker-token': token } : {}) }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+      const pull = async runner => (await (await post('/api/worker/pull', { max: 16, model: 'smoke-runner', runner })).json()).jobs || [];
+      const sizeBefore = (await (await fetch(s.B + '/api/state')).text()).length;
+      // an older runner for a while: never a check job (the school makes no coding practice for it; nothing waits)
+      const oldJobs = []; for (let i = 0; i < 10; i++) { const js = await pull({ version: 10 }); oldJobs.push(...js); for (const j of js) await post('/api/worker/answer', { answers: [{ id: j.id, text: 'A', model: 'm' }] }); await wait(300); }
+      // the v11 runner (practice: 1): check jobs come with their tests, and the weekly practice exam starts (baseline)
+      const v11 = []; let big = null;
+      // (a check job from the school's own practice comes when its pace allows; the practice exam's come at once)
+      const schoolCheck = () => v11.some(j => j.check && /^school:practice:/.test(j.id));
+      for (let i = 0; i < 40 && !(big && v11.some(j => /^pbench:/.test(j.id))); i++) {
+        const js = await pull({ version: 11, practice: 1 }); v11.push(...js);
+        for (const j of js) {
+          if (j.check && !big) {
+            // an answer as large as the contract allows: 4,000 characters of code text and a full report (over 8 KB in all)
+            const code = `Idea: count it\n\`\`\`js\nfunction ${j.check.fn}(x) {\n${'  // a line of the solution\n'.repeat(140)}  return 1;\n}\n\`\`\``.slice(0, 4000);
+            const report = { v: 1, ok: false, runs: [{ pass: 0, total: j.check.tests.length, results: j.check.tests.slice(0, 6).map(t => ({ a: t.a, got: 'z'.repeat(300), w: t.w, ok: false })) }], codes: [code.slice(0, 2900)] };
+            const body = JSON.stringify({ answers: [{ id: j.id, text: code, model: 'm', check: report }] });
+            const r = await post('/api/worker/answer', body);
+            big = { status: r.status, bytes: body.length, accepted: (await r.json().catch(() => ({}))).accepted };
+          } else await post('/api/worker/answer', { answers: [{ id: j.id, text: j.format === 'json' ? '{"answer": 1}' : 'A', model: 'm' }] });
+        }
+        await wait(400);
+      }
+      const huge = await post('/api/worker/answer', JSON.stringify({ answers: [{ id: 'x', text: 'y'.repeat(50000) }] }));
+      const notWorker = await fetch(s.B + '/api/say', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'y'.repeat(9000) }) });
+      const noToken = await post('/api/worker/answer', { answers: [] }, '');
+      const ckinds = v11.filter(j => j.check).map(j => j.id.split(':').slice(0, 2).join(':'));
+      console.log(`  .. check jobs handed to the v11 runner: ${ckinds.length} (${[...new Set(ckinds)].join(', ')}); from the school's own practice: ${schoolCheck() ? 'yes' : 'not yet in this short run'}`);
+      check('practice: an older runner never gets a check job; a v11 runner (practice 1) gets check jobs with their tests (the practice exam\'s baseline starts at once)',
+        oldJobs.length > 0 && oldJobs.every(j => !j.check) && v11.some(j => j.check && Array.isArray(j.check.tests) && /^[A-Za-z_$]/.test(j.check.fn)) && v11.some(j => /^pbench:/.test(j.id)),
+        JSON.stringify({ old: oldJobs.length, oldChecks: oldJobs.filter(j => j.check).length, v11: v11.length, checks: ckinds, pbench: v11.filter(j => /^pbench:/.test(j.id)).length }));
+      check('practice: the worker\'s answer may be over 8 KB (code text + test report, here ' + (big?.bytes || 0) + ' bytes) after its token; over 48 KB, another route over 8 KB, or no token: refused',
+        big && big.status === 200 && big.accepted === 1 && big.bytes > 8192 && huge.status === 413 && notWorker.status === 413 && noToken.status === 401, JSON.stringify({ big, huge: huge.status, notWorker: notWorker.status, noToken: noToken.status }));
+      // the practice exam's tasks in no GET (only the runner, with its token, sees them)
+      const st = await (await fetch(s.B + '/api/state')).json();
+      const someone = st.citizens?.find(a => !a.office) || st.citizens?.[0];
+      const paths = ['/api/state', '/api/state?parts=school,bench', '/api/bench', '/api/citizens?size=200', `/api/citizens/${someone?.id}`, '/api/map', '/api/ledger?limit=500', '/api/decisions?limit=200'];
+      const texts = []; for (const p of paths) texts.push([p, await (await fetch(s.B + p)).text()]);
+      const leaks = texts.filter(([, t]) => benchTasks.some(b => t.includes(b.q.slice(0, 50)) || (b.check && t.includes(JSON.stringify(b.check.tests).slice(0, 40))))).map(([p]) => p);
+      const prof = JSON.parse(texts[4][1]).citizen;
+      const bv = JSON.parse(texts[2][1]);
+      check('practice: the practice exam\'s tasks and keys appear in no GET; /api/bench shows its progress in numbers; a profile carries practice (levels 1-5, or null before a first practice)',
+        leaks.length === 0 && bv.practice && typeof bv.practice.status === 'string' && bv.practice.tasks === 40 && 'practice' in prof && (prof.practice === null || ((prof.practice.levels === null || ['code', 'math', 'accounting', 'design'].every(k => Number.isInteger(prof.practice.levels[k])))
+          && ['code', 'math', 'accounting', 'design'].every(k => prof.practice.knows[k] === null || Number.isInteger(prof.practice.knows[k])))),
+        JSON.stringify({ leaks, bench: bv.practice, practice: prof?.practice }));
+      await stop(s.ch);
+      // a full gallery (20 creations with 1,500 characters of code each, 12 posters of 30 shapes): /api/state grows by
+      // that much (measured); the live stream never carries it
+      const store = openStore(PD); const L = store.loadState();
+      L.practice = { ...(L.practice || {}), byKind: L.practice?.byKind || {}, bench: L.practice?.bench || [],
+        creations: Array.from({ length: 20 }, (_, i) => ({ id: `tool-1-${i}`, name: `Tool ${i}`, problem: 'A small problem of my work', code: `function tool(x) {\n  // mkx-gallery-code-${i}\n${'  x = x + 1;\n'.repeat(120)}  return x;\n}`.slice(0, 1500), by: { id: L.citizens[0].id, name: L.citizens[0].name }, day: L.day })),
+        posters: Array.from({ length: 12 }, (_, i) => ({ id: `poster-1-${i}`, by: { id: L.citizens[1].id, name: L.citizens[1].name }, day: L.day, title: `Poster ${i}`, bg: '#ffffff', shapes: Array.from({ length: 30 }, (_, k) => ({ t: 'rect', x: k, y: k, w: 10, h: 10, fill: '#112233' })) })) };
+      // #1965 "knows": one citizen studied programming (skill 0.5 -> level 3) and art (0.1 -> level 1), never math or
+      // accounting; another studied none of the four and never practised. Both held, so no lesson changes them now
+      const [kn, kz] = L.citizens.filter(a => !a.office).slice(4, 6);
+      kn.school = { ...(kn.school || {}), fields: { programming: { s: 0.5, n: 4, last: Date.now() }, art: { s: 0.1, n: 1, last: Date.now() }, mkxfield: { s: 0.9, n: 2, last: Date.now() } } };
+      kz.school = { ...(kz.school || {}), fields: {} }; delete kz.pr; delete kn.pr;
+      for (const x of [kn, kz]) { x.status = 'jailed'; x.jailUntil = L.day + 5; }
+      store.saveState(L, { full: true }); store.close();
+      s = await boot();
+      const sse = await new Promise(resolve => { let buf = ''; const r = http.get(s.B + '/api/stream', res => { res.on('data', c => { buf += c; }); }); setTimeout(() => { r.destroy(); resolve(buf); }, 3500); });
+      const full = await (await fetch(s.B + '/api/state')).text(); const sch = JSON.parse(full).school;
+      const pf = await (await fetch(s.B + '/api/practice')).json();
+      const states = sse.split('\n\n').filter(b => b.startsWith('event: state')).map(b => { try { return JSON.parse(b.slice(b.indexOf('data: ') + 6)); } catch { return null; } });
+      const inState = JSON.stringify(sch?.practice?.creations || []).length + JSON.stringify(sch?.practice?.posters || []).length;
+      const whole = JSON.stringify(pf?.practice?.creations || []).length + JSON.stringify(pf?.practice?.posters || []).length;
+      console.log(`  .. /api/state: ${sizeBefore} bytes at the start, ${full.length} now (a republic that ran on), of which the gallery ${inState} bytes; the whole gallery on /api/practice: ${whole} bytes`);
+      check('practice: /api/state carries only the newest 4 creations and posters with their totals (gallery 20 / 12); GET /api/practice has the whole gallery; the live stream never carries it (no school key while it has a gallery)',
+        sch?.practice?.creations?.length === 4 && sch.practice.posters.length === 4 && sch.practice.gallery?.creations === 20 && sch.practice.gallery?.posters === 12
+          && pf?.practice?.creations?.length === 20 && pf.practice.posters.length === 12 && pf.practice.creations[0].code.includes('\n') && inState < 20000 && whole > 40000
+          && states.length >= 1 && states.every(o => o && !('school' in o)) && !sse.includes('mkx-gallery-code'),
+        JSON.stringify({ states: states.length, schoolInSse: states.filter(o => o && 'school' in o).length, inSse: sse.includes('mkx-gallery-code'), inState, whole, size: full.length }));
+      const pk1 = (await (await fetch(`${s.B}/api/citizens/${kn.id}`)).json()).citizen, pk0 = (await (await fetch(`${s.B}/api/citizens/${kz.id}`)).json()).citizen;
+      check('practice.knows (#1965): the school\'s multiple-choice level 1-5 for programming, math, accounting and art (the same as school.top), null for a field never studied; practice null when there is neither practice nor any of the four fields; never the raw records',
+        pk1?.practice?.knows && JSON.stringify(pk1.practice.knows) === JSON.stringify({ code: 3, math: null, accounting: null, design: 1 }) && pk1.practice.levels === null
+          && (pk1.school?.top || []).some(f => f.id === 'programming' && f.level === 3) && pk0 && pk0.practice === null
+          && !JSON.stringify(pk1.practice).includes('mkx') && !('fields' in pk1.practice) && !('pr' in pk1),
+        JSON.stringify({ knows: pk1?.practice, top: pk1?.school?.top, none: pk0?.practice }));
+      await stop(s.ch);
+    } finally { try { fs.rmSync(PD, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
+  }
+
   // rilis-tanpa-error R1-R3 (owner, 29 Dec: the web never shows an error during a release). A server whose load is
   // made slow on purpose (STARTING_TEST_DELAY_MS blocks the main thread, like a big database): a request that comes
   // BEFORE it is ready gets the tidy 503 "updating" page (pages), 503 JSON { starting: true } (/api), a 503 for an
@@ -2250,6 +2354,7 @@ try {
   await startingPageChecks();
   await bootReadChecks();
   await effortServerChecks();
+  await practiceServerChecks();
   // R4 (#1910): the service worker is always revalidated (no-cache); its offline page and files are plain static files
   {
     const rs = await Promise.all(['/sw.js', '/offline.html', '/offline.css', '/offline.js'].map(p => fetch(BASE + p)));

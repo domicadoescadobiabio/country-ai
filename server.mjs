@@ -14,7 +14,7 @@ import { makeLLM } from './src/llm.ts';
 import { NATION, CURRENCY, CONSTITUTION } from './src/constitution.mjs';
 import { ROLES, ROLE_ORDER, HANDBOOK, PORTFOLIO_FIELDS } from './src/roles.mjs';
 import { FOUNDERS, makeCitizen } from './src/citizens.mjs';
-import { growPopulation } from './src/population.mjs';
+import { growPopulation, fieldSkill, fieldLevel } from './src/population.mjs';
 import { CITIES, assignCity } from './src/cities.ts';
 import { tierOf, budgetState, trainBudgetState, trainPaceView, questionHash, cleanDomain, workerPull, workerAnswer, localStatus, localOnline, ladderTick, localQueueView, kidsTeachState } from './src/brains.ts';
 import { borderCheck } from './src/military.ts';
@@ -22,7 +22,8 @@ import { placeView as governmentPlace } from './src/president.ts'; // government
 import { placeView as peoplePlace, nowDoing, staffOnDuty } from './src/daily.ts'; // the people's buildings, the robot card and who is on duty (People box)
 import { jobOf, jobCounts, ALL_JOB_IDS, newsFeed } from './src/daily.ts'; // jobs and Republic News (People box, src/jobs.ts and src/news.ts)
 import { applyPolicies, policyList, policySummary, repairPolicyGrades } from './src/policies.ts'; // free policies (Nation box)
-import { benchTick, benchView, benchSummary } from './src/bench.ts';           // the daily fixed exam of the local brain (Nation box)
+import { benchTick, benchView, benchSummary, practiceBenchTick, practiceBenchStatus } from './src/bench.ts'; // the daily fixed exam of the local brain, and the weekly practice exam (Nation box)
+import { practiceOf, practiceView, FIELD_OF as PRACTICE_FIELD_OF } from './src/practice.ts'; // pelajaran-praktik: a citizen's "can do" levels on their profile, the school's gallery (People box)
 import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS, ASPIRATION_LIMITS } from './src/aspirations.ts'; // the people's aspirations (Nation box)
 import { creativeView as makersCreative } from './src/makers.ts'; // the creative numbers (People box, kreatif K8)
 import { effortOf } from './src/effort.ts'; // sebab-akibat: a citizen's way of working, on their profile (People box)
@@ -292,9 +293,14 @@ function liveState() {
   for (const k of LIVE_KEYS) if (k in c) out[k] = c[k];
   // cities: only what the header and the chart show (the full view, blocks and budgets, is the 'cities' part)
   if (Array.isArray(c.cities)) out.cities = c.cities.map(x => ({ id: x.id, name: x.name, mayor: x.mayor ?? null, residents: x.residents }));
+  // (pelajaran-praktik) the school's practice gallery (creations: code as text, posters: shapes) never rides the live
+  // stream: while school carries any of it, school stays on /api/state and ?parts=school only. Never a cut copy: the
+  // page lays each key of an event whole over what /api/state gave it, so a school without its gallery would erase it
+  const pr = c.school?.practice;
+  const gallery = pr && typeof pr === 'object' && ((Array.isArray(pr.creations) && pr.creations.length) || (Array.isArray(pr.posters) && pr.posters.length));
   let size = JSON.stringify(out).length;
   for (const k of Object.keys(c).sort()) {
-    if (k in out) continue;
+    if (k in out || (k === 'school' && gallery)) continue;
     const n = JSON.stringify(c[k] ?? null).length;
     if (n <= SSE_KEY_MAX && size + n < SSE_STATE_MAX - 200) { out[k] = c[k]; size += n + k.length + 4; }
   }
@@ -462,6 +468,30 @@ function childView(k) {
     parents: kinList(k.parents, 2), wallet: Math.round(k.wallet || 0), traits: k.traits || {},
     ...(k.lineage === 'outside' ? { lineage: 'outside' } : {}), mood, school, now: nowCard(k.id), ...effortSafe(k) };
   return withSolana(view, k);
+}
+// pelajaran-praktik on a profile (src/practice.ts practiceOf): "can do" = levels per subject (whole numbers 1-5) or
+// null before a first practice; "knows" (Frontend #1965) = the school's multiple-choice level in the subject's field
+// (programming, math, accounting, art: practice.ts FIELD_OF), the same number as the profile's school.top (fieldLevel of
+// fieldSkill, which fades a little when not studied), or null for a field this citizen never had a lesson in (never
+// the talent guess). Never the stored records (a.pr, a.school.fields). null when there is neither
+const PRACTICE_SUBJECTS = ['code', 'math', 'accounting', 'design'];
+function knowsOf(a) {
+  const fields = a?.school?.fields || {};
+  return Object.fromEntries(PRACTICE_SUBJECTS.map(s => {
+    const f = PRACTICE_FIELD_OF[s]; const rec = Object.hasOwn(fields, f) ? fields[f] : null;
+    if (!rec || typeof rec.s !== 'number' || !(Number(rec.n) > 0)) return [s, null];
+    const lv = fieldLevel(fieldSkill(a, f)); return [s, Number.isInteger(lv) && lv >= 1 && lv <= 5 ? lv : null];
+  }));
+}
+function practiceSafe(a) {
+  let levels = null, knows = null;
+  try {
+    const l = practiceOf(a)?.levels; const n = x => (Number.isInteger(x) && x >= 1 && x <= 5 ? x : 1);
+    if (l) levels = { code: n(l.code), math: n(l.math), accounting: n(l.accounting), design: n(l.design) };
+  } catch { levels = null; }
+  try { knows = knowsOf(a); } catch { knows = null; }
+  const anyKnows = knows && Object.values(knows).some(v => v != null);
+  return levels || anyKnows ? { levels, knows: knows || { code: null, math: null, accounting: null, design: null } } : null;
 }
 // sebab-akibat on a profile (src/effort.ts effortOf): only its two fixed keys, and never an error on a profile (a child,
 // a held citizen, an odd record: effort null with a short note)
@@ -680,6 +710,8 @@ async function step() {
     await timed('ladder', () => ladderTick(ctx));
     // the daily fixed exam of the local brain, in the quiet hours, local and free only (waits while it is offline)
     try { await benchTick(ctx); } catch (e) { logActivity('state', `bench: ${String(e?.message || e).slice(0, 80)}`); }
+    // the weekly practice exam (pelajaran-praktik P6): at most 2 tasks a minute, local and free only, code to a runner that tests it
+    try { await practiceBenchTick(ctx); } catch (e) { logActivity('state', `practice exam: ${String(e?.message || e).slice(0, 80)}`); }
     await timed('census', () => census());
     await timed('emitState', () => emitState()); // at most every SSE_STATE_MS, small, only when something changed
     emitNews(); // new Republic News headlines, as they are published
@@ -848,6 +880,15 @@ function trainCounts() {
   trainCountCache = { at: Date.now(), v: { total: store.trainCount(), byDomain: store.trainByDomain() } };
   return trainCountCache.v;
 }
+const GALLERY_IN_STATE = 4;
+// GET /api/practice: the school's whole practice view (src/practice.ts practiceView: levels, today, byKind, creations
+// <= 20 with their code as text, posters <= 12 as numbers and plain text, the practice exam's results), worked out at
+// most once a minute (a pass over the citizens for the levels)
+let practiceCacheS = { at: 0, view: null };
+function practiceFull() {
+  if (!practiceCacheS.view || Date.now() - practiceCacheS.at > 60000) { let v = null; try { v = practiceView(S); } catch { v = null; } practiceCacheS = { at: Date.now(), view: v }; }
+  return practiceCacheS.view;
+}
 function compactState() {
   const B = budgetState(ctx); const T = trainBudgetState(ctx);
   const out = { stats: stats(), seats: S.seats, academy: academyView(), treasury: S.treasury, policy: S.policy, econ: S.econ, day: S.day, tick: S.tick, paused: S.paused, llmUsage: llm.usage,
@@ -867,6 +908,13 @@ function compactState() {
         school: schoolPacing(), // the school's pacing in full (share now/base, behind, orShortUsd, concurrency, teacher-only counts, kept per field)
         examples: trainCounts().total, byDomain: trainCounts().byDomain, dataset: T.dataset || { kept: 0, unverified: 0, wrong: 0, duplicate: 0 } } } };
   for (const inst of INSTITUTIONS) Object.assign(out, inst.publicState?.(S) || {});
+  // (pelajaran-praktik) /api/state keeps the newest GALLERY_IN_STATE creations and posters of the school's practice and
+  // their totals; the whole gallery (20 tools with their code, 12 posters: ~56 KB) is GET /api/practice, so /api/state
+  // does not grow with it (a new object: the school's cached view is never changed)
+  if (out.school?.practice && typeof out.school.practice === 'object') {
+    const p = out.school.practice; const cr = Array.isArray(p.creations) ? p.creations : [], po = Array.isArray(p.posters) ? p.posters : [];
+    out.school = { ...out.school, practice: { ...p, creations: cr.slice(0, GALLERY_IN_STATE), posters: po.slice(0, GALLERY_IN_STATE), gallery: { creations: cr.length, posters: po.length } } };
+  }
   // free policies and the daily fixed exam, as small numbers (they ride the live stream; the lists are on
   // /api/policies and /api/bench)
   out.policies = policySummary(S); out.bench = benchSummary(S); out.aspirations = aspirationSummary(S);
@@ -1268,14 +1316,17 @@ function send(res, code, body, type = 'application/json; charset=utf-8') {
 // cut): a socket destroyed while the client is still sending makes the client see a reset instead of the 413. 64 KB
 // keeps what one request can make the server read small (Security #701).
 const BODY_MAX = 8192, BODY_DRAIN_MAX = 64 * 1024;
+// the local brain's answers (only after its WORKER_TOKEN is checked): a coding practice's answer holds up to 4,000
+// characters of code and an 8 KB test report (pelajaran-praktik), more than BODY_MAX; still well under BODY_DRAIN_MAX
+const WORKER_BODY_MAX = 48 * 1024;
 const tooLarge = () => Object.assign(new Error('body too large'), { code: 413 });
-function readBody(req) {
+function readBody(req, max = BODY_MAX) {
   return new Promise((resolve, reject) => {
     let size = 0, over = false; const chunks = [];
     req.on('data', c => {
       size += c.length;
       if (size > BODY_DRAIN_MAX) { reject(tooLarge()); req.destroy(); return; }
-      if (size > BODY_MAX) { over = true; chunks.length = 0; } else chunks.push(c);
+      if (size > max) { over = true; chunks.length = 0; } else chunks.push(c);
     });
     req.on('end', () => {
       if (over) return reject(tooLarge());
@@ -1427,10 +1478,12 @@ const server = http.createServer(async (req, res) => {
       const want = Buffer.from(CFG.workerToken || ''); const got = Buffer.from(String(req.headers['x-worker-token'] || ''));
       if (!CFG.workerToken || got.length !== want.length || !crypto.timingSafeEqual(got, want)) return send(res, 401, { error: 'worker token required' });
       if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
-      const body = await readBody(req);
+      const body = await readBody(req, p === '/api/worker/answer' ? WORKER_BODY_MAX : BODY_MAX);
       if (p === '/api/worker/pull') return send(res, 200, { jobs: workerPull(clamp(Number(body.max) || 4, 1, 16), cleanText(body.model, 60) || null, body.runner) });
       const answers = Array.isArray(body.answers) ? body.answers.slice(0, 32) : [body];
-      let ok = 0; for (const x of answers) if (x && typeof x.id === 'string' && typeof x.text === 'string' && workerAnswer(x.id, x.text, cleanText(x.model, 60) || null)) ok++;
+      // answers[i].check: the runner's test report on a coding practice (brains.ts holds it to the contract; the server
+      // never runs the code); an object only, anything else is ignored
+      let ok = 0; for (const x of answers) if (x && typeof x.id === 'string' && typeof x.text === 'string' && workerAnswer(x.id, x.text, cleanText(x.model, 60) || null, x.check && typeof x.check === 'object' && !Array.isArray(x.check) ? x.check : undefined)) ok++;
       return send(res, 200, { accepted: ok });
     }
     if (req.method === 'GET' && p === '/api/citizens') {
@@ -1501,7 +1554,7 @@ const server = http.createServer(async (req, res) => {
       // (the family part and, kreatif K10, what they founded or joined; neither = the profile exactly as before)
       let made = {}; try { made = makersOf(a); } catch { made = {}; }
       const famOnly = familySafe(a), fam = famOnly || Object.keys(made).length ? { ...(famOnly || {}), ...made } : null;
-      const eff = effortSafe(a); // sebab-akibat: { effort } or { effort: null, effortNote } (held, an official, a student)
+      const eff = { ...effortSafe(a), practice: practiceSafe(a) }; // sebab-akibat effort; pelajaran-praktik "can do" levels (null before the first practice)
       if (fam) return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...fam, ...eff, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
       // one citizen: the full mood, the people they care about, and how often they were poked today
       // + school: interests, strongest fields, today's field, talent badges (gifted), skills and the last lessons
@@ -1530,9 +1583,15 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ...v, topics: ASPIRATION_TOPICS, aspirations: v.aspirations.map(cleanAspiration) });
     }
     // the daily fixed exam: { latest, history (up to 120 days), status, questions, running }
+    if (req.method === 'GET' && p === '/api/practice') {
+      if (archiveLimited(req, res)) return;
+      const v = practiceFull();
+      return send(res, 200, v ? { practice: v } : { practice: null });
+    }
     if (req.method === 'GET' && p === '/api/bench') {
       if (archiveLimited(req, res)) return;
-      return send(res, 200, benchView(S));
+      // (pelajaran-praktik P6) the weekly practice exam's progress in numbers; its results are school.practice.bench
+      return send(res, 200, { ...benchView(S), practice: practiceBenchStatus(S) });
     }
     if (req.method === 'GET' && p === '/api/news') {
       const nq = new URL(req.url, 'http://x').searchParams.get('n');

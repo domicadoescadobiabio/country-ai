@@ -8,8 +8,9 @@
 // keeps the day it started. S.bench.history keeps the last 120 runs; each finished run is on the ledger ('bench').
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { think, localOnline, localStatus } from './brains.ts';
+import { think, localOnline, localStatus, cleanCheckJob } from './brains.ts';
 import { clamp } from './util.ts';
+import { gradeTask, taskFormat, practiceOn, P as practiceState, SUBJECTS } from './practice.ts';
 import type { Ctx, State } from './types.ts';
 
 const envNum = (k: string, d: number, lo: number, hi: number) => { const v = Number(process.env[k]); return process.env[k] != null && process.env[k] !== '' && Number.isFinite(v) ? clamp(v, lo, hi) : d; };
@@ -105,4 +106,118 @@ export function benchView(S: State, n = 120) {
 export function benchSummary(S: State) {
   const v = benchView(S, 1);
   return { latest: v.latest ? { day: v.latest.day, score: v.latest.score, total: v.latest.total } : null, status: v.status, running: v.running };
+}
+
+// ---------------------------------------------------------------- the weekly practice exam (pelajaran-praktik P6)
+// 40 fixed tasks (db/practice-bench.jsonl: 20 code, 8 math, 6 accounting, 6 design, from families never taught) put
+// to the local brain once a week in the quiet hours, and once at once after the first release that has them (the
+// baseline, before anyone has learnt from practice). Slowly: at most PRACTICE_BENCH_PER_MIN (2) handed out a minute, at
+// most 2 out at a time, lowest priority like the daily exam (behind daily life, Academy exams and votes). Code tasks go
+// with their tests to a runner that tests code (practice >= 1; the server never runs code) and wait for one; each
+// answer is judged by src/practice.ts's own checkers. A task the brain gave up on is asked again (at most 3 times, then
+// it counts as failed). The result per kind (code, math, accounting, design: right / asked) with its day and date goes
+// to S.practice.bench (/api/state.school.practice.bench) and the ledger; the tasks and their keys are never in the
+// state, an API or the training set (brains.ts saveExample refuses their words).
+export const PRACTICE_BENCH_DAYS = Math.round(envNum('PRACTICE_BENCH_DAYS', 7, 1, 60));
+export const PRACTICE_BENCH_PER_MIN = envNum('PRACTICE_BENCH_PER_MIN', 2, 0.1, 2);
+const PB_INFLIGHT = 2, PB_TRIES = 3, PB_KEEP = 60;
+export const practiceBenchFile = () => process.env.PRACTICE_BENCH_FILE || fileURLToPath(new URL('../db/practice-bench.jsonl', import.meta.url));
+let PTASKS: any[] | null | undefined;
+// the tasks, read once: only well-formed ones (a code task needs valid tests, a number an answer, a journal its
+// entries, a design its texts); null when the file is missing or holds none
+export function practiceBenchTasks() {
+  if (PTASKS !== undefined) return PTASKS;
+  try {
+    const out: any[] = [];
+    for (const line of fs.readFileSync(practiceBenchFile(), 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let x: any; try { x = JSON.parse(line); } catch { continue; }
+      if (!x || typeof x.id !== 'string' || !/^[a-z0-9_-]{1,20}$/i.test(x.id) || !(SUBJECTS as readonly string[]).includes(x.subject) || typeof x.q !== 'string' || x.q.length < 10) continue;
+      if (x.subject === 'code' && !(x.check && cleanCheckJob(x.check))) continue;
+      if (x.mode === 'number' && !Number.isFinite(Number(x.answer))) continue;
+      if (x.mode === 'journal' && !Array.isArray(x.entries)) continue;
+      if (x.subject === 'design' && !Array.isArray(x.texts)) continue;
+      out.push(x);
+    }
+    PTASKS = out.length ? out : null;
+  } catch { PTASKS = null; }
+  return PTASKS;
+}
+export const _resetPracticeBench = (file?: string) => { PTASKS = undefined; if (file) process.env.PRACTICE_BENCH_FILE = file; }; // tests
+// the run's own record (ids and outcomes only: never a task, a key or an answer's text)
+export function PB(S: State) {
+  const b = ((S as any).practiceBench ||= {});
+  b.run ??= null; b.lastDay ??= null; b.runs ??= 0;
+  return b;
+}
+const PB_EXAMINEE: any = { id: 'pbench', name: 'Republic practice exam', office: null, status: 'free', brain: null, training: [], quals: {}, traits: {} };
+const PB_SYSTEM = 'You are taking a fixed practice test. Think for yourself and answer exactly in the format asked.';
+const runnerTestsCode = () => Number(localStatus().runner?.practice) >= 1;
+// ask one task (or collect its answer): 'pending', 'retry' (the brain gave up, or the code was not tested) or the outcome
+async function askPractice(ctx: Ctx, day: number, t: any) {
+  const r: any = await think(ctx, PB_EXAMINEE, `pbench:${day}:${t.id}`, { system: PB_SYSTEM, user: t.q, kind: 'bench', format: taskFormat(t), paid: false, domain: `practice_${t.subject}`, distill: false,
+    ...(t.subject === 'code' && t.check ? { check: t.check } : {}) } as any);
+  if (r?.pending) return 'pending';
+  if (!r?.text) return 'retry';
+  let g: any; try { g = gradeTask(t, String(r.text), r.check || null); } catch { g = { ok: false }; }
+  if (t.subject === 'code' && g?.untested) return 'retry';
+  return g?.ok ? 'ok' : 'fail';
+}
+export async function practiceBenchTick(ctx: Ctx) {
+  const { S } = ctx; const b = PB(S);
+  if (!practiceOn()) { b.status = 'practice is off'; return null; }
+  const T = practiceBenchTasks(); if (!T) { b.status = 'no practice exam file'; return null; }
+  const now = Date.now();
+  if (!b.run) {
+    // the first run (the baseline) at once; then once every PRACTICE_BENCH_DAYS days, in the quiet hours
+    const first = b.lastDay == null;
+    if (!first && S.day - b.lastDay < PRACTICE_BENCH_DAYS) { b.status = 'waiting for next week'; return null; }
+    if (!first && hourNow(S, ctx.cfg?.dayMs || 86400000) < BENCH_HOUR) { b.status = 'waiting for the quiet hours'; return null; }
+    if (!localOnline()) { b.status = 'waiting for the local brain'; return null; }
+    if (!runnerTestsCode()) { b.status = 'waiting for a runner that tests code'; return null; }
+    b.run = { day: S.day, startedAt: now, baseline: first, next: 0, open: [], out: {}, tries: {}, lastAskAt: 0 };
+  }
+  const run = b.run;
+  if (!localOnline()) { b.status = 'paused: the local brain is offline'; return null; }
+  b.status = 'running';
+  const byId = new Map(T.map(t => [t.id, t]));
+  // a try the brain gave up on counts; a code task while the runner cannot test code does not (it waits for one)
+  const gaveUp = (t: any) => { if (t.subject === 'code' && !runnerTestsCode()) return; run.tries[t.id] = (run.tries[t.id] || 0) + 1; if (run.tries[t.id] >= PB_TRIES) run.out[t.id] = 'fail'; };
+  // collect what came back
+  const still: string[] = [];
+  for (const id of run.open) {
+    const t = byId.get(id); if (!t) continue;
+    const o = await askPractice(ctx, run.day, t);
+    if (o === 'pending') { still.push(id); continue; }
+    if (o === 'retry') { gaveUp(t); continue; }
+    run.out[id] = o;
+  }
+  run.open = still;
+  // hand out the next one: at most PRACTICE_BENCH_PER_MIN a minute, PB_INFLIGHT at a time; code only to a runner that tests it
+  if (run.open.length < PB_INFLIGHT && now - (run.lastAskAt || 0) >= 60000 / PRACTICE_BENCH_PER_MIN) {
+    const waiting = T.filter(t => !(t.id in run.out) && !run.open.includes(t.id) && (t.subject !== 'code' || runnerTestsCode()));
+    const t = waiting[0];
+    if (t) {
+      run.lastAskAt = now;
+      const o = await askPractice(ctx, run.day, t);
+      if (o === 'pending') run.open.push(t.id);
+      else if (o === 'retry') gaveUp(t);
+      else run.out[t.id] = o;
+    }
+  }
+  if (Object.keys(run.out).length < T.length) return { asked: Object.keys(run.out).length, total: T.length };
+  // the run is complete: right / asked per kind
+  const kinds: any = {}; for (const s of SUBJECTS) kinds[s] = { ok: 0, n: 0 };
+  for (const t of T) { const k = kinds[t.subject]; k.n++; if (run.out[t.id] === 'ok') k.ok++; }
+  const all = { ok: SUBJECTS.reduce((n, s) => n + kinds[s].ok, 0), n: T.length };
+  const entry = { day: run.day, date: new Date().toISOString().slice(0, 10), ...kinds, all, ...(run.baseline ? { baseline: true } : {}), model: localStatus().model || null, minutes: Math.round((now - run.startedAt) / 6000) / 10 };
+  const ps = practiceState(S); ps.bench.push(entry); if (ps.bench.length > PB_KEEP) ps.bench.splice(0, ps.bench.length - PB_KEEP);
+  b.lastDay = run.day; b.runs++; b.run = null; b.status = 'done';
+  ctx.record?.('practice_bench', 'state', { day: entry.day, code: kinds.code, math: kinds.math, accounting: kinds.accounting, design: kinds.design, all, baseline: !!run.baseline, model: entry.model });
+  return entry;
+}
+// the run in numbers (its status and progress), for /api/bench: never a task
+export function practiceBenchStatus(S: State) {
+  const b = PB(S); const T = practiceBenchTasks();
+  return { status: b.status || 'idle', lastDay: b.lastDay, everyDays: PRACTICE_BENCH_DAYS, tasks: T ? T.length : 0, running: b.run ? { day: b.run.day, answered: Object.keys(b.run.out || {}).length, total: T ? T.length : 0, baseline: !!b.run.baseline } : null };
 }

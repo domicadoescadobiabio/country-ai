@@ -5,6 +5,7 @@
 // Owner API keys: AES-256-GCM with BRAIN_SECRET, decrypted only in memory for a call, never
 // returned, never logged. Providers are a fixed whitelist (no user-supplied URLs).
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { cleanText, isChild } from './util.ts';
 import type { Ctx, Citizen } from './types.ts';
@@ -212,7 +213,7 @@ export function isAspirant(S, a) {
 // ---------------------------------------------------------------- the local brain (a worker on the founders' machine)
 // The worker pulls questions over HTTPS (/api/worker/pull), answers them with an open model it runs itself
 // and posts the answers back. The server never calls out to it, and it costs the treasury nothing.
-const LOCAL = { jobs: new Map(), lastPull: 0, lastAnswerAt: 0, model: null, answered: 0, reasonAnswered: 0, expired: 0, trainExpired: 0, tooLong: 0, uncollected: 0, abandoned: 0, runner: null, trainCredit: 0 };
+const LOCAL: any = { jobs: new Map(), lastPull: 0, lastAnswerAt: 0, model: null, answered: 0, reasonAnswered: 0, expired: 0, trainExpired: 0, tooLong: 0, uncollected: 0, abandoned: 0, runner: null, trainCredit: 0, checkLapsed: 0, checkRefused: 0 };
 const LOCAL_WAIT_MS = 180000, LOCAL_LEASE_MS = 90000, LOCAL_QUEUE_MAX = 400;
 // Queue priorities: aspirants 0, votes 1, other questions 2, daily life 3, school and night school 4.
 // Aspirants and votes always go first. The rest is shared: while training jobs are waiting they get
@@ -233,6 +234,8 @@ export const localOnline = () => Date.now() - LOCAL.lastPull < 20000;
 // question goes the next way (paid API within budget, memory, offline) and is counted as localBrain.tooLong.
 export const LOCAL_CTX = Math.round(envNum('LOCAL_CTX', 3072, 256, 1048576));
 const LOCAL_REPLY_TOKENS = Math.round(envNum('LOCAL_REPLY_TOKENS', 400, 0, 32768));
+// a check job's reply holds code (up to 4,000 characters): the room it needs in the context
+const LOCAL_CHECK_TOKENS = Math.round(envNum('LOCAL_CHECK_TOKENS', 1200, 0, 32768));
 // a job marked reason (think(..., { reason: true }), owner 26 Dec: a yes/no ballot answered without thinking followed
 // the order of the options, 8-0 / 0-8; thinking on the base model, no LoRA, judged it, ~581 tokens, ~40 s): the runner
 // thinks first (enable_thinking, every adapter at scale 0, up to 1,500 tokens), so it reserves 1,500 for the reply,
@@ -276,11 +279,15 @@ export function localStatus() { return { online: localOnline(), model: LOCAL.mod
   jobs: LOCAL.jobs.size, uncollected: LOCAL.uncollected, abandoned: LOCAL.abandoned, lastAnswerAt: LOCAL.lastAnswerAt || null,
   // reasoned questions (think ... reason: true): answered so far, and waiting or at the runner now
   reasonAnswered: LOCAL.reasonAnswered, reasonQueued: [...LOCAL.jobs.values()].filter(j => j.reason && j.answer == null).length,
-  queuedTrain: [...LOCAL.jobs.values()].filter(j => j.answer == null && j.priority >= TRAIN_PRIORITY).length, runner: LOCAL.runner }; }
+  queuedTrain: [...LOCAL.jobs.values()].filter(j => j.answer == null && j.priority >= TRAIN_PRIORITY).length, runner: LOCAL.runner,
+  // coding practice (numbers only): check jobs waiting, lapsed because the runner could not test code, reports refused
+  check: { queued: [...LOCAL.jobs.values()].filter(j => j.check && j.answer == null && !j.lapsed).length, lapsed: LOCAL.checkLapsed || 0, refused: LOCAL.checkRefused || 0 } }; }
 // What the runner says it is (scripts/local-brain.mjs sends it with every pull). Shown on /api/state, so only
 // known fields survive, each a clamped number or a boolean; anything else (strings, nested objects) is dropped.
 // A pull without it (a runner older than version 2) clears it, so the state always describes the live runner.
-const RUNNER_FIELDS = { version: [0, 1000, true], lifeTemperature: [0, 2, false], examTemperature: [0, 2, false], parallel: [1, 64, true], context: [0, 1048576, true] };
+// practice (pelajaran-praktik P5, runner v11): the runner tests citizens' code itself, in a locked child process on
+// the founders' machine; 0 = an older runner that cannot (it never gets a check job)
+const RUNNER_FIELDS = { version: [0, 1000, true], lifeTemperature: [0, 2, false], examTemperature: [0, 2, false], parallel: [1, 64, true], context: [0, 1048576, true], practice: [0, 10, true] };
 // a field of study handed to the runner with a job (it picks that field's LoRA adapter): plain ids only
 const LOCAL_DOMAIN_RE = /^[a-z0-9_]{1,32}$/;
 const RUNNER_ADAPTERS_MAX = 32;
@@ -314,6 +321,68 @@ export function cleanRunner(r) {
   }
   return Object.keys(out).length ? out : null;
 }
+// ---------------------------------------------------------------- practice: code tested by the runner (src/practice.ts)
+// The server NEVER runs a citizen's code, in any case: a coding practice is a local job with one more field, `check`
+// (the tests, src/practice.ts codeTask), handed only to a runner that says practice >= 1; the runner runs the model's
+// code in its own locked child process and sends back what happened (answers[i].check). The server only keeps that
+// report if its shape is exactly the contract's (types, counts, lengths; unknown fields dropped) and judges it with its
+// own rules (practice.ts judgeCode). CHECK_JOBS = 1: this server hands out check jobs (the school asks before it makes
+// coding practice). A check job nobody able takes (an older runner) lapses at once and frees its citizen.
+export const CHECK_JOBS = 1;
+export const CHECK_JOB_MAX = 6144, CHECK_RESULT_MAX = 8192, CHECK_TEXT_MAX = 4000;
+const CHECK_MODES = new Set(['write', 'fix', 'change', 'two', 'create']);
+const IDENT_RE = /^[A-Za-z_$][\w$]{0,40}$/;
+const jsonSize = v => { try { const s = JSON.stringify(v); return s === undefined ? Infinity : s.length; } catch { return Infinity; } };
+// a value inside a test or a result: JSON data only (no functions, no undefined), small
+const plainValue = v => { const n = jsonSize(v); return n !== Infinity && n <= 2000 ? JSON.parse(JSON.stringify(v)) : undefined; };
+// the job's tests, as the school made them: { v: 1, mode, fn, tests: [{ a: [...], w }] } (<= 6 KB, <= 20 tests); else null
+export function cleanCheckJob(c) {
+  if (!c || typeof c !== 'object' || Array.isArray(c) || c.v !== 1 || !CHECK_MODES.has(c.mode) || typeof c.fn !== 'string' || !IDENT_RE.test(c.fn) || !Array.isArray(c.tests) || c.tests.length > 20) return null;
+  const tests = [];
+  for (const t of c.tests) {
+    if (!t || typeof t !== 'object' || !Array.isArray(t.a) || t.a.length > 8 || !('w' in t)) return null;
+    const a = plainValue(t.a), w = plainValue(t.w); if (a === undefined || w === undefined) return null;
+    tests.push({ a, w });
+  }
+  const out = { v: 1, mode: c.mode, fn: c.fn, tests };
+  return jsonSize(out) <= CHECK_JOB_MAX ? out : null;
+}
+// the runner's report on one check job, held to the contract (src/practice.ts): { v: 1, ok, error?, runs: [{ pass, total,
+// results: [{ a, got, w, ok, err? }] }] (<= 2 runs, <= 6 results), codes: [<= 3,000 chars] (<= 2), create?: { examples:
+// [{ a, r }] (<= 6), examplesOk, distinct, depends } }, at most 8 KB; numbers that cannot be (pass > total, a total
+// that is not the job's number of tests) or anything of the wrong type: null (the practice is then not counted)
+export function cleanCheckResult(c, job = null) {
+  if (!c || typeof c !== 'object' || Array.isArray(c) || jsonSize(c) > CHECK_RESULT_MAX || c.v !== 1 || typeof c.ok !== 'boolean' || !Array.isArray(c.runs) || c.runs.length > 2) return null;
+  const nTests = Array.isArray(job?.tests) ? job.tests.length : null;
+  const int = (x, hi) => Number.isInteger(x) && x >= 0 && x <= hi;
+  const runs = [];
+  for (const r of c.runs) {
+    if (!r || typeof r !== 'object' || !int(r.pass, 100) || !int(r.total, 100) || r.pass > r.total || (nTests != null && job.mode !== 'create' && r.total !== nTests)) return null;
+    if (r.results != null && (!Array.isArray(r.results) || r.results.length > 6)) return null;
+    const results = [];
+    for (const x of r.results || []) {
+      if (!x || typeof x !== 'object' || typeof x.ok !== 'boolean' || (x.err != null && typeof x.err !== 'string')) return null;
+      const a = plainValue(x.a), got = plainValue(x.got), w = plainValue(x.w);
+      results.push({ a: a ?? null, got: got ?? null, w: w ?? null, ok: x.ok, ...(x.err != null ? { err: cleanText(x.err, 160) } : {}) });
+    }
+    runs.push({ pass: r.pass, total: r.total, results });
+  }
+  if (c.codes != null && (!Array.isArray(c.codes) || c.codes.length > 2 || c.codes.some(s => typeof s !== 'string' || s.length > 3000))) return null;
+  const out: any = { v: 1, ok: c.ok, runs, codes: (c.codes || []).map(s => keepLines(s, 3000)) };
+  if (c.error != null) { if (typeof c.error !== 'string') return null; out.error = cleanText(c.error, 200); }
+  if (c.create != null) {
+    const k = c.create;
+    if (!k || typeof k !== 'object' || Array.isArray(k) || !Array.isArray(k.examples) || k.examples.length > 6 || ['examplesOk', 'distinct', 'depends'].some(f => typeof k[f] !== 'boolean')) return null;
+    const examples = [];
+    for (const e of k.examples) { if (!e || typeof e !== 'object') return null; const a = plainValue(e.a), r = plainValue(e.r); if (a === undefined || r === undefined) return null; examples.push({ a, r }); }
+    out.create = { examples, examplesOk: k.examplesOk, distinct: k.distinct, depends: k.depends };
+  }
+  return jsonSize(out) <= CHECK_RESULT_MAX ? out : null;
+}
+// a check job's answer keeps its lines (it holds code): control characters out except new lines and tabs, \r\n -> \n,
+// at most CHECK_TEXT_MAX characters (other answers stay cleanText, 900, one line)
+const keepLines = (t, max) => String(t ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max);
+
 // Jobs whose caller stopped asking are swept here, not only when the caller asks again (16 Dec: 400 answered jobs that
 // nobody collected, e.g. a thought dropped when its citizen was detained, filled LOCAL_QUEUE_MAX by day 29; from then
 // on every new job was refused as "queue full", daily life and the school dropped each thought and started another,
@@ -338,7 +407,11 @@ export function workerPull(max = 4, model = null, runner = undefined) {
   // without thinking, and a ballot would follow the order of the options again. It still gets every other job; a
   // reasoned job nobody able takes lapses at the end of its wait like any other
   const canReason = (LOCAL.runner?.version ?? 0) >= LOCAL_REASON_RUNNER_MIN;
-  const open = [...LOCAL.jobs.values()].filter(j => j.answer == null && (!j.leasedAt || now - j.leasedAt > leaseOf(j)) && (!j.reason || canReason));
+  // a check job only to a runner that tests code (practice >= 1). A runner that cannot: every check job not out at a
+  // runner lapses now (its citizen is free at once, the school counts nothing), so none waits or holds a place
+  const canCheck = (LOCAL.runner?.practice ?? 0) >= 1;
+  if (!canCheck) for (const j of LOCAL.jobs.values()) if (j.check && j.answer == null && !j.lapsed && (!j.leasedAt || now - j.leasedAt > leaseOf(j))) { j.lapsed = true; LOCAL.checkLapsed = (LOCAL.checkLapsed || 0) + 1; }
+  const open = [...LOCAL.jobs.values()].filter(j => j.answer == null && !j.lapsed && (!j.leasedAt || now - j.leasedAt > leaseOf(j)) && (!j.reason || canReason) && (!j.check || canCheck));
   // reason jobs out at the runner now (leased, not answered, lease not over): at most LOCAL_REASON_MAX at a time
   let reasonOut = [...LOCAL.jobs.values()].filter(j => j.reason && j.answer == null && j.leasedAt && now - j.leasedAt <= leaseOf(j)).length;
   const first = open.filter(j => j.priority <= 1 && (!j.reason || reasonOut < LOCAL_REASON_MAX)).sort(byAge); // aspirants, votes, reasoned
@@ -356,7 +429,7 @@ export function workerPull(max = 4, model = null, runner = undefined) {
     }
     if (!j) break;
     // reason: true only on a job asked to think (an older runner ignores the field and answers as before)
-    j.leasedAt = now; out.push({ id: j.id, system: j.system, user: j.user, format: j.format, options: j.options, ...(j.domain ? { domain: j.domain } : {}), ...(j.reason ? { reason: true } : {}) });
+    j.leasedAt = now; out.push({ id: j.id, system: j.system, user: j.user, format: j.format, options: j.options, ...(j.domain ? { domain: j.domain } : {}), ...(j.reason ? { reason: true } : {}), ...(j.check ? { check: j.check } : {}) });
   }
   return out;
 }
@@ -364,22 +437,36 @@ export function workerPull(max = 4, model = null, runner = undefined) {
 export function _resetLocal() { LOCAL.jobs.clear(); LOCAL.trainCredit = 0; }
 // tests only: the runner stops pulling (the local brain reads offline until the next pull)
 export function _setLocalOffline() { LOCAL.lastPull = 0; }
-export function workerAnswer(id, text, model = null) {
-  const j = LOCAL.jobs.get(String(id)); if (!j || j.answer != null) return false;
+export function workerAnswer(id, text, model = null, check = undefined) {
+  const j = LOCAL.jobs.get(String(id)); if (!j || j.answer != null || j.lapsed) return false;
   // a reasoned answer keeps only what comes after the model's thinking (the runner strips it; this is the backstop)
   const t = j.reason ? String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '') : text;
-  j.answer = cleanText(t, 900); j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
+  // a check job: the code is kept whole (lines and all, up to 4,000 characters) with the runner's test report if it is
+  // well formed (else null: the practice is not counted); any other job ignores a check sent with it
+  if (j.check) {
+    j.answer = keepLines(String(t ?? '').replace(/<think>[\s\S]*?<\/think>/gi, ''), CHECK_TEXT_MAX).trim();
+    j.result = check == null ? null : cleanCheckResult(check, j.check);
+    if (check != null && j.result == null) LOCAL.checkRefused = (LOCAL.checkRefused || 0) + 1;
+  } else j.answer = cleanText(t, 900);
+  j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
   if (j.reason) LOCAL.reasonAnswered++;
   j.answeredAt = LOCAL.lastAnswerAt = Date.now();
   return true;
 }
-function askLocal(qid, a, { system, user, kind, format, options, domain = null, reason = false }, priority) {
+function askLocal(qid, a, { system, user, kind, format, options, domain = null, reason = false, check = null }, priority) {
   sweepLocal();
   let j = LOCAL.jobs.get(qid);
+  if (j?.lapsed) { LOCAL.jobs.delete(qid); LOCAL.trainExpired++; return null; } // a check job no runner could take
   if (!j) {
     if (reason) priority = Math.min(priority, 1); // a reasoned question goes first, like a vote
-    // too long for the local model's context: never queued, the caller goes the next way
-    const tokens = localTokens({ system, user, options, reason });
+    // a check job's tests, held to the contract (else it is not a check job: the caller gets nothing, nothing is queued)
+    const chk = check == null ? null : cleanCheckJob(check);
+    if (check != null && !chk) return null;
+    // ...and only while a runner that tests code is there (an older runner: no check job is queued at all)
+    if (chk && !((LOCAL.runner?.practice ?? 0) >= 1)) return null;
+    // too long for the local model's context: never queued, the caller goes the next way (a check job's reply holds
+    // code: it reserves LOCAL_CHECK_TOKENS)
+    const tokens = localTokens({ system, user, options, reason }) + (chk ? LOCAL_CHECK_TOKENS - LOCAL_REPLY_TOKENS : 0);
     if (tokens > LOCAL_CTX) { noteTooLong(kind, tokens, String(system || '').length + String(user || '').length); return { tooLong: true }; }
     const train = priority >= TRAIN_PRIORITY;
     const trainJobs = () => [...LOCAL.jobs.values()].filter(x => x.priority >= TRAIN_PRIORITY);
@@ -391,11 +478,11 @@ function askLocal(qid, a, { system, user, kind, format, options, domain = null, 
       if (!victim) return null; // use another path
       LOCAL.jobs.delete(victim.id);
     }
-    j = { id: qid, agent: a.id, system, user, format, options, kind, priority, domain: localDomain(domain), createdAt: Date.now(), leasedAt: 0, answer: null, ...(reason ? { reason: true } : {}) };
+    j = { id: qid, agent: a.id, system, user, format, options, kind, priority, domain: localDomain(domain), createdAt: Date.now(), leasedAt: 0, answer: null, ...(reason ? { reason: true } : {}), ...(chk ? { check: chk } : {}) };
     LOCAL.jobs.set(qid, j);
     return { pending: true };
   }
-  if (j.answer != null) { LOCAL.jobs.delete(qid); return { text: j.answer, engine: `local:${j.model || 'model'}` }; }
+  if (j.answer != null) { LOCAL.jobs.delete(qid); return { text: j.answer, engine: `local:${j.model || 'model'}`, ...(j.check ? { check: j.result ?? null } : {}) }; }
   // worker too slow: another path. Training waits longer (it stands behind exams and shares with daily life) and
   // simply lapses, not counted as an error.
   if (Date.now() - j.createdAt > waitOf(j)) {
@@ -628,8 +715,24 @@ export const cleanDomain = d => { const s = String(d ?? '').trim().toLowerCase()
 // exported for ctx.trainKnown (server.mjs): the school asks before paying a teacher whether the question is kept already
 export const questionHash = q => crypto.createHash('sha256').update(String(q).split(/\n\s*[A-D]\)\s/)[0].toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex');
 function datasetStats(ctx) { const T = trainBudgetState(ctx); return (T.dataset ||= { kept: 0, unverified: 0, wrong: 0, duplicate: 0 }); }
+// the practice exam's tasks (db/practice-bench.jsonl, pelajaran-praktik P6) never become training examples, whoever
+// passes them: their question texts, read once (a missing file: nothing to refuse)
+let BENCH_QS: string[] | null = null;
+export function practiceBenchQuestions() {
+  if (BENCH_QS) return BENCH_QS;
+  const out: string[] = [];
+  try {
+    const f = process.env.PRACTICE_BENCH_FILE || new URL('../db/practice-bench.jsonl', import.meta.url);
+    for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const x = JSON.parse(line); if (typeof x?.q === 'string' && x.q.length >= 40) out.push(x.q.slice(0, 200)); } catch { /* a bad line */ } }
+  } catch { /* no file */ }
+  return (BENCH_QS = out);
+}
+export const _resetPracticeBenchQuestions = () => { BENCH_QS = null; }; // tests
 export function saveExample(ctx, { question, teacher, explanation = '', student = '', score = null, teacherEngine = '', studentEngine = '', purpose = 'train', domain = null, answerKey = null, verified = null } = {} as any) {
-  const q = scrub(question, 4000), t = scrub(teacher, 4000);
+  // a practice example holds code: its lines are kept (secrets masked the same way); every other example is one line
+  const lines = verified === 'tests';
+  const q = lines ? keepLines(String(question ?? '').replace(SECRETISH, '[redacted]'), 4000).trim() : scrub(question, 4000);
+  const t = lines ? keepLines(String(teacher ?? '').replace(SECRETISH, '[redacted]'), 4000).trim() : scrub(teacher, 4000);
   if (!q || !t || typeof ctx.trainExample !== 'function') return false;
   const D = datasetStats(ctx);
   const sc = typeof score === 'number' && Number.isFinite(score) ? Math.max(0, Math.min(1, score)) : null;
@@ -641,8 +744,12 @@ export function saveExample(ctx, { question, teacher, explanation = '', student 
     how = 'key';
   } else if (verified === 'rubric' && sc != null) how = 'rubric';
   else if (verified === 'format') how = 'format'; // a behaviour example: the caller checked it has the shape a citizen's answer must have
+  // a practice that passed its tests (pelajaran-praktik P6): the tests are the check, in a practice domain only
+  else if (verified === 'tests' && /^practice_(code|math|accounting|design)$/.test(String(domain ?? ''))) how = 'tests';
   else { D.unverified++; return false; }
   const pur = scrub(purpose, 30) || 'train';
+  // the practice exam never trains the brain it measures (by purpose, and by its tasks' own words)
+  if (/^(bench|practice-bench|pbench)\b/i.test(pur) || practiceBenchQuestions().some(bq => String(question).includes(bq))) { D.bench = (D.bench || 0) + 1; return false; }
   const dom = cleanDomain(domain) || cleanDomain(pur.match(/^school:([a-z0-9_]+)/i)?.[1]) || 'general';
   const eng = scrub(teacherEngine, 80);
   const kind = /^claude:/.test(eng) ? 'claude' : /^openrouter:/.test(eng) ? 'openrouter' : 'other';
@@ -769,7 +876,10 @@ export function _resetHosted() { HOSTED.jobs.clear(); HOSTED.queue.length = 0; H
 // thought that was offered a wrong)
 // reason: true = the local brain thinks before it answers (a ballot, a hard judgement; owner 26 Dec). Only the local
 // brain is asked to: when another brain answers (paid API, memory, offline) the flag is ignored, no extra call or token
-export async function think(ctx, a, qid, { system, user, kind = 'question', format = 'text', options = null, claudeModel = null, wait = true, paid = true, domain = null, effort = null, distill = null, reason = false }) {
+// check: a coding practice's tests (src/practice.ts): the local brain only, and only a runner that tests code; the
+// answer comes back as { text, engine, check } (check: the runner's report, held to the contract, or null)
+export async function think(ctx, a, qid, { system, user, kind = 'question', format = 'text', options = null, claudeModel = null, wait = true, paid = true, domain = null, effort = null, distill = null, reason = false, check = null }) {
+  if (check != null) { paid = false; distill = false; } // a test job is never sent to a paid model, never a behaviour example
   // school (kind 'train') and night school (kind 'night'): the student answers with the free local brain only;
   // the paid teachers are teach()
   // the daily fixed exam (kind 'bench', src/bench.ts) too: local only, last in the queue like the school
@@ -817,7 +927,7 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
   // seat moves up to their own model on OpenRouter; the leadership thinks with Claude Opus.
   // 1. the local brain, free: every citizen and aspirant while it is online and its queue has room
   // school and night-school study (kind 'train' / 'night') is always last, an aspirant's included: exams and votes go first
-  const local = () => askLocal(qid, a, { system, user, kind, format, options, domain, reason: reason === true }, kind === 'train' || kind === 'night' || kind === 'bench' ? TRAIN_PRIORITY : aspirant ? 0 : kind === 'vote' ? 1 : kind === 'life' ? 3 : 2);
+  const local = () => askLocal(qid, a, { system, user, kind, format, options, domain, reason: reason === true, check }, kind === 'train' || kind === 'night' || kind === 'bench' ? TRAIN_PRIORITY : aspirant ? 0 : kind === 'vote' ? 1 : kind === 'life' ? 3 : 2);
   // a citizen's own choice answered locally: maybe also a behaviour example, in the background (never awaited)
   const behaviour = r => {
     if (!r?.text) return;

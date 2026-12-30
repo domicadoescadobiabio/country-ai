@@ -80,6 +80,71 @@ bench._resetBench(path.join(DIR, 'missing.jsonl')); S.bench.run = null; S.bench.
 await bench.benchTick(ctx);
 check('without a question file the bench says so and does nothing', bench.benchView(S).status === 'no questions file' && bench.benchView(S).questions === 0);
 
+// --- the weekly practice exam (pelajaran-praktik P6): db/practice-bench.jsonl, 40 tasks; the baseline at once, then a
+// week later in the quiet hours; at most 2 handed out a minute; code to a runner that tests code; judged by
+// src/practice.ts; per kind in S.practice.bench; never a task or key in the state or the dataset
+{
+  const PFILE = path.join(ROOT, 'db', 'practice-bench.jsonl');
+  const tasks = fs.readFileSync(PFILE, 'utf8').split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+  const count = s => tasks.filter(t => t.subject === s).length;
+  check('db/practice-bench.jsonl: 40 tasks (20 code, 8 math, 6 accounting, 6 design), ids unique, each code task with tests', tasks.length === 40 && count('code') === 20 && count('math') === 8 && count('accounting') === 6 && count('design') === 6
+    && new Set(tasks.map(t => t.id)).size === 40 && tasks.filter(t => t.subject === 'code').every(t => t.check?.tests?.length > 0 || t.check?.mode === 'create'));
+  bench._resetPracticeBench(PFILE);
+  const PS = { day: 10, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] } }; // 01:00: before the quiet hours
+  const pledger = []; let ppaid = 0;
+  const pctx = { S: PS, cfg: { dayMs: DAY }, llm: { enabled: true, askDetailed: async () => { ppaid++; return { text: 'x', cost: 0.01 }; } }, record: (kind, by, data) => pledger.push({ kind, by, data }), trainExample: () => { throw new Error('the exam must never reach the dataset'); } };
+  const OLD = { version: 10 }, V11 = { version: 11, practice: 1 };
+  brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', OLD);
+  await bench.practiceBenchTick(pctx);
+  check('practice exam: with a runner that cannot test code it waits (nothing queued)', bench.practiceBenchStatus(PS).status === 'waiting for a runner that tests code' && !PS.practiceBench.run && brains.localStatus().queued === 0, JSON.stringify(bench.practiceBenchStatus(PS)));
+  // the stand-in runner: right on every plain write task (its tests all pass), every math and accounting task; a
+  // design and a 'two' task wrong. Code reports as the runner would send them.
+  const byId = Object.fromEntries(tasks.map(t => [t.id, t]));
+  const reply = (t) => {
+    if (t.subject === 'code') { const n = t.check.tests.length; const good = t.mode === 'write'; return { text: `Idea: do it\n\`\`\`js\nfunction ${t.check.fn}() { return 1; }\n\`\`\``, check: { v: 1, ok: good, runs: [{ pass: good ? n : 0, total: n, results: [] }], codes: ['function f() { return 1; }'] } }; }
+    if (t.mode === 'number') return { text: JSON.stringify({ steps: 'add', answer: t.answer }) };
+    if (t.mode === 'journal') return { text: JSON.stringify({ entries: t.entries }) };
+    return { text: '{"bg":"#ffffff","shapes":[]}' };
+  };
+  const handedAt = []; let shift = 0; const realNow = Date.now; Date.now = () => realNow() + shift;
+  let rounds2 = 0;
+  try {
+    brains.workerPull(0, 'qwen3:8b', V11);
+    while (!(PS.practice?.bench || []).length && rounds2++ < 400) {
+      await bench.practiceBenchTick(pctx);
+      for (const j of brains.workerPull(16, 'qwen3:8b', V11)) {
+        const id = j.id.split(':').pop(); const t = byId[id]; if (!t) continue;
+        handedAt.push({ at: Date.now(), id, check: !!j.check, sub: t.subject });
+        const r = reply(t); brains.workerAnswer(j.id, r.text, 'qwen3:8b', r.check);
+      }
+      await bench.practiceBenchTick(pctx);
+      shift += 15000; brains.workerPull(0, 'qwen3:8b', V11);
+    }
+  } finally { Date.now = realNow; }
+  const e = PS.practice?.bench?.[0];
+  const writes = tasks.filter(t => t.subject === 'code' && t.mode === 'write').length;
+  check('practice exam: the baseline runs at once (before the quiet hours, the first time), all 40 tasks, judged per kind by practice.ts (code = the write tasks that passed, math 8/8, accounting 6/6, design 0/6)',
+    e && e.baseline === true && e.code.n === 20 && e.code.ok === writes && e.math.ok === 8 && e.math.n === 8 && e.accounting.ok === 6 && e.design.ok === 0 && e.design.n === 6 && e.all.n === 40 && e.day === 10 && /^\d{4}-\d\d-\d\d$/.test(e.date), JSON.stringify(e));
+  const perMin = handedAt.map((h, i) => handedAt.filter(x => x.at > h.at - 60000 && x.at <= h.at).length);
+  check('practice exam: slow (at most 2 handed out in any minute), every code task with its tests, the others without, all at the lowest priority',
+    handedAt.length === 40 && Math.max(...perMin) <= 2 && handedAt.filter(h => h.sub === 'code').every(h => h.check) && handedAt.filter(h => h.sub !== 'code').every(h => !h.check), JSON.stringify({ n: handedAt.length, max: Math.max(...perMin) }));
+  const sjson = JSON.stringify(PS);
+  check('practice exam: no task, key or answer in the state (only ids and outcomes while running, numbers after); on the ledger (practice_bench); never a paid call, never the dataset',
+    tasks.every(t => !sjson.includes(t.q.slice(0, 60))) && !sjson.includes('"tests"') && !sjson.includes('"entries"') && pledger.some(l => l.kind === 'practice_bench' && l.data.baseline === true && l.data.code.n === 20) && ppaid === 0,
+    JSON.stringify({ ledger: pledger.map(l => l.kind), paid: ppaid }));
+  await bench.practiceBenchTick(pctx);
+  PS.day = 14; PS.foundedAt = Date.now() - 4 * 3600000; await bench.practiceBenchTick(pctx);
+  const wait1 = bench.practiceBenchStatus(PS).status;
+  PS.day = 17; PS.foundedAt = Date.now() - 1 * 3600000; await bench.practiceBenchTick(pctx);
+  const wait2 = bench.practiceBenchStatus(PS).status;
+  PS.foundedAt = Date.now() - 4 * 3600000; await bench.practiceBenchTick(pctx);
+  check('practice exam: then once a week, in the quiet hours (day 14: not yet; day 17 at 01:00: waits; at 04:00: starts, not a baseline)',
+    wait1 === 'waiting for next week' && wait2 === 'waiting for the quiet hours' && PS.practiceBench.run && PS.practiceBench.run.baseline === false && PS.practiceBench.run.day === 17, JSON.stringify({ wait1, wait2, run: PS.practiceBench.run }));
+  const v = bench.practiceBenchStatus(PS);
+  check('practice exam status: numbers only (status, last day, tasks, the run), never a task', v.tasks === 40 && v.running?.total === 40 && !JSON.stringify(v).includes('function') && JSON.stringify(v).length < 300, JSON.stringify(v));
+  brains._resetLocal();
+}
+
 fs.rmSync(DIR, { recursive: true, force: true });
 console.log(`\nsmoke:bench: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
