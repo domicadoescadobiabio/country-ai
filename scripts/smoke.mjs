@@ -85,10 +85,11 @@ async function fragmentedRepublic(dir, n, kb, kidsN = 40) {
 const canon = v => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v);
 
 // node scripts/smoke.mjs --boot-bench [citizens=11400] [kb=6] [rounds=3]
-// Not a test: the boot's read of the citizens, the old way (walking the pos index, a row looked up per citizen) against
-// the new one (the table in its own order, sorted after; with and without the warm-up read), on a fragmented database
-// of production's size. Each round opens the database afresh (SQLite's own cache empty); the OS cache stays warm on a
-// PC, so the disk's random reads (Railway) are not reproduced: the numbers show the CPU side and the access pattern.
+// Not a test: the boot's read of the citizens from the volume (DB_BOOT_COPY=off) against the boot copy (the file copied
+// in 8 MB reads to the temp folder, checked, read there), on a fragmented database of production's size, and how many
+// small page reads SQLite needs for the boot's tables. A PC's disk answers a small read in microseconds and keeps an OS
+// cache, so Railway's volume (each small read a network round trip, no cache) is NOT reproduced here: the page count is
+// what the estimate for Railway rests on.
 if (process.argv.includes('--boot-bench')) {
   const [n = 11400, kb = 6, rounds = 3] = process.argv.slice(process.argv.indexOf('--boot-bench') + 1).map(Number).filter(x => x > 0);
   const { DatabaseSync } = await import('node:sqlite');
@@ -97,19 +98,60 @@ if (process.argv.includes('--boot-bench')) {
   const t0 = Date.now(); await fragmentedRepublic(dir, n, kb, 300);
   const size = fs.statSync(path.join(dir, 'country.db')).size + (fs.existsSync(path.join(dir, 'country.db-wal')) ? fs.statSync(path.join(dir, 'country.db-wal')).size : 0);
   console.log(`built ${n} citizens of ~${kb} KB (fragmented) in ${((Date.now() - t0) / 1000).toFixed(1)} s; database ${(size / 1048576).toFixed(1)} MB`);
-  const old = () => { const t = performance.now(); const db = new DatabaseSync(path.join(dir, 'country.db')); let k = 0; for (const r of db.prepare('SELECT json FROM citizens ORDER BY pos').iterate()) { JSON.parse(r.json); k++; } const hot = db.prepare('SELECT id, json FROM citizen_hot').all().length; db.close(); return { ms: performance.now() - t, k, hot }; };
-  const now = warm => { process.env.DB_WARM = warm ? '' : 'off'; const t = performance.now(); const st = openStore(dir); st.loadState(); const ls = st.loadStats(); st.close(); return { ms: performance.now() - t, ls }; };
+  const run = mode => { process.env.DB_BOOT_COPY = mode; const t = performance.now(); const st = openStore(dir); st.loadState(); const ls = st.loadStats(); st.close(); return { ms: performance.now() - t, d: ls.detail }; };
   const f = ms => `${(ms / 1000).toFixed(3)} s`;
   for (let r = 1; r <= rounds; r++) {
-    const a = old(), b = now(false), c = now(true);
-    console.log(`round ${r}: old (pos index, row per citizen) ${f(a.ms)} | new scan ${f(b.ms)} (read ${f(b.ls.detail.readMs)}, parse ${f(b.ls.detail.parseMs)}, fingerprint ${f(b.ls.detail.hashMs)}, merge hot ${f(b.ls.detail.hotMs)}, sort ${f(b.ls.detail.sortMs)}) | new scan + warm-up ${f(c.ms)} (warm ${f(c.ls.detail.warmMs)}, ${Math.round(c.ls.detail.warmMb)} MB)`);
+    const v = run('off'), c = run('');
+    console.log(`round ${r}: volume ${f(v.ms)} (read ${f(v.d.readMs)}, parse ${f(v.d.parseMs)}, fingerprint ${f(v.d.hashMs)}, merge hot ${f(v.d.hotMs)}) | boot copy ${f(c.ms)} (${c.d.source}${c.d.why ? `: ${c.d.why}` : ''}; copy ${f(c.d.copyMs)} for ${Math.round(c.d.copyMb)} MB, check ${f(c.d.verifyMs)}, read ${f(c.d.readMs)}, parse ${f(c.d.parseMs)})`);
   }
+  delete process.env.DB_BOOT_COPY;
+  // the small reads the boot needs: the pages of its tables (leaves, interior and overflow), each one read of 4 KB
+  { const db2 = new DatabaseSync(path.join(dir, 'country.db'));
+    try { const ps = db2.prepare('PRAGMA page_size').get().page_size; const pages = db2.prepare("SELECT name, count(*) AS n FROM dbstat WHERE name IN ('citizens', 'citizen_hot', 'children', 'state', 'state_parts') GROUP BY name").all();
+      const total = pages.reduce((s, p) => s + p.n, 0);
+      console.log(`page size ${ps} B; the boot's tables are ${total} pages (${pages.map(p => `${p.name} ${p.n}`).join(', ')}): ${total} small reads from the volume. At Railway's measured ~0.65 ms a small read that is ~${(total * 0.65 / 1000).toFixed(1)} s; the copy reads ${(size / 1048576).toFixed(0)} MB in ${Math.ceil(size / 8388608)} reads of 8 MB (Railway: 514 MB took 7.0 s in 4 MB reads)`);
+    } catch (e) { console.log(`(page count not available here: ${e.message})`); }
+    db2.close(); }
   // the access pattern: how far apart, in the file, consecutive rows are when walking each way (pages of 4 KB)
   const db = new DatabaseSync(path.join(dir, 'country.db'));
   let pat = null; try { const byPos = db.prepare('SELECT rowid AS r FROM citizens ORDER BY pos').all().map(x => x.r); let jumps = 0; for (let i = 1; i < byPos.length; i++) if (byPos[i] !== byPos[i - 1] + 1) jumps++; pat = { rows: byPos.length, outOfOrderSteps: jumps }; } catch { /* */ }
   db.close();
-  console.log(`walking the pos index visits the rows out of rowid order ${pat?.outOfOrderSteps} times of ${pat?.rows} (each a jump elsewhere in the file); the new scan: 0`);
+  console.log(`walking the pos index would visit the rows out of rowid order ${pat?.outOfOrderSteps} times of ${pat?.rows}; the table scan: 0`);
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  process.exit(0);
+}
+
+// node scripts/smoke.mjs --payday-bench [citizens=11500] [kb=6] [days=3]
+// Not a test: a day's turn with sebab-akibat, as the save sees it: every citizen's wallet moves (payday, living costs)
+// and every citizen's effort record changes (the daily effort roll), then a FULL save; before (ef/course in the large
+// row, as HOT_FIELDS was) and after (ef/course hot). The payday itself is simulated (the same fields change as in
+// life.ts + effort.ts); what is measured is the save: time, large rows and small rows written, MB written.
+if (process.argv.includes('--payday-bench')) {
+  const [n = 11500, kb = 6, days = 3] = process.argv.slice(process.argv.indexOf('--payday-bench') + 1).map(Number).filter(x => x > 0);
+  const { openStore, HOT_FIELDS } = await import('../src/db.ts');
+  const f = ms => `${(ms / 1000).toFixed(2)} s`;
+  for (const variant of ['before', 'after']) {
+    if (variant === 'before') { HOT_FIELDS.delete('ef'); HOT_FIELDS.delete('course'); } else { HOT_FIELDS.add('ef'); HOT_FIELDS.add('course'); }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-paydaybench-'));
+    await fragmentedRepublic(dir, n, kb, 0);
+    const st = openStore(dir); const S = st.loadState();
+    const size0 = fs.statSync(path.join(dir, 'country.db')).size;
+    const rows = [];
+    for (let d = 1; d <= days; d++) {
+      S.day = (S.day || 4) + 1;
+      for (const a of S.citizens) {
+        a.wallet = Math.round((a.wallet + 120 - 110) * 100) / 100; // payday and living costs
+        a.ef ||= { w: 's', t: S.day, nx: S.day + 3, s: [], q: 6 }; a.ef.s = [...a.ef.s, (a.id.charCodeAt(5) + d) % 3 / 2].slice(-7); a.ef.q = 2 + ((a.id.charCodeAt(6) + d) % 7);
+        if (d === 1 && a.id.endsWith('7')) a.course = { day: S.day, field: 'law', left: 2 }; else if (a.course) delete a.course;
+      }
+      const t = performance.now(); st.saveState(S, { full: true }); const ms = performance.now() - t; const sv = st.saveStats();
+      rows.push({ day: d, ms, written: sv.written, hot: sv.hot });
+    }
+    st.close();
+    const grew = (fs.statSync(path.join(dir, 'country.db')).size + (fs.existsSync(path.join(dir, 'country.db-wal')) ? fs.statSync(path.join(dir, 'country.db-wal')).size : 0) - size0) / 1048576;
+    console.log(`${variant} (ef/course ${variant === 'before' ? 'in the large row' : 'in the small hot row'}): ${rows.map(r => `day ${r.day}: full save ${f(r.ms)}, ${r.written} large rows + ${r.hot} small rows written`).join(' | ')}; file + WAL grew ${grew.toFixed(1)} MB`);
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  }
   process.exit(0);
 }
 
@@ -919,15 +961,24 @@ try {
         JSON.stringify({ before, after }));
     }
   }
-  // the boot's read of the citizens (30 Dec: 19 s on Railway): the table read in its own order and sorted by pos in
-  // memory, with an optional warm-up read of the file. Not one value may differ: every citizen and child exactly as
-  // saved (the hot rows laid over), in exactly the order the old walk along the pos index gives; the detail is logged
+  // the boot's read of the citizens (30 Dec: 19 s on Railway, 31 Dec: the warm-up did not help): the database copied
+  // to the temp folder in large reads, checked byte for byte, read there (the table in its own order, sorted by pos in
+  // memory), the copy deleted; any doubt reads the volume. Not one value may differ, whichever way it was read: every
+  // citizen, wallet and child exactly as the old walk along the pos index gives (the hot rows laid over), the whole
+  // state, and the ledger; changes still in the WAL are in it; the copy never stays behind; the detail is logged
   async function bootReadChecks() {
     const { DatabaseSync } = await import('node:sqlite');
     const { openStore } = await import('../src/db.ts');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-bootread-'));
+    const copies = fs.mkdtempSync(path.join(os.tmpdir(), 'country-bootcopies-'));
+    let live = null;
     try {
       const { all, kids } = await fragmentedRepublic(dir, 1500, 2, 40);
+      // a store still open (as the server's): ledger entries and a wallet moved, left in its WAL, not checkpointed
+      live = openStore(dir);
+      for (let i = 0; i < 5; i++) live.append({ day: 4, kind: 'smoke_boot', actor: 'smoke', data: { i } });
+      all[0].wallet += 1000; live.saveState({ v: 1, day: 4, citizens: all, children: kids }, { full: true });
+      const walBefore = fs.existsSync(path.join(dir, 'country.db-wal')) ? fs.statSync(path.join(dir, 'country.db-wal')).size : 0;
       const db = new DatabaseSync(path.join(dir, 'country.db'));
       const oldIds = db.prepare('SELECT json ->> \'$.id\' AS id FROM citizens ORDER BY pos').all().map(r => r.id);
       const oldKids = db.prepare('SELECT json ->> \'$.id\' AS id FROM children ORDER BY pos').all().map(r => r.id);
@@ -936,29 +987,126 @@ try {
       const hot = new Map(db.prepare('SELECT id, json FROM citizen_hot').all().map(r => [r.id, r.json]));
       const oldCit = db.prepare('SELECT json FROM citizens ORDER BY pos').all().map(r => { const a = JSON.parse(r.json); const h = hot.get(a.id); if (h) Object.assign(a, JSON.parse(h)); return a; });
       const oldKidRows = db.prepare('SELECT json FROM children ORDER BY pos').all().map(r => JSON.parse(r.json));
+      const ledgerRows = JSON.stringify(db.prepare('SELECT * FROM ledger ORDER BY seq').all());
       db.close();
-      const res = {};
-      for (const warm of ['off', '']) {
-        process.env.DB_WARM = warm;
+      // each way of reading: the volume (DB_BOOT_COPY=off), the boot copy, and the two automatic fallbacks (a temp folder
+      // on the volume; a temp folder that does not exist)
+      const load = (env) => {
+        for (const [k, v] of Object.entries(env)) process.env[k] = v;
         const st = openStore(dir); const L = st.loadState(); const ls = st.loadStats(); st.close();
-        res[warm || 'on'] = { L, ls };
-      }
-      delete process.env.DB_WARM;
+        for (const k of Object.keys(env)) delete process.env[k];
+        return { L, d: ls.detail };
+      };
+      const res = {
+        volume: load({ DB_BOOT_COPY: 'off' }),
+        copy: load({ DB_BOOT_COPY_DIR: copies }),
+        onVolume: load({ DB_BOOT_COPY_DIR: path.join(dir, 'tmp') }),
+        missing: load({ DB_BOOT_COPY_DIR: path.join(copies, 'does', 'not', 'exist') }),
+      };
       // byte for byte the old load's result (the same keys in the same order), and every value as it was saved
       const same = r => JSON.stringify(r.L.citizens) === JSON.stringify(oldCit) && JSON.stringify(r.L.children) === JSON.stringify(oldKidRows);
       const saved = r => JSON.stringify(r.L.citizens.map(canon)) === JSON.stringify(all.map(canon)) && JSON.stringify(r.L.children.map(canon)) === JSON.stringify(kids.map(canon));
       const order = r => r.L.citizens.map(a => a.id).join() === oldIds.join() && r.L.children.map(a => a.id).join() === oldKids.join();
       const firstDiff = (got, want) => { for (let i = 0; i < want.length; i++) { const g = canon(got[i]), w = canon(want[i]); for (const k of new Set([...Object.keys(g || {}), ...Object.keys(w || {})])) if (JSON.stringify(g?.[k]) !== JSON.stringify(w?.[k])) return { i, k, got: JSON.stringify(g?.[k])?.slice(0, 60), want: JSON.stringify(w?.[k])?.slice(0, 60) }; } return null; };
-      const d = res.on.ls.detail;
-      check('boot read (30 Dec): the citizens read in the table\'s own order and sorted by pos are byte for byte what the old load along the pos index gave (all 1,500 and 40 children, every field, the hot rows laid over), with or without the warm-up read; the fixture really is out of order on disk',
-        same(res.off) && same(res.on) && order(res.off) && order(res.on) && scanIds.join() !== oldIds.join() && res.off.ls.detail.warmMs === 0,
-        JSON.stringify({ n: res.on.L.citizens.length, kids: res.on.L.children.length, sameOff: same(res.off), sameOn: same(res.on), orderOff: order(res.off), orderOn: order(res.on) }));
+      const ways = Object.values(res);
+      const whole = JSON.stringify(res.volume.L);
+      check('boot read: from the boot copy, from the volume and through both fallbacks the state is byte for byte the same, and the citizens are byte for byte what the old load along the pos index gave (all 1,500 and 40 children, every field, the hot rows laid over, the wallet moved a moment ago still in the WAL); the fixture really is out of order on disk',
+        walBefore > 0 && ways.every(r => same(r) && order(r) && JSON.stringify(r.L) === whole) && res.copy.L.citizens[oldIds.indexOf(all[0].id)].wallet === all[0].wallet && scanIds.join() !== oldIds.join(),
+        JSON.stringify({ walBefore, ways: Object.fromEntries(Object.entries(res).map(([k, r]) => [k, { same: same(r), order: order(r), whole: JSON.stringify(r.L) === whole, n: r.L.citizens.length }])) }));
       check('boot read: every value is the one saved (citizens and children), apart from what saving itself normalises',
-        saved(res.on) || JSON.stringify(firstDiff(res.on.L.citizens, all)) === JSON.stringify(firstDiff(oldCit, all)),
-        JSON.stringify({ newLoad: firstDiff(res.on.L.citizens, all), oldLoad: firstDiff(oldCit, all), kidsNew: firstDiff(res.on.L.children, kids), kidsOld: firstDiff(oldKidRows, kids) }));
-      check('boot read: the load reports its parts (warm-up MB and time, rows, MB, hot rows, read, parse, fingerprint, merge hot, sort, children) as numbers for the boot log',
-        d && d.rows === 1500 && d.mb > 2 && d.warmMb > 1 && ['warmMs', 'hotReadMs', 'readMs', 'parseMs', 'hashMs', 'hotMs', 'sortMs', 'kidsMs'].every(k => Number.isFinite(d[k]) && d[k] >= 0), JSON.stringify(d));
-    } finally { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
+        saved(res.copy) || JSON.stringify(firstDiff(res.copy.L.citizens, all)) === JSON.stringify(firstDiff(oldCit, all)),
+        JSON.stringify({ newLoad: firstDiff(res.copy.L.citizens, all), oldLoad: firstDiff(oldCit, all), kidsNew: firstDiff(res.copy.L.children, kids), kidsOld: firstDiff(oldKidRows, kids) }));
+      check('boot read: the copy is used when it can be (checked byte for byte), and the volume is read automatically otherwise: DB_BOOT_COPY=off, a temp folder on the volume, a temp folder that cannot be made; no copy is ever left behind',
+        res.copy.d.source === 'copy' && res.copy.d.copyMb > 0 && res.volume.d.source === 'volume' && res.volume.d.why === 'DB_BOOT_COPY=off'
+          && res.onVolume.d.source === 'volume' && /on the volume/.test(res.onVolume.d.why) && res.missing.d.source === 'volume' && /copy failed/.test(res.missing.d.why)
+          && fs.readdirSync(copies).filter(f => f !== 'does').length === 0 && !fs.existsSync(path.join(dir, 'tmp')),
+        JSON.stringify({ copy: [res.copy.d.source, res.copy.d.why], volume: res.volume.d.why, onVolume: res.onVolume.d.why, missing: res.missing.d.why, left: fs.readdirSync(copies) }));
+      // the ledger and the state still on the volume afterwards: the same rows, the chain intact
+      live.close(); live = null;
+      const after = new DatabaseSync(path.join(dir, 'country.db'));
+      const ledgerAfter = JSON.stringify(after.prepare('SELECT * FROM ledger ORDER BY seq').all()); after.close();
+      const st2 = openStore(dir); const v = st2.verify(); const again = st2.loadState(); st2.close();
+      check('boot read: the ledger is the same, row for row, and its chain verifies; the state read again afterwards is the same',
+        ledgerAfter === ledgerRows && JSON.parse(ledgerRows).length === 5 && v.ok && JSON.stringify(again) === whole, JSON.stringify({ v, rows: JSON.parse(ledgerRows).length }));
+      const d = res.copy.d;
+      check('boot read: the load reports its parts (source, copy MB and time, the check, rows, MB, hot rows, read, parse, fingerprint, merge hot, sort, children) for the boot log',
+        d && d.source === 'copy' && d.rows === 1500 && d.mb > 2 && ['copyMs', 'verifyMs', 'hotReadMs', 'readMs', 'parseMs', 'hashMs', 'hotMs', 'sortMs', 'kidsMs'].every(k => Number.isFinite(d[k]) && d[k] >= 0), JSON.stringify(d));
+    } finally {
+      try { live?.close(); } catch { /* closed */ }
+      for (const x of [dir, copies]) { try { fs.rmSync(x, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
+    }
+  }
+
+  // sebab-akibat (owner, 30 Dec; Rakyat #1953-#1958): 'effort' is a state part; a profile carries effortOf (effort, or
+  // null with effortNote for a held citizen and a child, never an error); the effort record (ef) and a paid course stay
+  // private; both live in the citizen's small hot row, so the daily roll rewrites no large row. Upgrading from a
+  // database whose large rows still hold ef needs no step; the older version (0d62d52) lays the whole hot row over the
+  // large one (git: src/db.ts:292 there), so a rollback keeps ef/course, wallet and status
+  async function effortServerChecks() {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { openStore, HOT_FIELDS } = await import('../src/db.ts');
+    const U = await import('../src/util.ts');
+    const ED = fs.mkdtempSync(path.join(os.tmpdir(), 'country-effort-'));
+    const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+    const boot = async () => {
+      const port = await freePort();
+      const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: ED, TICK_SECONDS: '0.2', DAY_SECONDS: '86400', POPULATION: '24', OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN } });
+      let log = ''; ch.stdout.on('data', d => { log += String(d); }); ch.stderr.on('data', d => { log += String(d); });
+      const B = `http://127.0.0.1:${port}`;
+      for (let i = 0; i < 200; i++) { try { if ((await fetch(B + '/api/health')).ok) break; } catch { /* not listening yet */ } await wait(150); }
+      return { ch, B, log: () => log };
+    };
+    const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
+    try {
+      check('sebab-akibat: ef and course are hot fields (the daily effort roll rewrites small rows only)', HOT_FIELDS.has('ef') && HOT_FIELDS.has('course') && HOT_FIELDS.has('wallet'));
+      let s = await boot(); await wait(2500); await stop(s.ch);
+      // the database as an older save left it: the effort record and a course still inside the LARGE row (not hot)
+      const st = openStore(ED); const L = st.loadState(); st.close();
+      const [fr, held] = L.citizens.filter(a => !a.office && a.occupation !== 'student').slice(0, 2);
+      const kid = { id: U.childIdFor(fr.id, held.id, 1), name: 'Kid Effort', color: '#88aaff', status: 'free', wallet: 0, traits: {}, training: [], lessons: {}, origin: 'native', office: null, city: fr.city,
+        parents: [fr.id, held.id], childhood: { stage: 'sd', since: 1, born: L.day, lessons: 0, right: 0, recent: '' } };
+      const ef = { w: 'p', t: L.day - 2, nx: L.day + 5, s: [1, 0.5, 1], q: 6, y: 'I want my own place', h: `${L.day - 2}p`, zz: 'mkx-ef-private-01' };
+      const raw = new DatabaseSync(path.join(ED, 'country.db'));
+      const row = raw.prepare('SELECT json FROM citizens WHERE id = ?').get(fr.id);
+      const cold = JSON.parse(row.json); cold.ef = ef; cold.course = { day: L.day, field: 'law', left: 2, zz: 'mkx-course-private-01' };
+      raw.prepare('UPDATE citizens SET json = ? WHERE id = ?').run(JSON.stringify(cold), fr.id);
+      const hotH = JSON.parse(raw.prepare('SELECT json FROM citizen_hot WHERE id = ?').get(held.id).json); hotH.status = 'jailed'; hotH.jailUntil = L.day + 5;
+      raw.prepare('UPDATE citizen_hot SET json = ? WHERE id = ?').run(JSON.stringify(hotH), held.id);
+      raw.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?)').run(kid.id, 0, JSON.stringify(kid));
+      raw.close();
+      s = await boot();
+      try {
+        const g = async p => { const r = await fetch(s.B + p); return { status: r.status, text: await r.text() }; };
+        const pf = await g(`/api/citizens/${fr.id}`), ph = await g(`/api/citizens/${held.id}`), pk = await g(`/api/citizens/${kid.id}`);
+        const jf = JSON.parse(pf.text).citizen, jh = JSON.parse(ph.text).citizen, jk = JSON.parse(pk.text).citizen;
+        check('sebab-akibat: a profile carries effort (or effort null with a short effortNote); a held citizen and a child get effort null with their note, never an error',
+          pf.status === 200 && ph.status === 200 && pk.status === 200 && 'effort' in jf && (jf.effort === null ? typeof jf.effortNote === 'string' : typeof jf.effort.way === 'string' && !('effortNote' in jf))
+            && jh.effort === null && /held/.test(jh.effortNote || '') && jk.effort === null && /child/.test(jk.effortNote || ''),
+          JSON.stringify({ f: [pf.status, jf?.effort, jf?.effortNote], h: [ph.status, jh?.effort, jh?.effortNote, jh?.status], k: [pk.status, jk?.effort, jk?.effortNote] }));
+        const paths = ['/api/state', '/api/state?parts=effort,daily', '/api/citizens?size=200', '/api/citizens?lite=1&size=2000', `/api/citizens/${fr.id}`, `/api/citizens/${held.id}`, `/api/citizens/${kid.id}`, '/api/map', `/api/whereabouts?city=${fr.city}`, '/api/children'];
+        const got = []; for (const p of paths) got.push([p, await g(p)]);
+        const leaks = got.filter(([, r]) => /mkx-(ef|course)-private/.test(r.text)).map(([p]) => p);
+        const st2 = JSON.parse(got[1][1].text);
+        check('sebab-akibat: \'effort\' is a state part (/api/state?parts=effort); the stored effort record and a course never appear in any GET',
+          got.every(([, r]) => r.status === 200) && leaks.length === 0 && (!('effort' in JSON.parse(got[0][1].text)) || 'effort' in st2),
+          JSON.stringify({ leaks, bad: got.filter(([, r]) => r.status !== 200).map(([p, r]) => `${p} ${r.status}`) }));
+        await wait(2500); // a save
+      } finally { await stop(s.ch); }
+      // after the new version saved: ef and course left the large row for the small one; nothing lost on the way back
+      const raw2 = new DatabaseSync(path.join(ED, 'country.db'));
+      const c2 = JSON.parse(raw2.prepare('SELECT json FROM citizens WHERE id = ?').get(fr.id).json), h2 = JSON.parse(raw2.prepare('SELECT json FROM citizen_hot WHERE id = ?').get(fr.id).json);
+      const hh = JSON.parse(raw2.prepare('SELECT json FROM citizen_hot WHERE id = ?').get(held.id).json);
+      raw2.close();
+      // the rollback, as 0d62d52 loads: the hot row laid whole over the large one; then its own split (no ef, no course)
+      const old = Object.assign({ ...c2 }, h2);
+      const OLD_HOT = new Set([...HOT_FIELDS].filter(k => k !== 'ef' && k !== 'course'));
+      const oldCold = Object.fromEntries(Object.entries(old).filter(([k]) => !OLD_HOT.has(k))), oldHot = Object.fromEntries(Object.entries(old).filter(([k]) => OLD_HOT.has(k)));
+      check('sebab-akibat upgrade: a large row that still held ef/course (an older save) loads, and after the next save ef and course are in the small row only (no manual step)',
+        !('ef' in c2) && !('course' in c2) && h2.ef?.zz === 'mkx-ef-private-01' && 'wallet' in h2 && hh.status === 'jailed', JSON.stringify({ coldKeys: Object.keys(c2).filter(k => /ef|course/.test(k)), hotKeys: Object.keys(h2) }));
+      check('sebab-akibat rollback to 0d62d52: its load lays the whole small row over the large one, so ef/course, wallet and status are all there; its first save puts ef/course back in the large row, wallet and status stay in the small row',
+        old.ef?.zz === 'mkx-ef-private-01' && old.wallet === h2.wallet && old.status === h2.status && oldCold.ef && !('ef' in oldHot) && 'wallet' in oldHot && !('wallet' in oldCold),
+        JSON.stringify({ wallet: [old.wallet, h2.wallet], status: old.status }));
+    } finally { try { fs.rmSync(ED, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
   }
 
   // rilis-tanpa-error R1-R3 (owner, 29 Dec: the web never shows an error during a release). A server whose load is
@@ -1045,7 +1193,7 @@ try {
         await wait(300);
         const bl = (s.log().match(/\[boot\][^\n]*/) || [''])[0];
         check('R2: the boot log names each part with its time ([boot] code, open db, state, citizens, recovery, ready)',
-          /^\[boot\] code \d+\.\d s, open db \d+\.\d s, (warm db \d+\.\d s, )?state \d+\.\d s, citizens \d+\.\d s, recovery \d+\.\d s, ready \d+\.\d s$/.test(bl.trim()) && Number(bl.match(/recovery (\d+\.\d)/)?.[1]) >= 5.5, bl);
+          /^\[boot\] code \d+\.\d s, open db \d+\.\d s, (copy db \d+\.\d s, )?state \d+\.\d s, citizens \d+\.\d s, recovery \d+\.\d s, ready \d+\.\d s$/.test(bl.trim()) && Number(bl.match(/recovery (\d+\.\d)/)?.[1]) >= 5.5, bl);
         // R3: a stop tells the live streams the republic is restarting. Windows has no SIGTERM to catch (kill ends the
         // process at once), so there the handler is checked in the source; elsewhere on a real stream
         if (process.platform === 'win32') {
@@ -2101,6 +2249,7 @@ try {
   await familyServerChecks();
   await startingPageChecks();
   await bootReadChecks();
+  await effortServerChecks();
   // R4 (#1910): the service worker is always revalidated (no-cache); its offline page and files are plain static files
   {
     const rs = await Promise.all(['/sw.js', '/offline.html', '/offline.css', '/offline.js'].map(p => fetch(BASE + p)));

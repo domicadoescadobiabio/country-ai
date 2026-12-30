@@ -4,6 +4,7 @@
 //   decisions - full archive of the decision log (memory keeps only the latest 400)
 // If node:sqlite is unavailable (Node < 22.13), falls back to the JSON file + an in-state ledger.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -52,9 +53,16 @@ const CIT_ROUNDS = 8, CIT_SLICE_MIN = 1000;
 // (Rakyat #1574) and the daily-life markers that change for thousands of citizens a day: moodAt drifts with mood, the
 // school session, the work/study/act/moment days and counters; lastSpeak, mischiefDay and crimeDay are rarer but small.
 // lastSeen (Rakyat #1673): an outside agent's last visit to its home, moved at most once per 10 minutes per agent
-// (src/registry.mjs), so only the agents that called change it and a large row is no longer rewritten for it
+// (src/registry.mjs), so only the agents that called change it and a large row is no longer rewritten for it.
+// ef and course (sebab-akibat, Rakyat #1955: src/effort.ts, src/school.ts): a citizen's way of working and its daily
+// effort shares (a few dozen bytes, moved every day for almost everyone) and a paid course's lessons left (a day or two).
+// Moving a field here needs no step: a large row that still holds it is rewritten without it the first time its citizen
+// is checked, and on load the small row is laid over the large one, so the newest copy wins. An older version (0d62d52)
+// lays the whole small row over too, keeps the fields it does not know and puts them back in the large row on its first
+// save of that citizen: nothing is lost either way
 export const HOT_FIELDS = new Set(['wallet', 'debt', 'status', 'mood', 'lifeDay', 'lifeCount', 'jailUntil', 'detainedDay', 'heat', 'pokes',
-  'moodAt', 'schoolSession', 'workedDay', 'studyDay', 'studyCount', 'lastActDay', 'momentDay', 'momentOpen', 'lastSpeak', 'mischiefDay', 'crimeDay', 'lastSeen']);
+  'moodAt', 'schoolSession', 'workedDay', 'studyDay', 'studyCount', 'lastActDay', 'momentDay', 'momentOpen', 'lastSpeak', 'mischiefDay', 'crimeDay', 'lastSeen',
+  'ef', 'course']);
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 // what is known about a value JSON.stringify gave up on: how many entries it has (not its size: that is the problem)
 function sizeHint(v): string {
@@ -133,7 +141,6 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   db.exec('CREATE INDEX IF NOT EXISTS train_examples_domain ON train_examples (domain, id)');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS train_examples_qhash ON train_examples (qhash)');
   const q = {
-    load: db.prepare('SELECT json FROM state WHERE id = 1'),
     save: db.prepare('INSERT INTO state (id, json, saved_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, saved_at = excluded.saved_at'),
     last: db.prepare('SELECT seq, hash FROM ledger ORDER BY seq DESC LIMIT 1'),
     add: db.prepare('INSERT INTO ledger (seq, ts, day, kind, actor, data, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
@@ -149,26 +156,17 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
     decPageType: db.prepare('SELECT json FROM decisions WHERE type = ? AND id > ? ORDER BY id LIMIT ?'),
     decPageAgent: db.prepare('SELECT json FROM decisions WHERE agent = ? AND id > ? ORDER BY id LIMIT ?'),
     decPageBoth: db.prepare('SELECT json FROM decisions WHERE agent = ? AND type = ? AND id > ? ORDER BY id LIMIT ?'),
-    // the boot's read (30 Dec: 11,400 citizens took 19 s on Railway's disk, 0.1 s on a PC): the table in its own order
-    // (rowid: one pass over its pages), sorted by pos in memory afterwards, instead of walking the pos index and looking
-    // each row up (a random read per citizen). The same rows in the same order (a stable sort keeps pos ties in rowid
-    // order, as the index does); no change to the file
-    citScan: db.prepare('SELECT pos, json FROM citizens'),
-    kidScan: db.prepare('SELECT pos, json FROM children'),
-    partAll: db.prepare('SELECT key, json FROM state_parts'),
+    // (the boot's reads are READ_SQL below: the citizens in the table's own order, sorted by pos in memory afterwards,
+    // the same rows in the same order as the walk along the pos index, a stable sort keeping pos ties in rowid order)
     // one key of the saved state row, as JSON text (the -> operator always returns JSON); NULL when absent
     rowKey: db.prepare('SELECT json -> ? AS v FROM state WHERE id = 1'),
     partKeys: db.prepare('SELECT key FROM state_parts'),
-    // (is there any row: LIMIT 1, not a COUNT(*) over the table at every boot; rilis-tanpa-error R2)
-    partCount: db.prepare('SELECT 1 AS n FROM state_parts LIMIT 1'),
     partPut: db.prepare('INSERT INTO state_parts (key, json, saved_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, saved_at = excluded.saved_at'),
     partDel: db.prepare('DELETE FROM state_parts WHERE key = ?'),
     citPut: db.prepare('INSERT INTO citizens (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
-    hotAll: db.prepare('SELECT id, json FROM citizen_hot'),
     hotPut: db.prepare('INSERT INTO citizen_hot (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json'),
     hotDel: db.prepare('DELETE FROM citizen_hot WHERE id = ?'),
     citDel: db.prepare('DELETE FROM citizens WHERE id = ?'),
-    citCount: db.prepare('SELECT 1 AS n FROM citizens LIMIT 1'), // any citizen row (see partCount)
     // children (bayi-ai F1): their own table, written whole when changed
     kidPut: db.prepare('INSERT INTO children (id, pos, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET pos = excluded.pos, json = excluded.json'),
     kidDel: db.prepare('DELETE FROM children WHERE id = ?'),
@@ -223,40 +221,115 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
   let fullSaves = 0; // full saves since start (shutdown, one-off flags, amendments, each day rollover)
 
   // how long the last load took: the state row and its parts, then the citizens and children (the boot log, R2), and
-  // the citizens' part in detail (30 Dec): the warm-up read of the file, SQLite reading the rows, JSON.parse, the
-  // fingerprints, laying the hot rows over them, the sort by pos, the children
-  let loadStats: { stateMs: number; citizensMs: number; detail?: Record<string, number> } | null = null;
-  // Warm-up (30 Dec): one sequential read of the database file (and its WAL) before the queries, so the rows the load
-  // then reads in b-tree order come from the OS cache instead of one disk seek each. Only reads; capped by size
-  // (DB_WARM_MAX_MB, default 1024) and time (DB_WARM_MAX_MS, default 8000); DB_WARM=off turns it off
+  // the citizens' part in detail: where the rows were read from (the boot copy or the volume, and why), the copy and its
+  // check, SQLite reading the rows, JSON.parse, the fingerprints, laying the hot rows over them, the sort, the children
+  let loadStats: { stateMs: number; citizensMs: number; detail?: Record<string, any> } | null = null;
   const dbFile = path.join(dataDir, 'country.db');
-  function warmFile() {
-    const out = { warmMs: 0, warmMb: 0 };
-    if (String(process.env.DB_WARM || '').toLowerCase() === 'off') return out;
-    const maxBytes = (Number(process.env.DB_WARM_MAX_MB) > 0 ? Number(process.env.DB_WARM_MAX_MB) : 1024) * 1048576;
-    const maxMs = Number(process.env.DB_WARM_MAX_MS) > 0 ? Number(process.env.DB_WARM_MAX_MS) : 8000;
-    const t = performance.now(); const buf = Buffer.allocUnsafe(4 * 1048576); let read = 0;
-    for (const f of [dbFile, dbFile + '-wal']) {
-      let fd = -1;
+
+  // ---------------------------------------------------------------- the boot copy (31 Dec release 0d62d52)
+  // Railway's volume answers each small read over the network: SQLite reads 4 KB pages one at a time (about 29,000 for
+  // 11,400 citizens: 19 s), and reading the whole file first did not help (514 MB in 7 s, then the same 19 s: the OS
+  // keeps no cache of that volume). Large reads are fast. So at boot the database file is copied in 8 MB reads to the
+  // container's own disk (os.tmpdir(), never on the volume), checked byte for byte, the state is read from that copy
+  // with small reads that are now local, and the copy is deleted. The volume stays the only source of truth: nothing
+  // is written there but a WAL checkpoint (the same pages, moved into the file, as SQLite does by itself). Any doubt
+  // (the WAL not empty after the checkpoint, no room, the temp folder on the volume, the file changing while copied, a
+  // hash that differs, an error reading the copy): the state is read from the volume as before. DB_BOOT_COPY=off: always
+  // the volume. DB_BOOT_COPY_DIR: another folder for the copy (default the system's temp folder)
+  const READ_SQL = {
+    load: 'SELECT json FROM state WHERE id = 1',
+    partCount: 'SELECT 1 AS n FROM state_parts LIMIT 1', // is there any row (LIMIT 1, never a COUNT(*) at boot: R2)
+    partAll: 'SELECT key, json FROM state_parts',
+    citCount: 'SELECT 1 AS n FROM citizens LIMIT 1',
+    hotAll: 'SELECT id, json FROM citizen_hot',
+    citScan: 'SELECT pos, json FROM citizens',
+    kidScan: 'SELECT pos, json FROM children',
+  };
+  const prepRead = (conn: any) => Object.fromEntries(Object.entries(READ_SQL).map(([k, sql]) => [k, conn.prepare(sql)])) as Record<keyof typeof READ_SQL, any>;
+  const CHUNK = 8 * 1048576;
+  function hashFile(file: string, buf: Buffer) {
+    const h = crypto.createHash('sha1'); const fd = fs.openSync(file, 'r'); let n = 0;
+    try { for (;;) { const k = fs.readSync(fd, buf, 0, buf.length, null); if (k <= 0) break; h.update(buf.subarray(0, k)); n += k; } } finally { fs.closeSync(fd); }
+    return { hash: h.digest('hex'), bytes: n };
+  }
+  function bootCopy(): { conn?: any; dir?: string; info: Record<string, any> } {
+    const info: Record<string, any> = { source: 'volume', copyMs: 0, verifyMs: 0, copyMb: 0, why: '' };
+    if (String(process.env.DB_BOOT_COPY || '').toLowerCase() === 'off') { info.why = 'DB_BOOT_COPY=off'; return { info }; }
+    let dir = '';
+    const giveUp = (why: string) => { info.why = why; if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp */ } } return { info }; };
+    try {
+      // the WAL's pages into the file first, so the one file holds everything (nothing else writes at boot)
+      const cp: any = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      if (!cp || cp.busy !== 0) return giveUp('the WAL could not be checkpointed');
+      const walSize = () => { try { return fs.statSync(dbFile + '-wal').size; } catch { return 0; } };
+      if (walSize() !== 0) return giveUp('the WAL is not empty after the checkpoint');
+      const before = fs.statSync(dbFile);
+      const base = path.resolve(process.env.DB_BOOT_COPY_DIR || os.tmpdir());
+      const vol = path.resolve(dataDir);
+      if (base === vol || base.startsWith(vol + path.sep)) return giveUp('the temp folder is on the volume');
+      const free = (() => { try { const s: any = fs.statfsSync(base); return Number(s.bavail) * Number(s.bsize); } catch { return -1; } })();
+      if (free >= 0 && free < before.size + 64 * 1048576) return giveUp('not enough room in the temp folder');
+      // a copy left by a boot that crashed while loading is removed first (it holds the whole state; only one older
+      // than 10 minutes: another server booting on the same machine keeps its own); the new one is in a folder only
+      // this user can read (mkdtemp: 0700)
       try {
-        if (fs.statSync(f).size > maxBytes) continue;
-        fd = fs.openSync(f, 'r');
-        for (;;) { const n = fs.readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; read += n; if (performance.now() - t > maxMs) break; }
-      } catch { /* missing or unreadable: the load reads it itself */ } finally { if (fd >= 0) try { fs.closeSync(fd); } catch { /* closed */ } }
-    }
-    out.warmMs = performance.now() - t; out.warmMb = read / 1048576;
-    return out;
+        for (const f of fs.readdirSync(base)) {
+          if (!/^country-boot-[A-Za-z0-9]{6}$/.test(f)) continue;
+          const p = path.join(base, f);
+          try { if (Date.now() - fs.statSync(p).mtimeMs > 600000) fs.rmSync(p, { recursive: true, force: true }); } catch { /* gone or in use */ }
+        }
+      } catch { /* not listable */ }
+      dir = fs.mkdtempSync(path.join(base, 'country-boot-'));
+      const copy = path.join(dir, 'country.db');
+      // the copy, in large reads, hashed as it goes
+      const t = performance.now(); const buf = Buffer.allocUnsafe(CHUNK); const h = crypto.createHash('sha1'); let n = 0;
+      const src = fs.openSync(dbFile, 'r'); const dst = fs.openSync(copy, 'w');
+      try {
+        for (;;) { const k = fs.readSync(src, buf, 0, buf.length, null); if (k <= 0) break; h.update(buf.subarray(0, k)); let w = 0; while (w < k) w += fs.writeSync(dst, buf, w, k - w); n += k; }
+      } finally { fs.closeSync(src); fs.closeSync(dst); }
+      info.copyMs = performance.now() - t; info.copyMb = n / 1048576;
+      const after = fs.statSync(dbFile);
+      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || n !== before.size || walSize() !== 0) return giveUp('the file changed while it was copied');
+      // the copy read back from the local disk: the same bytes, or it is not used
+      const t2 = performance.now(); const back = hashFile(copy, buf); info.verifyMs = performance.now() - t2;
+      if (back.bytes !== n || back.hash !== h.digest('hex')) return giveUp('the copy differs from the file');
+      const conn = new sqlite.DatabaseSync(copy);
+      conn.exec('PRAGMA query_only = 1'); // the copy is only read
+      info.source = 'copy';
+      return { conn, dir, info };
+    } catch (e) { return giveUp(`the copy failed (${(e as any)?.code || (e as Error)?.name || 'error'})`); }
   }
   function loadState() {
-    const warm = warmFile();
+    const bc = bootCopy();
+    let res: { s: any; D: Record<string, any> } | null | undefined;
+    if (bc.conn) {
+      try { res = loadFrom(prepRead(bc.conn), bc.info); }
+      catch (e) {
+        // never half of one and half of the other: everything learnt from the copy is forgotten, the volume is read
+        res = undefined; bc.info.source = 'volume'; bc.info.why = `reading the copy failed (${(e as Error)?.name || 'error'})`;
+        written.clear(); writtenHot.clear(); writtenKids.clear(); partHash.clear();
+      } finally { try { bc.conn.close(); } catch { /* closed */ } try { fs.rmSync(bc.dir!, { recursive: true, force: true }); } catch { /* temp */ } }
+    }
+    if (res === undefined) res = loadFrom(prepRead(db), bc.info);
+    if (res) return res.s;
+    // one-time migration from the old JSON file (or a new republic: nothing to read)
+    loadStats = { stateMs: 0, citizensMs: 0, detail: bc.info };
+    try {
+      const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+      fs.renameSync(jsonFile, jsonFile + '.migrated');
+      return raw;
+    } catch { return null; }
+  }
+  // the state read through one connection's statements (the boot copy, or the volume); null when it holds no state
+  function loadFrom(R: Record<keyof typeof READ_SQL, any>, info: Record<string, any>): { s: any; D: Record<string, any> } | null {
     const t0 = performance.now();
-    const row = q.load.get();
-    const parts = q.partCount.get()?.n;
+    const row = R.load.get();
+    const parts = R.partCount.get()?.n;
     if (row || parts) {
       const s = row ? JSON.parse(row.json) : {};
       // the large keys have rows of their own; one that cannot be read is left out (its subsystem starts fresh). The
       // error names the kind only: a parse message quotes part of the text
-      if (parts) for (const r of q.partAll.iterate()) {
+      if (parts) for (const r of R.partAll.iterate()) {
         if (r.key in s) continue;
         try { s[r.key] = JSON.parse(r.json); partHash.set(r.key, citHash(r.json)); } catch (e) { console.error(`[state] part "${r.key}" could not be read (${(e as Error)?.name || 'error'}, ${mb(r.json?.length || 0)}); left out`); }
       }
@@ -270,18 +343,18 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
       // citizens live in their own table (10,000 of them would make the snapshot huge); older saves kept them inline.
       // One row at a time (no array of 10,000 strings), and only a fingerprint of each is kept
       const t1 = performance.now();
-      const D = { warmMs: warm.warmMs, warmMb: warm.warmMb, rows: 0, mb: 0, hotReadMs: 0, readMs: 0, parseMs: 0, hashMs: 0, hotMs: 0, sortMs: 0, kidsMs: 0 };
-      if (!Array.isArray(s.citizens) || q.citCount.get()?.n > 0) {
+      const D: Record<string, any> = { ...info, rows: 0, mb: 0, hotReadMs: 0, readMs: 0, parseMs: 0, hashMs: 0, hotMs: 0, sortMs: 0, kidsMs: 0 };
+      if (!Array.isArray(s.citizens) || R.citCount.get()?.n > 0) {
         // the small, often-changing fields live in citizen_hot (23 Dec) and win over the large row; a row saved before
         // the split still holds them itself and is rewritten without them the first time its citizen is checked
         let t = performance.now();
         const hotRows = new Map<string, string>();
-        for (const r of q.hotAll.iterate()) hotRows.set(r.id, r.json);
+        for (const r of R.hotAll.iterate()) hotRows.set(r.id, r.json);
         D.hotReadMs = performance.now() - t;
         // the rows in the table's own order (one pass), each parsed at once (no array of 10,000 strings), then sorted
         // by pos: the same list, in the same order, as the old walk along the pos index
         const got: [number, any][] = [];
-        const it = q.citScan.iterate();
+        const it = R.citScan.iterate();
         for (;;) {
           t = performance.now(); const n = it.next(); D.readMs += performance.now() - t;
           if (n.done) break;
@@ -307,7 +380,7 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
         const citIds = new Set((s.citizens || []).map(a => a?.id));
         let both = 0;
         const kids: [number, any][] = [];
-        for (const r of q.kidScan.iterate()) {
+        for (const r of R.kidScan.iterate()) {
           let a; try { a = JSON.parse(r.json); } catch { console.error('[state] a child row could not be read; left out'); continue; }
           if (!a?.id) continue;
           writtenKids.set(a.id, citHash(r.json));
@@ -320,16 +393,9 @@ export function openStore(dataDir: string, opts: { ledgerArchive?: string } = {}
         D.kidsMs = performance.now() - t;
       }
       loadStats = { stateMs: t1 - t0, citizensMs: performance.now() - t1, detail: D };
-      return s;
+      return { s, D };
     }
-    // one-time migration from the old JSON file (or a new republic: nothing to read)
-    loadStats = { stateMs: performance.now() - t0, citizensMs: 0, detail: { warmMs: warm.warmMs, warmMb: warm.warmMb } };
-    try {
-      const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
-      fs.renameSync(jsonFile, jsonFile + '.migrated');
-      loadStats = { stateMs: performance.now() - t0, citizensMs: 0 };
-      return raw;
-    } catch { return null; }
+    return null;
   }
   return {
     kind: 'sqlite',

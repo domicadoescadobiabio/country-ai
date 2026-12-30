@@ -106,9 +106,16 @@ export interface LoveCounts {
   adoptions: { asked: number; trials: number; official: number; ended: number; left: number };
   identityAsked: number;
 }
+/** sebab-akibat (src/effort.ts, the People box): a citizen's own effort record, a few dozen bytes. PRIVATE as stored
+ *  (codes and counters); the public form is effortOf() on /api/citizens/:id */
+export interface EffortRecord { w: string; t: number; nx: number; s: number[]; q: number; rc?: number; y?: string; h?: string; f?: number; k?: number; ac?: number; [k: string]: unknown }
 export interface Citizen {
   id: string;
   name: string;
+  /** sebab-akibat: the effort record (src/effort.ts); a small field kept in the citizen's hot row (src/db.ts HOT_FIELDS) */
+  ef?: EffortRecord;
+  /** sebab-akibat S6: a paid course's extra lessons, today and tomorrow at most (src/school.ts); hot row too */
+  course?: { day: number; field: string; left: number };
   model: string;
   bio: string;
   color: string;
@@ -262,6 +269,10 @@ export interface State {
   children: Citizen[];
   /** the children's numbers, under 2 KB whatever their count (src/daily.ts keeps them): births, by stage, learning */
   kids?: { v: number; births?: { total: number; day?: number; today?: number }; byStage?: Record<string, number>; measure?: any };
+  /** sebab-akibat (src/effort.ts E()): today's and this week's counters, the pay scale and school mean, the published view;
+   *  /api/state.effort is effortView() of it */
+  effort?: { since?: number | null; today?: { day: number; living: number; courses: number; wages: number }; week?: { from: number; changed: number };
+    scale?: number; schoolMean?: number; view?: any; comfort?: Record<string, number> | null; [k: string]: unknown };
   /** love in numbers (nikah-selingkuh P12): counts = running totals the People box adds to (LOVE_SHAPE in src/util.ts);
    *  yesterday = the copy taken when the day turned, the only one published (/api/state.love, under 3 -> null) */
   love?: { counts: LoveCounts; yesterday: (LoveCounts & { day: number; weeklyAsOf?: number | null; affairsAsOf?: number | null }) | null; day: number;

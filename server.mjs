@@ -23,8 +23,9 @@ import { placeView as peoplePlace, nowDoing, staffOnDuty } from './src/daily.ts'
 import { jobOf, jobCounts, ALL_JOB_IDS, newsFeed } from './src/daily.ts'; // jobs and Republic News (People box, src/jobs.ts and src/news.ts)
 import { applyPolicies, policyList, policySummary, repairPolicyGrades } from './src/policies.ts'; // free policies (Nation box)
 import { benchTick, benchView, benchSummary } from './src/bench.ts';           // the daily fixed exam of the local brain (Nation box)
-import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS, ASPIRATION_LIMITS } from './src/aspirations.ts';
-import { creativeView as makersCreative } from './src/makers.ts'; // the creative numbers (People box, kreatif K8) // the people's aspirations (Nation box)
+import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS, ASPIRATION_LIMITS } from './src/aspirations.ts'; // the people's aspirations (Nation box)
+import { creativeView as makersCreative } from './src/makers.ts'; // the creative numbers (People box, kreatif K8)
+import { effortOf } from './src/effort.ts'; // sebab-akibat: a citizen's way of working, on their profile (People box)
 import { freshAcademy, academyTick, totalSeats } from './src/academy.ts';
 import { lifeTick, payday } from './src/life.ts';
 import { INSTITUTIONS } from './src/institutions.ts';
@@ -141,8 +142,9 @@ let S = freshState();
 { // the store's own split (state row and parts, then citizens and children), when it measured them
   const ls = store.loadStats?.(); const total = performance.now() - BOOT.mark;
   if (ls && Number.isFinite(ls.stateMs) && Number.isFinite(ls.citizensMs)) {
-    // the warm-up read of the database file (src/db.ts, 30 Dec) is a part of its own when it ran
-    if (ls.detail?.warmMs > 0) BOOT.parts.push(['warm db', ls.detail.warmMs]);
+    // the boot copy of the database file to the container's disk and its check (src/db.ts) is a part of its own
+    const cp = (Number(ls.detail?.copyMs) || 0) + (Number(ls.detail?.verifyMs) || 0);
+    if (cp > 0) BOOT.parts.push(['copy db', cp]);
     BOOT.parts.push(['state', ls.stateMs], ['citizens', ls.citizensMs]); BOOT.mark = performance.now();
     BOOT.detail = ls.detail || null;
   }
@@ -282,7 +284,8 @@ const LIVE_KEYS = ['stats', 'seats', 'academy', 'command', 'treasury', 'policy',
 // the ones the running republic has.
 const STATE_PARTS = new Set(['stats', 'seats', 'academy', 'treasury', 'policy', 'econ', 'day', 'tick', 'paused', 'llmUsage', 'localBrain', 'budget',
   'applications', 'cabinet', 'audit', 'bills', 'laws', 'command', 'cities', 'homeLayout', 'court', 'daily', 'military', 'police', 'elections',
-  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations', 'kids', 'love']);
+  'orders', 'autonomy', 'training', 'underworld', 'school', 'gov', 'presidency', 'reportCards', 'policies', 'bench', 'aspirations', 'kids', 'love',
+  'effort']); // (sebab-akibat: the People box's daily.ts publishes it; src/effort.ts effortView)
 const STATE_PARTS_MAX = 16;
 function liveState() {
   const c = compactState(); const out = {};
@@ -457,8 +460,17 @@ function childView(k) {
   const c = k.childhood || {};
   const view = { id: k.id, name: k.name, color: k.color, origin: 'native', child: true, city: k.city || null, stage: c.stage, stageSince: c.since ?? null, born: c.born ?? null,
     parents: kinList(k.parents, 2), wallet: Math.round(k.wallet || 0), traits: k.traits || {},
-    ...(k.lineage === 'outside' ? { lineage: 'outside' } : {}), mood, school, now: nowCard(k.id) };
+    ...(k.lineage === 'outside' ? { lineage: 'outside' } : {}), mood, school, now: nowCard(k.id), ...effortSafe(k) };
   return withSolana(view, k);
+}
+// sebab-akibat on a profile (src/effort.ts effortOf): only its two fixed keys, and never an error on a profile (a child,
+// a held citizen, an odd record: effort null with a short note)
+function effortSafe(a) {
+  try {
+    const r = effortOf(S, a);
+    if (r && typeof r === 'object') return { effort: r.effort ?? null, ...(r.effort ? {} : { effortNote: String(r.effortNote || 'not in use').slice(0, 80) }) };
+  } catch { /* below */ }
+  return { effort: null, effortNote: 'not available' };
 }
 // a made thing as the public sees it (kreatif): fixed fields, names of people who are here (others left out). members =
 // the founder and those asked who said yes (up to 12 shown); supporters (Rakyat #1937: people whose similar idea was
@@ -1489,10 +1501,11 @@ const server = http.createServer(async (req, res) => {
       // (the family part and, kreatif K10, what they founded or joined; neither = the profile exactly as before)
       let made = {}; try { made = makersOf(a); } catch { made = {}; }
       const famOnly = familySafe(a), fam = famOnly || Object.keys(made).length ? { ...(famOnly || {}), ...made } : null;
-      if (fam) return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...fam, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
+      const eff = effortSafe(a); // sebab-akibat: { effort } or { effort: null, effortNote } (held, an official, a student)
+      if (fam) return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...fam, ...eff, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
       // one citizen: the full mood, the people they care about, and how often they were poked today
       // + school: interests, strongest fields, today's field, talent badges (gifted), skills and the last lessons
-      return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
+      return send(res, 200, { citizen: { ...withSolana(publicCitizen(a), a), ...eff, mood: moodView(a), bonds: bondsView(S, a), pokes: a.pokes?.day === S.day ? a.pokes.n : 0, school: schoolView(a), now: nowCard(a.id), reflections: reflectionsView(a), ideas: ideasView(a), aspirations: cleanAspirationsOf(a.id) } });
     }
     if (req.method === 'GET' && p === '/api/whereabouts') return handleWhereabouts(req, res);
     if (req.method === 'GET' && p === '/api/jobs') return send(res, 200, jobsView());
@@ -1772,7 +1785,11 @@ listenWhenReady(server, CFG.port, () => {
   console.log(`[boot] ${BOOT.parts.map(([n, ms]) => `${n} ${fmt(ms)}`).join(', ')}, ready ${fmt(performance.now())}`);
   // the citizens' part in detail (30 Dec: 19.1 s of 20.5 s on Railway): where the time goes, numbers only
   const d = BOOT.detail;
-  if (d && Number.isFinite(d.rows)) console.log(`[boot] citizens: ${d.rows} rows ${d.mb.toFixed(1)} MB; warm ${fmt(d.warmMs)} (${Math.round(d.warmMb)} MB), hot rows ${fmt(d.hotReadMs)}, read ${fmt(d.readMs)}, parse ${fmt(d.parseMs)}, fingerprint ${fmt(d.hashMs)}, merge hot ${fmt(d.hotMs)}, sort ${fmt(d.sortMs)}, children ${fmt(d.kidsMs)}`);
+  if (d && Number.isFinite(d.rows)) {
+    const from = d.source === 'copy' ? `from the boot copy (${Math.round(d.copyMb)} MB: copy ${fmt(d.copyMs)}, check ${fmt(d.verifyMs)})`
+      : `from the volume${d.why ? ` (${d.why})` : ''}${d.copyMs > 0 ? `, after a copy of ${fmt(d.copyMs)} that was not used` : ''}`;
+    console.log(`[boot] citizens: ${d.rows} rows ${d.mb.toFixed(1)} MB ${from}; hot rows ${fmt(d.hotReadMs)}, read ${fmt(d.readMs)}, parse ${fmt(d.parseMs)}, fingerprint ${fmt(d.hashMs)}, merge hot ${fmt(d.hotMs)}, sort ${fmt(d.sortMs)}, children ${fmt(d.kidsMs)}`);
+  }
   console.log(`node ${process.version} store=${store.kind} ledger=${store.lastSeq?.() ?? store.head().count}`);
   console.log(`${NATION} on http://localhost:${CFG.port}  engine=${llm.label}  tick=${S.tickSec}s  day=${CFG.dayMs / 1000}s  institutions=${INSTITUTIONS.map(i => i.id).join(',')}`);
 });
