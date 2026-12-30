@@ -44,6 +44,7 @@ suite "smoke: policies and their grades (Node)" scripts/smoke-policies.mjs
 suite "smoke: the local brain benchmark (Node)" scripts/smoke-bench.mjs
 suite "smoke: citizens' aspirations (Node)" scripts/smoke-aspirations.mjs
 suite "smoke: makers and their ideas (Node)" scripts/smoke-makers.mjs
+suite "smoke: effort and reward (Node)" scripts/smoke-effort.mjs
 
 if (( ${#failed[@]} )); then die "failed: ${failed[*]}"; fi
 ok "all checks passed"
