@@ -867,6 +867,9 @@ function showAgent(a, keepBonds) {
   const pk = kid ? 0 : rec?.pokes?.n ?? a.pokesToday; if (pk) rows.push(['Poked today', `${pk}×`]);
   const info = isReal(a) ? (rec || citizen(a.id)) : null; // goal and reputation from the citizen record
   if (typeof info?.reputation === 'number') rows.push(['Reputation', `${Math.round(info.reputation * 100)}%`]);
+  // their way of living (sebab-akibat): the name of the way and what it pays, when the record carries it
+  const ef = rec?.effort && typeof rec.effort === 'object' ? rec.effort : null; const WAYS = { push: 'Work hard', steady: 'Steady', people: 'People first', easy: 'Easy life' };
+  if (ef && WAYS[ef.way]) { const f = Number(ef.payFactor); const r = Number.isFinite(f) && f >= 0 ? Math.round(f * 10) / 10 : null; rows.push(['Way of living', `${WAYS[ef.way]}${r == null ? '' : r === 1 ? ' · the usual wage' : ` · ${r}x the usual wage`}`]); }
   body.append(h('div', { class: 'kv' }, rows.flatMap(([k, v]) => [h('span', { text: k }), h('b', { text: v })])));
   // their family (bayi-ai): partner, parents, children, each opens their card
   const fam = isReal(a) ? familyBlock(rec, kid) : null; if (fam) body.append(...fam);
@@ -1549,7 +1552,7 @@ async function boot() {
   if (qs.get('selftest') === 'love') setTimeout(loveTest, 1500);
   if (qs.get('selftest') === 'family') setTimeout(familyTest, 1500);
   // made-up data on screen (family, love, births) says so loudly on any address but this computer's (Security run 1596)
-  if (['family', 'love', 'births'].includes(qs.get('selftest')) && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
+  if (['family', 'love', 'births', 'effort'].includes(qs.get('selftest')) && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname))
     document.body.append(h('div', { class: 'test-ribbon', role: 'status', text: `TEST · made-up ${qs.get('selftest')} data on this page only · not the republic's real numbers` }));
   $('#lyShadows').checked = false; setShadows(false);
   $('#lyShadows').addEventListener('change', e => setShadows(e.target.checked));

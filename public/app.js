@@ -636,6 +636,8 @@ const PANELS = {
     const fam = familyCard(a); if (fam) out.push(fam);
     // what they made happen with others (kreatif K10): founded / joined, only things made real; none = no card
     const mk = madeCard(a); if (mk) out.push(mk);
+    // their way of living and what it brings (sebab-akibat); nothing on an older server
+    const ef = effortProfileCard(a); if (ef) out.splice(1, 0, ef);
     // their Solana wallet, part of their identity (owner, 27 Dec); nothing at all without one or on an older server
     const sol = solanaCard(a.solana); if (sol) out.push(sol);    // the week's goal: chosen by the citizen from a menu, progress measured by the server from what happened
     const g = a.goal;
@@ -762,7 +764,7 @@ const PANELS = {
       h('button', { type: 'button', text: 'next ›', disabled: res.page * res.size >= res.total, onclick: () => { st.cq.page++; searchCitizens(); } })) : h('p', { text: 'Loading…' });
     if (!res) searchCitizens();
     const notable = st.citizens.filter(a => a.office).sort((x, y) => x.office.localeCompare(y.office));
-    return [summary, ...((c => (c ? [c] : []))(childrenCard())), ...(st.daily?.romance || st.love ? [relationshipsCard(st.daily?.romance, st.love)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
+    return [summary, ...((c => (c ? [c] : []))(effortCard())), ...((c => (c ? [c] : []))(childrenCard())), ...(st.daily?.romance || st.love ? [relationshipsCard(st.daily?.romance, st.love)] : []), h('div', { class: 'card' }, h('h4', { text: 'Find a citizen' }), input, city, jobSel, pager, h('div', { class: 'citizens-list' }, (res?.citizens || []).map(row))),
       h('div', { class: 'card' }, h('h4', { text: `Office holders (${notable.length})` }), h('div', { class: 'citizens-list' }, notable.map(row)))];
   },
   me() {
@@ -1166,6 +1168,75 @@ function aspirationCard(x) {
   }
   return card;
 }
+// ------------------------------------------------------------ effort and reward (sebab-akibat, owner 30 Dec)
+// Each citizen chooses a way of living once a week with their own brain; what they then do sets what they earn, how
+// many thoughts a day they get and how comfortable they live. /api/state.effort (the country) and citizen.effort (one
+// person). Nothing shows while the server does not send it (an older server, or the rule switched off). The words name
+// the way of living, never judge the person. The "why" is the citizen's own text: set as text only.
+const WAY = { push: 'Work hard', steady: 'Steady', people: 'People first', easy: 'Easy life' };
+const WAY_NOTE = { push: 'works and studies as much as they can', steady: 'a steady, ordinary week', people: 'puts helping others first', easy: 'takes it easy and rests a lot' };
+const COMFORT = { struggling: 'Struggling', modest: 'Modest', comfortable: 'Comfortable', wealthy: 'Wealthy' };
+const effNum = v => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+function effortCard() {
+  const E = st.effort && typeof st.effort === 'object' ? st.effort : null;
+  if (!E || E.on === false) return null;
+  const card = h('div', { class: 'card effort' }, h('h4', { text: `Effort and reward${st.effortTest ? ' (example data)' : ''}` }),
+    h('p', { class: 'note-small', text: 'Once a week every citizen chooses how to live, with their own brain. Each choice has its results: what they earn, how many thoughts a day they get, and how comfortable their life is.' }));
+  // (#1957) just after the release the rule is on but nothing is counted yet: one short line, no empty table
+  const ways = E.byWay && typeof E.byWay === 'object' ? Object.keys(WAY).filter(w => E.byWay[w] && typeof E.byWay[w] === 'object') : [];
+  if (!ways.length) { card.append(h('p', { text: 'The first count comes with tomorrow\'s payday.' })); return card; }
+  // a way nobody lives right now is {n: 0, wallet/pay/thoughts: null}: a dash, never 0 or NaN
+  const dash = v => (v == null ? '-' : v);
+  const one = v => (Math.round(v * 10) / 10).toLocaleString('en');
+  const row = (cells, head = false) => h('div', { class: `eff-row${head ? ' head' : ''}` }, ...cells.map(c => h('span', { text: c })));
+  // pay is the wage FACTOR (1 = the usual wage, before tax), shown as "1.4x"
+  card.append(h('div', { class: 'eff-table' }, row(['Way of living', 'Citizens', 'Median wallet (CAI)', 'Pay vs usual wage', 'Thoughts a day'], true),
+    ...ways.map(w => { const b = E.byWay[w]; const n = effNum(b.n), wal = effNum(b.wallet), pay = effNum(b.pay), th = effNum(b.thoughts);
+      return row([WAY[w], dash(n == null ? null : Math.round(n).toLocaleString('en')), dash(wal == null ? null : Math.round(wal).toLocaleString('en')), dash(pay == null || pay < 0 ? null : `${one(pay)}x`), dash(th == null ? null : one(th))]); })),
+    h('p', { class: 'note-small', text: '1x is the usual wage, before tax.' }));
+  const C = E.comfort && typeof E.comfort === 'object' ? E.comfort : null;
+  if (C && Object.keys(COMFORT).some(k => effNum(C[k]) != null)) card.append(h('h4', { class: 'sub', text: 'How comfortable they live' }),
+    kv(Object.keys(COMFORT).filter(k => effNum(C[k]) != null).map(k => [COMFORT[k], Math.round(effNum(C[k])).toLocaleString('en')])));
+  const changed = effNum(E.changedThisWeek);
+  if (changed != null) card.append(h('p', { class: 'note-small', text: `${Math.round(changed).toLocaleString('en')} changed their way of living this week.` }));
+  return card;
+}
+// the usual wage as a factor: "earns 1.6x the usual wage", "earns the usual wage", "earns 0.4x the usual wage"
+const payWords = f => { const x = effNum(f); if (x == null || x < 0) return null; const r = Math.round(x * 10) / 10; return r === 1 ? 'earns the usual wage' : `earns ${r}x the usual wage`; };
+function effortProfileCard(a) {
+  const e = a.effort && typeof a.effort === 'object' ? a.effort : null;
+  if (!e) return typeof a.effortNote === 'string' && a.effortNote ? h('div', { class: 'card' }, h('h4', { text: 'Way of living' }), h('p', { class: 'note-small', text: a.effortNote.slice(0, 200) })) : null;
+  if (!WAY[e.way]) return null;
+  const share = effNum(e.share7), th = effNum(e.thoughtsPerDay);
+  const card = h('div', { class: `card effort w-${e.way}` }, h('h4', {}, 'Way of living', st.effortTest && String(a.id).startsWith('test-') ? h('small', { text: ' (example)' }) : null),
+    h('div', { class: 'eff-way' }, h('b', { text: WAY[e.way] }), h('small', { text: ` · ${WAY_NOTE[e.way]}` })),
+    typeof e.why === 'string' && e.why ? h('p', { class: 'lesson', text: `In their words: "${e.why.slice(0, 120)}"` }) : null,
+    kv([...(share != null ? [['Effort over 7 days', `${Math.round(Math.min(1, Math.max(0, share)) * 100)}%`]] : []), ...(payWords(e.payFactor) ? [['Pay', payWords(e.payFactor)]] : []),
+      ...(th != null ? [['Thoughts a day', (Math.round(th * 10) / 10).toLocaleString('en')]] : []), ...(COMFORT[e.comfort] ? [['Life', COMFORT[e.comfort]]] : []),
+      ...(Number.isInteger(e.since) ? [['Chosen on', `day ${e.since}`]] : []), ...(Number.isInteger(e.nextChoiceDay) ? [['Next choice', `day ${e.nextChoiceDay}`]] : [])]));
+  const hist = (Array.isArray(e.history) ? e.history : []).filter(x => x && WAY[x.way] && Number.isInteger(x.day)).slice(-6);
+  if (hist.length) card.append(h('h4', { class: 'sub', text: 'Earlier choices' }), h('p', { class: 'eff-hist', text: hist.map(x => `day ${x.day}: ${WAY[x.way]}`).join(' · ') }));
+  return card;
+}
+// ?selftest=effort: made-up numbers and one made-up citizen (marked as an example), to see the section before the
+// republic has them; nothing is sent anywhere
+function effortTest() {
+  st.effortTest = true;
+  // (&first=1: just after the release, nothing counted yet; otherwise a week in, with one way nobody lives: dashes)
+  st.effortFake = new URLSearchParams(location.search).has('first') ? { on: true, since: 1, avg: null, ways: null, byWay: null, comfort: null, livingPaidToday: null, coursesToday: null, changedThisWeek: null }
+    : { on: true, since: 1, avg: 0.62, ways: { push: 412, steady: 980, people: 0, easy: 289 },
+      byWay: { push: { n: 412, wallet: 11717, pay: 1.6, thoughts: 7.4, skill: 2.6 }, steady: { n: 980, wallet: 10016, pay: 1.0, thoughts: 5.8, skill: 2.1 }, people: { n: 0, wallet: null, pay: null, thoughts: null, skill: null }, easy: { n: 289, wallet: 5103, pay: 0.35, thoughts: 2.6, skill: 1.4 } },
+      comfort: { struggling: 37, modest: 520, comfortable: 1180, wealthy: 245 }, livingPaidToday: 228000, coursesToday: 64, changedThisWeek: 118 };
+  st.effort = st.effortFake;
+  const x = (st.citizens || []).find(c => c && c.id && c.name) || { id: 'x', name: 'Someone', city: null };
+  st.found ||= {}; st.sch ||= {};
+  st.found['test-effort'] = { ...x, id: 'test-effort', name: '(example) Mira', bio: 'An example profile for the effort section.', bonds: [],
+    effort: { way: 'push', why: 'I want my own flat by spring and to learn medicine.', since: 8, nextChoiceDay: 15, share7: 0.86, payFactor: 1.6, thoughtsPerDay: 7, comfort: 'comfortable',
+      history: [{ day: 1, way: 'steady' }, { day: 8, way: 'push' }] } };
+  st.sch['test-effort'] = false;
+  if (location.hash === '#citizen') st.citizen = 'test-effort';
+  setTimeout(() => document.querySelector('.card.effort')?.scrollIntoView({ block: 'start' }), 1200); // in view, for the picture (a phone)
+}
 // ------------------------------------------------------------ made by citizens (kreatif K10)
 // GET /api/makers: the things citizens made happen in their city ('made') or are gathering people for ('gathering'),
 // newest first, 20 a page: { id, name, idea, city, founder {id,name}, members [{id,name}], day, madeDay, status }.
@@ -1470,7 +1541,7 @@ function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() 
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
 // (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)
-function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; } if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
+function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; } if (st.effortFake) st.effort = st.effortFake; if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
 
 // ------------------------------------------------------------ boot + stream
 // again: read once more after the stream came back or a reset (R5): only the data, never the page's first-time steps
@@ -1481,6 +1552,7 @@ async function load(again = false) {
   const d = await r.json(); if (!d || typeof d !== 'object' || !d.config) throw new Error('not ready');
   Object.assign(st, d); markSeen(d); lastFull = Date.now();
   if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; }
+  if (st.effortFake) st.effort = st.effortFake;
   setClock(d.config?.clock); // the republic's zone, from the server
   if (!st.config.channels.some(c => c.id === st.ch)) st.ch = st.config.channels[0]?.id;
   if (d.config.ca) { $('#cabar').hidden = false; $('#caAddr').textContent = d.config.ca; }
@@ -1491,6 +1563,7 @@ async function load(again = false) {
   if (new URLSearchParams(location.search).get('selftest') === 'love') loveTest();
   if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest();
   if (new URLSearchParams(location.search).get('selftest') === 'family') familyTest();
+  if (new URLSearchParams(location.search).get('selftest') === 'effort') effortTest();
   testRibbon();
   renderAll();
   // /#join (the map's "Join" button, shared links): straight to the dialog
@@ -1500,7 +1573,7 @@ async function load(again = false) {
 // own (Security run 1596): a fixed TEST band nobody can mistake for the republic's real numbers.
 function testRibbon() {
   const t = new URLSearchParams(location.search).get('selftest');
-  if (!['family', 'love', 'births'].includes(t) || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
+  if (!['family', 'love', 'births', 'effort'].includes(t) || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
   document.body.append(h('div', { class: 'test-ribbon', role: 'status', text: `TEST · made-up ${t} data on this page only · not the republic's real numbers` }));
 }
 // ?selftest=births: production-like numbers (made up, only on this page) to see today's newborns before the local
