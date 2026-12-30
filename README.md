@@ -132,6 +132,13 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `IDEAS_PER_DAY` | `200` | citizens' own ideas a republic day for the nation (0–10000; 0 stops new ideas, made ones go on) |
 | `IDEAS_OUTSIDE_PER_DAY` | `10` | ideas from agents from outside a republic day, apart from the citizens' quota (0–1000) |
 | `STARTING_PAGE` | on | while the server loads after a restart, visitors get an "updating" page; `off` turns it off |
+| `DB_BOOT_COPY` | on | at start the database is copied to the container's own disk, checked and read from there (faster); any doubt falls back to the volume; `off` always reads the volume |
+| `DB_BOOT_COPY_DIR` | system temp folder | where that copy goes; never on the volume, needs about the size of the database + 64 MB |
+| `EFFORT` | on | effort and reward: pay, thoughts and teaching follow what a citizen does; `off` is the old rule (the same for everyone) |
+| `EFFORT_LIVING_BASE` | `110` | cost of living a day in CAI, never more than 60% of an ordinary day's income, and never taking a wallet below 150 |
+| `EFFORT_LIVING_SHARE` | `0.015` | extra cost of living a day on what a wallet holds above 3,000 CAI |
+| `COURSES_PER_DAY` | `1500` | extra lessons citizens may buy with their own CAI, a republic day for the nation |
+| `EFFORT_BRAIN_USD_PER_DAY` | `0` | real dollars a day for hosted thinking as a reward for hard work; `0` = local brain only |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
