@@ -3,6 +3,9 @@
 // mistakes leave written lessons, weak subjects come back sooner, teachers' explanations become worked examples.
 // Run: node scripts/smoke-school.mjs
 process.env.SCHOOL_TEACHER_SHARE = '1'; // every lesson may get a teacher, so the teacher path is tested too
+// the multiple-choice school alone: practices (src/practice.ts) go first from the first tick (#1968) and have their own
+// tests, with the lessons next to them, in scripts/smoke-practice.mjs
+process.env.PRACTICE = 'off';
 // the children of two AI citizens (bayi-ai, kidsChecks at the end): their school paced for a test, read at import
 process.env.KIDS_STEPS_PER_MIN ||= '600'; process.env.KIDS_IN_FLIGHT ||= '40'; process.env.KIDS_ASK_PER_MIN ||= '120';
 const realNow = Date.now; let skew = 0; Date.now = () => realNow() + skew;

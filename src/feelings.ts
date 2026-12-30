@@ -174,7 +174,9 @@ export function feelLine(S: State, a: Citizen) {
     const w = cleanText(String(o.mood.why || '').replace(/["`{}<>]/g, ''), 40);
     const why = w && w !== 'an ordinary day' && !borderCheck({ text: w }, 2) ? ` (${w})` : '';
     return `your ${kindWord(b.kind)} ${o.name} is ${o.mood.label}${why}`;
-  }).filter(Boolean);
+  }).filter(Boolean) as string[];
+  // one short line (at most 300 characters): the last people are left out rather than cut mid-word
+  while (others.length && `${own} Today ${others.join('; ')}.`.length > 300) others.pop();
   return others.length ? `${own} Today ${others.join('; ')}.` : own;
 }
 // the bonded person a citizen would rather help: a friend nearby who is sad, lonely or short of money

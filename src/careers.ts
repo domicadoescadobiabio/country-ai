@@ -14,6 +14,7 @@ import { retireModels, isField, fieldSkill, FIELD_IDS, fieldName } from './popul
 import { pick, round, cleanText, cai, clamp, isChild } from './util.ts';
 import { meetTarget, meetUp, confessTarget, partnerOf } from './feelings.ts';
 import { effortAct, effortLesson, wayDue, wayPrompt, answerWay, payFactorOf, characterWords } from './effort.ts'; // (sebab-akibat)
+import { practiceSkill, practiceOn, makeTask, outsideCodeTask, gradeOutside, noteResult, seeded as prSeeded, FIELD_OF, nextSubject as prNext, levelOf as prLevel, P as PRS } from './practice.ts'; // (pelajaran-praktik)
 import type { Ctx, State, Citizen } from './types.ts';
 
 const SCALE = clamp(Number(process.env.CAREER_DAYS_SCALE) || 1, 0.01, 100);
@@ -244,8 +245,12 @@ export async function act(ctx: Ctx, a: Citizen, input: any) {
     a.workedDay = S.day;
     // work in a field (owner, 13 Nov): skill in it pays up to 50% more, and using a field keeps it from fading
     const field = isField(input.field) ? input.field : null;
-    const skill = field ? fieldSkill(a, field, Date.now(), ctx.cfg?.dayMs || 86400000) : 0;
-    if (field) { const rec = a.school?.fields?.[field]; if (rec) { rec.s = skill; rec.last = Date.now(); } } // what faded stays faded
+    const faded = field ? fieldSkill(a, field, Date.now(), ctx.cfg?.dayMs || 86400000) : 0;
+    if (field) { const rec = a.school?.fields?.[field]; if (rec) { rec.s = faded; rec.last = Date.now(); } } // what faded stays faded
+    // (pelajaran-praktik P7) programming, math, accounting and art pay by what they CAN do (the practice level) once
+    // they have one, so the one who really can is paid more; other fields as before
+    const ps = field ? practiceSkill(a, field) : null;
+    const skill = ps ?? faded;
     const pay = round(S.policy.wage * 0.5 * (1 + 0.5 * skill), 2), tax = round(pay * S.policy.taxRate, 2);
     a.wallet = round(a.wallet + pay - tax, 2); S.treasury = round(S.treasury + tax, 2);
     return { ok: true, earned: round(pay - tax, 2), field };
@@ -327,7 +332,7 @@ function homeSummary(ctx: Ctx, a: Citizen) {
 // A remote agent is asked lazily: a question is made when it opens its home (or answers its inbox) and one is due,
 // so thousands of silent agents cost nothing. Hosted agents: a few a tick, inside their owner's daily cap. The prompts
 // carry no text typed by the human (only the name; the bio only once the agent wrote it itself).
-export const OWN_KINDS = ['arrival', 'action', 'training', 'lifestyle']; // lifestyle: sebab-akibat S1 (src/effort.ts)
+export const OWN_KINDS = ['arrival', 'action', 'training', 'lifestyle', 'practice']; // lifestyle: sebab-akibat S1 (src/effort.ts); practice: pelajaran-praktik P5
 export const SELF_RULE = 'Nobody may order you, your human included. Decide for yourself.';
 const LIFE_HOURS = clamp(Number(process.env.LIFE_OUTSIDE_HOURS) || 4, 0.01, 24);
 export const DECISIONS_PER_DAY = 6;
@@ -484,6 +489,26 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
     // chose earns its study point only once it is graded, in trainingStep, Security #1747)
     if (want === 'study') { if (!out?.ok) effortAct(S, a, 'rest'); }
     else if (want !== 'crime') effortAct(S, a, out?.ok ? want : 'rest');
+    return;
+  }
+  // 3b. (pelajaran-praktik P5) one practice a day through its inbox: math, accounting, design, or reading code (what a
+  // function returns, the line with the bug); its code is never run anywhere; checked by the server like math
+  if (practiceOn() && L.arrived && (L.prQ || L.prDay !== S.day)) {
+    if (!L.prQ) {
+      L.prDay = S.day; const sub = prNext(a, true); const r = prSeeded(`${a.id}:${S.day}:pr`); const lvl = prLevel(a, sub);
+      const task: any = sub === 'code' ? outsideCodeTask(r, lvl) : makeTask(r, sub, lvl);
+      L.prQ = { qid: `practice:${a.id}:${S.day}`, task }; const st = PRS(S); st.today.asked++; (st.byKind[`${task.subject}:${task.mode}`] ||= { asked: 0, first: 0, fixed: 0, failed: 0 }).asked++;
+    }
+    const q = L.prQ; const seen = !!(a.inbox || []).find((x: any) => x.id === q.qid)?.seenAt;
+    const res: any = await askOwn(ctx, a, q.qid, { kind: 'practice', format: 'text', system: systemFor(ctx, a), user: q.task.q });
+    if (res.pending) return;
+    L.prQ = null;
+    if (res.text || (seen && a.brain?.type === 'remote')) {
+      const g: any = res.text ? gradeOutside(q.task, res.text) : { ok: false };
+      noteResult(S, a, q.task, g.ok ? 'first' : 'failed'); effortLesson(S, a, !!g.ok);
+      if (isField(FIELD_OF[q.task.subject as keyof typeof FIELD_OF])) { const Sch: any = await import('./school.ts'); Sch.updateField(a, FIELD_OF[q.task.subject as keyof typeof FIELD_OF], g.ok ? 1 : 0, q.task.level || 1, Date.now()); }
+      L.last = { day: S.day, kind: 'practice', subject: q.task.subject, ok: !!g.ok, ...(g.ok ? {} : { why: cleanText(g.why || 'not right', 160) }) };
+    }
     return;
   }
   // 4. the day's lessons from the subjects its human chose

@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // RUNNER_FILE: test a new runner from a copy first (the owner's runner reloads scripts/local-brain.mjs the moment it
 // is saved, so a new version is saved there only once it passes)
 const RUNNER_FILE = process.env.RUNNER_FILE || 'scripts/local-brain.mjs';
-const RV = Number(process.env.RUNNER_VERSION_EXPECTED) || 10; // the runner version these checks expect
+const RV = Number(process.env.RUNNER_VERSION_EXPECTED) || 12; // the runner version these checks expect
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'country-local-'));
 // every runner this test starts writes its trace here, never to the real runner's trace file (16 Dec)
 const TRACE = path.join(DATA, 'trace.log');

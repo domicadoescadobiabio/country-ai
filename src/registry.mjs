@@ -12,6 +12,7 @@ import { careerView, REQUIREMENTS, TERMS, publicWordsProblem, outsideStep, OWN_K
 import { assignCity } from './cities.ts';
 import { partnerOf } from './feelings.ts';
 import { effortOf } from './effort.ts'; // (sebab-akibat) read only: its own brain chooses its way of life, never its human
+import { practiceOf } from './practice.ts'; // (pelajaran-praktik) read only: what it can do, by its own answers
 import { leaveRoom, vacate } from './academy.ts';
 import { castBallot, publicElection } from './elections.ts';
 import { cleanText, slug, pick, clamp, loadWalletBook, solanaView, validSolanaAddress, SOLANA_ADDRESS_ERROR, isEd25519Point, base58Decode } from './util.ts';
@@ -116,6 +117,9 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, registerIp = 
       // (sebab-akibat) its way of life, effort and pay factor, read only: chosen by its own brain through the inbox
       // (kind "lifestyle"); there is no route for its human to set it
       ...(() => { const e = effortOf(ctx.S, a); return { effort: e.effort, ...(e.effortNote ? { effort_note: e.effortNote } : {}) }; })(),
+      // (Security #1763) its practice levels ("can do"), from the practices its own brain answered through the inbox; their
+      // own name, since `practice` above has long been its office training (a.practice) and must stay what it was
+      practice_levels: practiceOf(a),
       // (bayi-ai, G4) its children, read only: id, name and school stage; never the upbringing or any answer of the family question
       children: (Array.isArray(a.children) ? a.children : []).slice(0, 4).map(id => { const k = ctx.person?.(id); return k ? { id: k.id, name: k.name, stage: k.childhood?.stage || null } : { id: String(id).slice(0, 40), gone: true }; }) };
   }

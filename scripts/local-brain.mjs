@@ -29,11 +29,159 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import { loadDotEnv } from '../src/util.ts';
+
+// ---------------------------------------------------------------- practice: testing a citizen's code (runner v11)
+// (agent-office/data/design/pelajaran-praktik.md P5) A citizen's code is NEVER run by the republic's server. This runner
+// tests only the answer its own local brain has just written, for a job that carries `check` (src/practice.ts has the
+// contract), in a child process: `node --permission` (no file read or write, no child processes, no workers, no native
+// addons), an empty environment, at most 64 MB of memory, 2.5 s in all and 0.5 s a call, 4 KB of output; inside it a
+// vm context made from Object.create(null) (no require, process, fetch or import(); strings and wasm cannot be compiled),
+// with microtasks inside the time limit. The arguments go in and the results come out as JSON text only, so nothing of
+// this process can be reached from the code. Code over 3 KB is not run. Whatever happens in the child, the runner goes on.
+const PRACTICE = { codeMax: 3000, outMax: 4096, wallMs: 2500, callMs: 500, memMb: 64, tokens: 900 };
+const IDENT_RE = /^[A-Za-z_$][\w$]{0,40}$/;
+// what a practice's code may not contain (no task needs any of it; src/practice.ts never keeps such code either)
+const CODE_DENY = /\b(?:import|constructor|__proto__|prototype|prepareStackTrace|captureStackTrace|stackTraceLimit|process|globalThis|ArrayBuffer|SharedArrayBuffer|DataView|Atomics|WebAssembly|(?:Big)?(?:Uint|Int)(?:8|16|32|64)Array|Float(?:16|32|64)Array|Uint8ClampedArray)\b/;
+// (a word built at run time, e['constr' + 'uctor'], gets past this list: the walls that hold are the child's flags below)
+// (v12, Security #1763/#1975, owner's fix) a vm is not a wall on its own: an import() error or a stack overflow inside
+// Node's own stack-trace callback hands the code an object of THIS realm, whose constructor.constructor compiles code.
+// So the child also: refuses to compile strings in every realm (--disallow-code-generation-from-strings), freezes its
+// own built-ins (--frozen-intrinsics: no polluting this realm's prototypes), locks Error.prepareStackTrace in both
+// realms, drops network, process signals and native loaders before any citizen code is touched, and the context has
+// no ArrayBuffer or typed arrays (no memory outside the 64 MB heap). A thrown value's message is read inside the vm,
+// under its time limit (a getter without end stops there).
+const SANDBOX = `'use strict';
+const vm = require('vm');
+try { Object.defineProperty(Error, 'prepareStackTrace', { value: undefined, writable: false, configurable: false }); } catch { /* fixed */ }
+for (const k of ['kill', '_kill', 'getBuiltinModule', 'binding', '_linkedBinding', 'dlopen', '_debugProcess', '_debugEnd', '_startProfilerIdleNotifier', 'mainModule', 'abort', 'execve']) { try { Object.defineProperty(process, k, { value: undefined, configurable: false, writable: false }); } catch { try { process[k] = undefined; } catch { /* fixed */ } } }
+for (const k of ['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest', 'Request', 'Response', 'navigator', 'require', 'module', 'WebAssembly', 'Worker', 'BroadcastChannel', 'MessageChannel']) { try { delete globalThis[k]; } catch { /* fixed */ } }
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', d => { input += d; if (input.length > 40000) process.exit(3); });
+let ctx = null;
+// the message of what the code threw: read inside the vm under a short limit (its getters run there), always a plain string
+const msg = e => { if (!ctx) return 'error'; try { ctx.__e = e; const m = new vm.Script('String(this.__e && this.__e.message)').runInContext(ctx, { timeout: 100 }); return typeof m === 'string' ? m.slice(0, 120) : 'error'; } catch { return 'error'; } finally { try { ctx.__e = undefined; } catch { /* gone */ } } };
+process.stdin.on('end', () => {
+  let out;
+  try {
+    const job = JSON.parse(input);
+    // tests only (scripts/smoke-practice.mjs): what of this process is left once the walls above are up
+    if (job.selftest) { process.stdout.write(JSON.stringify({ selftest: { fetch: typeof fetch, WebSocket: typeof WebSocket, getBuiltinModule: typeof process.getBuiltinModule, kill: typeof process.kill, binding: typeof process.binding, linkedBinding: typeof process._linkedBinding, dlopen: typeof process.dlopen, require: typeof globalThis.require, prepareStackTrace: (() => { const d = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace'); return !d ? (Object.isFrozen(Error) ? 'locked' : 'open') : (('value' in d ? d.writable === false : !d.set) && d.configurable === false ? 'locked' : 'open'); })(), frozen: Object.isFrozen(Object.prototype) && Object.isFrozen(Function.prototype), codegen: (() => { try { return typeof Function('return 1'); } catch { return 'blocked'; } })() } })); return; }
+    ctx = vm.createContext(Object.create(null), { name: 'citizen', codeGeneration: { strings: false, wasm: false }, microtaskMode: 'afterEvaluate' });
+    new vm.Script("for (const k of ['ArrayBuffer','SharedArrayBuffer','Atomics','DataView','WebAssembly','Uint8Array','Int8Array','Uint8ClampedArray','Int16Array','Uint16Array','Int32Array','Uint32Array','Float16Array','Float32Array','Float64Array','BigInt64Array','BigUint64Array','WeakRef','FinalizationRegistry']) delete this[k]; Object.defineProperty(Error, 'prepareStackTrace', { value: undefined, writable: false, configurable: false }); for (const k of ['__a', '__e']) Object.defineProperty(this, k, { value: undefined, writable: true, configurable: false });").runInContext(ctx); // __a, __e: plain slots the code cannot turn into setters
+    try { new vm.Script(job.code + '\\n;this.__f = typeof ' + job.fn + " === 'function' ? " + job.fn + ' : undefined;', { filename: 'citizen.js' }).runInContext(ctx, { timeout: job.ms }); }
+    catch (e) { out = { error: 'load: ' + msg(e) }; }
+    if (!out) {
+      if (typeof ctx.__f !== 'function') out = { error: 'no function named ' + job.fn };
+      else {
+        const results = [];
+        for (const a of job.calls) {
+          // what the code throws never leaves the vm (Node reads a thrown value's properties outside any limit): it comes
+          // out as a string starting with \\u0000 (never the start of JSON text)
+          try { ctx.__a = a; const s = new vm.Script('(() => { try { return JSON.stringify(this.__f.apply(undefined, JSON.parse(this.__a))); } catch (e) { let m = "error"; try { m = String(e && e.message); } catch { m = "error"; } return "\\\\u0000" + m; } })()').runInContext(ctx, { timeout: job.ms });
+            if (typeof s !== 'string') results.push({ got: 'null' }); else if (s[0] === '\\u0000') results.push({ err: s.slice(1, 121) }); else results.push({ got: s.slice(0, 600) }); }
+          catch (e) { results.push({ err: msg(e) }); }
+        }
+        out = { results };
+      }
+    }
+  } catch { out = { error: 'bad job' }; }
+  process.stdout.write(JSON.stringify(out).slice(0, 4000));
+});`;
+// one run of one function on JSON argument lists, in the child; resolves with { results: [{ got } | { err }] } or { error }
+function sandboxRun(code, fn, calls, selftest = false) {
+  return new Promise(resolve => {
+    let out = '', done = false, child;
+    const finish = r => { if (done) return; done = true; clearTimeout(timer); try { child?.kill('SIGKILL'); } catch { /* gone */ } resolve(r); };
+    const timer = setTimeout(() => finish({ error: `no result in ${PRACTICE.wallMs / 1000} s (a loop without end?)` }), PRACTICE.wallMs);
+    try {
+      child = spawn(process.execPath, ['--permission', '--disallow-code-generation-from-strings', '--frozen-intrinsics', '--no-warnings', `--max-old-space-size=${PRACTICE.memMb}`, '-e', SANDBOX], { env: {}, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    } catch { finish({ error: 'the sandbox could not start' }); return; }
+    child.on('error', () => finish({ error: 'the sandbox could not start' }));
+    child.stdout.on('data', d => { out += d; if (out.length > PRACTICE.outMax) finish({ error: 'too much output' }); });
+    child.on('close', c => { if (done) return; try { finish(JSON.parse(out)); } catch { finish({ error: c ? `the code stopped the sandbox (exit ${c}: too much memory?)` : 'no result' }); } });
+    child.stdin.on('error', () => { /* the child is already gone */ });
+    child.stdin.end(JSON.stringify({ code, fn, calls, ms: PRACTICE.callMs, ...(selftest ? { selftest: true } : {}) }));
+  });
+}
+const canonOf = v => (Array.isArray(v) ? `[${v.map(canonOf).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonOf(v[k])}`).join(',')}}` : JSON.stringify(v ?? null));
+const parseGot = s => { try { return { v: JSON.parse(s) }; } catch { return null; } };
+const codeBlocksOf = text => [...String(text ?? '').matchAll(/```[ \t]*(?:js|javascript|node)?[ \t]*\r?\n([\s\S]*?)```/gi)].map(m => m[1]); // as src/practice.ts FENCE_RE
+// a changed input, to see whether a tool's result depends on it (not a fixed text): the first argument changed a lot, and
+// every argument changed a little; either changing the result is enough
+const mutate = v => (typeof v === 'number' ? v + 1 : typeof v === 'string' ? `${v}x` : typeof v === 'boolean' ? !v : Array.isArray(v) ? (v.length ? [...v, v[0]] : [1]) : v && typeof v === 'object' ? { ...v, x: 1 } : 1);
+const mutateBig = v => (typeof v === 'number' ? v * 3 + 7 : typeof v === 'string' ? `${v.split('').reverse().join('')}zq` : Array.isArray(v) ? [...v, ...v].reverse() : mutate(v));
+// the check of one practice answer: the tests the server set ('write', 'fix', 'change'; 'two' runs both solutions), or
+// for 'create' the citizen's own examples, then the same with changed inputs. Never throws.
+async function practiceCheck(check, text) {
+  const out = { v: 1, ok: false, runs: [], codes: [] };
+  try {
+    if (!check || check.v !== 1 || !IDENT_RE.test(String(check.fn || ''))) return { ...out, error: 'not a check this runner knows' };
+    const blocks = codeBlocksOf(text); const need = check.mode === 'two' ? 2 : 1;
+    if (blocks.length < need) return { ...out, error: need === 2 ? 'two ```js blocks are needed' : 'no ```js block in the answer' };
+    const codes = blocks.slice(0, need);
+    if (codes.some(c => c.length > PRACTICE.codeMax)) return { ...out, error: 'the code is over 3 KB' };
+    // (v12, Security #1975) words no practice needs are refused before anything runs: the first wall, the child's the second
+    const bad = codes.map(c => c.match(CODE_DENY)?.[0]).find(Boolean);
+    if (bad) return { ...out, error: `"${bad}" is not allowed in a practice: use plain JavaScript only` };
+    out.codes = codes;
+    if (check.mode === 'create') {
+      const ex = [];
+      for (const m of String(text).matchAll(/^\s*Example:\s*(\[[\s\S]*?\])\s*=>\s*(.+?)\s*$/gim)) { try { const a = JSON.parse(m[1]), r = JSON.parse(m[2]); if (Array.isArray(a)) ex.push({ a, r }); } catch { /* not JSON */ } if (ex.length >= 6) break; }
+      if (ex.length < 2) return { ...out, error: 'at least two "Example: [args] => result" lines are needed', create: { examples: ex, examplesOk: false, distinct: false, depends: false } };
+      const calls = [...ex.map(e => JSON.stringify(e.a)), ...ex.map(e => JSON.stringify(e.a.map(mutate))), ...ex.map(e => JSON.stringify(e.a.map((v, k) => (k === 0 ? mutateBig(v) : v))))];
+      // (probe 30 Dec: a working tool named after what it does, not "tool") an invented tool may have its own name when
+      // it is the only function in the block
+      let fn = check.fn;
+      if (!codes[0].includes(fn)) { const names = [...codes[0].matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map(m => m[1]); if (names.length === 1 && IDENT_RE.test(names[0])) fn = names[0]; }
+      const res = await sandboxRun(codes[0], fn, calls);
+      if (res.error) return { ...out, error: String(res.error).slice(0, 200), create: { examples: ex, examplesOk: false, distinct: false, depends: false } };
+      const got = (res.results || []).map(x => (x.err ? null : parseGot(x.got)));
+      const own = got.slice(0, ex.length), moved = got.slice(ex.length);
+      const examplesOk = own.every((g, i) => g && canonOf(g.v) === canonOf(ex[i].r));
+      const distinct = new Set(ex.map(e => canonOf(e.a))).size === ex.length && new Set(ex.map(e => canonOf(e.r))).size > 1;
+      const depends = moved.some((g, i) => g && own[i % ex.length] && canonOf(g.v) !== canonOf(own[i % ex.length].v));
+      const results = ex.map((e, i) => ({ a: e.a, got: own[i] ? own[i].v : null, w: e.r, ok: !!own[i] && canonOf(own[i].v) === canonOf(e.r), ...(res.results[i]?.err ? { err: res.results[i].err } : {}) }));
+      out.runs = [{ pass: results.filter(r => r.ok).length, total: results.length, results: results.slice(0, 6) }];
+      out.create = { examples: ex.slice(0, 6), examplesOk, distinct, depends };
+      out.ok = examplesOk && distinct && depends;
+      return out;
+    }
+    const tests = Array.isArray(check.tests) ? check.tests.slice(0, 12) : [];
+    for (const code of codes) {
+      const res = await sandboxRun(code, check.fn, tests.map(t => JSON.stringify(t.a)));
+      if (res.error) { out.runs.push({ pass: 0, total: tests.length, results: [], error: String(res.error).slice(0, 200) }); continue; }
+      const results = tests.map((t, i) => { const r = res.results?.[i] || {}; const g = r.err ? null : parseGot(r.got); return { a: t.a, got: g ? g.v : null, w: t.w, ok: !!g && canonOf(g.v) === canonOf(t.w), ...(r.err ? { err: r.err } : {}) }; });
+      out.runs.push({ pass: results.filter(r => r.ok).length, total: tests.length, results: results.filter(r => !r.ok).slice(0, 6) });
+    }
+    out.ok = out.runs.length === need && out.runs.every(r => r.pass === r.total && r.total > 0);
+    if (out.runs.some(r => r.error)) out.error = out.runs.find(r => r.error).error;
+    let s = JSON.stringify(out); while (s.length > 8000 && out.runs.some(r => r.results.length)) { for (const r of out.runs) r.results.pop(); s = JSON.stringify(out); }
+    return out;
+  } catch { return { ...out, error: 'the checker failed' }; }
+}
+// tests and probes: `node scripts/local-brain.mjs --check-code` reads {"check":..., "text":...} on stdin and prints the
+// check; nothing else of the runner starts (no trace, no server, no model)
+if (process.argv.includes('--check-code')) {
+  let input = ''; for await (const d of process.stdin) input += d;
+  let job = null; try { job = JSON.parse(input); } catch { /* below */ }
+  process.stdout.write(JSON.stringify(job ? await practiceCheck(job.check, job.text) : { v: 1, ok: false, error: 'bad input', runs: [], codes: [] }));
+  process.exit(0);
+}
+// tests only: `--check-raw` reads {"code","fn","calls":[json args...],"selftest"?} and runs it in the child as it is,
+// WITHOUT the word list above, so the child's own walls are what the probes meet (scripts/smoke-practice.mjs)
+if (process.argv.includes('--check-raw')) {
+  let input = ''; for await (const d of process.stdin) input += d;
+  let job = null; try { job = JSON.parse(input); } catch { /* below */ }
+  process.stdout.write(JSON.stringify(job && IDENT_RE.test(String(job.fn || '')) && Array.isArray(job.calls) ? await sandboxRun(String(job.code || '').slice(0, PRACTICE.codeMax), job.fn, job.calls.map(String).slice(0, 20), !!job.selftest) : { error: 'bad input' }));
+  process.exit(0);
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 loadDotEnv(path.join(ROOT, '.env.local-brain'));
-const RUNNER_VERSION = 10; // what each version changed: see RUNNER below
+const RUNNER_VERSION = 12; // what each version changed: see RUNNER below
 
 // ---------------------------------------------------------------- trace (owner, 16 Dec)
 // The window of local-brain.cmd once vanished without a word. Every runner now leaves a trace on this machine: a
@@ -111,9 +259,13 @@ let LOADED_IDS = []; // adapter ids llama-server has loaded (GET /lora-adapters 
 // 8 = job.reason: the model reasons before it answers (thinking on, every adapter at 0, 1500 tokens, 190 s), see below;
 // 9 = fair turns on llama-server: reasoning jobs and adapter jobs take turns, neither waits past its limit (see "turns");
 // 10 = a release of the republic (502/503/504 or the server not reachable) is waited out calmly: one line, a try every
-//      3 s, answers not yet delivered are sent again (see "a release" below).
+//      3 s, answers not yet delivered are sent again (see "a release" below);
+// 11 = practice: a job with `check` (a citizen's code) is tested in a sandbox on this machine and the result goes back
+//      with the answer (practice: 1 in the status; see "practice" at the top);
+// 12 = the sandbox closed against realm escapes (Security #1763/#1975): no code generation from strings in any realm,
+//      frozen built-ins, no network or process signals in the child, no ArrayBuffer, words no practice needs refused.
 // adapter stays 'general' (or 'none') for servers that only know that field. (RUNNER_VERSION is set at the top.)
-const RUNNER = { version: RUNNER_VERSION, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
+const RUNNER = { version: RUNNER_VERSION, practice: 1, lifeTemperature: LIFE_TEMP, examTemperature: 0.4, parallel: PARALLEL, context: CTX, supervised: process.env.LOCAL_BRAIN_SUPERVISED === '1',
   backend: BACKEND, ...(BACKEND === 'llamacpp' ? { adapter: LORA_SCALE > 0 ? 'general' : 'none', loraScale: LORA_SCALE, adapters: [], byAdapter: {} } : {}) };
 const ADAPTER_NAME = /^[a-z0-9_]{1,32}$/;
 // filled once llama-server has listed what it loaded (the ready check below); none at all with LLAMA_LORA_SCALE=0
@@ -190,8 +342,15 @@ async function deliver(pathname, body) {
   }
 }
 
+// (v11) a practice gets room for its whole answer: code, or two poster concepts (probe 30 Dec: about 450 tokens, cut
+// at 400 it was no longer JSON)
+const isPractice = job => !!job.check || /^practice_/.test(String(job.domain || ''));
+const maxTokens = job => (isPractice(job) ? PRACTICE.tokens : 400);
 // Short, format-aware answers: the server only accepts a letter, a JSON object or one short paragraph.
 function instructions(job) {
+  // (v11) a practice (its domain practice_*, or a check of code): the exact form the task shows, code included; never
+  // "three sentences" (probe 30 Dec: a reply cut to its Idea line had no code at all)
+  if (isPractice(job)) return job.format === 'json' ? 'Reply with the JSON object only, no other text, no code fence.' : 'Answer in exactly the form the task shows, with the whole code when code is asked.';
   if (job.format === 'letter') return 'Answer with the letter of your choice, then " - " and one short reason. Nothing else.';
   if (job.format === 'json') return 'Reply with the JSON object only, no other text, no code fence.';
   return 'Keep it short: at most three sentences.';
@@ -210,7 +369,7 @@ async function answerOllama(job, limit) {
   return timed('ollama', limit, async signal => {
     const r = await fetch(`${OLLAMA}/api/chat`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-      body: JSON.stringify({ model: MODEL, stream: false, think: reason, keep_alive: -1, options: { temperature: temperature(job), num_predict: reason ? REASON_MAX_TOKENS : 400, num_ctx: CTX }, messages: messages(job) }),
+      body: JSON.stringify({ model: MODEL, stream: false, think: reason, keep_alive: -1, options: { temperature: temperature(job), num_predict: reason ? REASON_MAX_TOKENS : maxTokens(job), num_ctx: CTX }, messages: messages(job) }),
     });
     if (!r.ok) throw new Error(`ollama ${r.status}: ${(await r.text()).slice(0, 120)}`);
     const j = await r.json();
@@ -231,7 +390,7 @@ async function answerLlama(job, limit) {
     const r = await fetch(`${LLAMA}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal,
       // (a JSON grammar would leave no room for the thinking, so a reasoning job has none: the server reads the JSON)
-      body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: reason ? REASON_MAX_TOKENS : 400, messages: messages(job),
+      body: JSON.stringify({ model: LLAMA_MODEL, stream: false, temperature: temperature(job), max_tokens: reason ? REASON_MAX_TOKENS : maxTokens(job), messages: messages(job),
         chat_template_kwargs: { enable_thinking: reason }, lora: loraFor(name), cache_prompt: true,
         ...(job.format === 'json' && !reason ? { response_format: { type: 'json_object' } } : {}) }),
     });
@@ -387,7 +546,8 @@ async function work(slot, job, pulledAt) {
     await sleep(3000); return;
   }
   try {
-    if (out.text) { await deliver('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model }] }); stats.answered++; if (kind === 'reason') stats.reasoned++; countAdapter(out.adapter); }
+    // (v11) a practice job: its code tested here, the result sent with the answer (src/practice.ts contract)
+    if (out.text) { const check = job.check ? await practiceCheck(job.check, out.text) : null; await deliver('/api/worker/answer', { answers: [{ id: job.id, text: out.text, model: out.model, ...(check ? { check } : {}) }] }); stats.answered++; if (kind === 'reason') stats.reasoned++; countAdapter(out.adapter); }
     else stats.failed++;
   } catch (e) { stats.failed++; console.error(`[${slot}] ${e.message}`); await sleep(3000); }
 }

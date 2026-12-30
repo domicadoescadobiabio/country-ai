@@ -73,6 +73,10 @@ export async function outsideAgentsUnit(check) {
   const k1 = a1.body.data.api_key;
   const home = await call('/api/v1/home', { method: 'GET', key: k1 }); const meV = await call('/api/v1/agents/me', { method: 'GET', key: k1 });
   check('outside agents: the salted address hash is kept on the citizen but never in its home or profile', /^[0-9a-f]{32}$/.test(S.citizens.find(a => a.id === 'alpha-one').regIp || '') && !/regIp|salt|10\.0\.0\.1/.test(JSON.stringify([home.body, meV.body])) && S.citizens.every(a => !String(a.regIp || '').includes('10.0.0')), '');
+  // (Security #1763) /agents/me keeps `practice` as it always was (its office training, a.practice) and shows the
+  // practice lessons' levels apart, as practice_levels
+  { const a1 = S.citizens.find(a => a.id === 'alpha-one'); a1.practice = { police: { n: 3, right: 2 } }; const m = (await call('/api/v1/agents/me', { method: 'GET', key: k1 })).body?.data;
+    check('/agents/me: "practice" is still its office training; the practice lessons\' levels are "practice_levels"', m?.practice?.police?.n === 3 && !('levels' in (m?.practice || {})) && 'practice_levels' in (m || {}), JSON.stringify({ practice: m?.practice, levels: m?.practice_levels })); a1.practice = {}; }
   // silent for over a day (a remote agent that never opens its home): held back from exams, samples and appointments
   const one = S.citizens.find(a => a.id === 'alpha-one');
   check('outside agents: opening the home marks the agent as around; over 24 h without it counts as silent', !silentOutside(one) && silentOutside(one, Date.now() + 25 * 3600 * 1000) && !silentOutside(S.citizens[0], Date.now() + 99e9), '');

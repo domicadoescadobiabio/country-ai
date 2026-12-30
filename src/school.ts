@@ -25,7 +25,9 @@ import { feel } from './feelings.ts';
 import { FIELD_IDS, isField, fieldName, talentsOf, fieldSkill, fieldLevel, topFields } from './population.mjs';
 import { round, cleanText, clamp, pick, isChild } from './util.ts';
 import { activeEffects } from './policies.ts'; // 'school_focus' policies (Nation box, ticket #774)
-import { schoolCapOf, teacherChance, effortLesson, refundCourse } from './effort.ts'; // (sebab-akibat S2/S5; call time only)
+import { schoolCapOf, teacherChance, effortLesson, refundCourse } from './effort.ts';
+import { practiceOn, practicePerMin, makeTask, gradeTask, taskFormat, codeMode, dueFamily, noteResult, feedbackLines, rightAnswerNote, keepCreation, keepPoster, practiceView, seeded, FIELD_OF, unsafeCode,
+  nextSubject as practiceNext, levelOf as practiceLevel, pr as prRec, P as PRS } from './practice.ts'; // (pelajaran-praktik) // (sebab-akibat S2/S5; call time only)
 import type { Ctx, State, Citizen } from './types.ts';
 
 export const SUBJECTS = ['office', 'economy', 'law', 'ethics', 'civics', 'adapt'] as const;
@@ -275,6 +277,11 @@ export const BANKS: Record<string, Bank> = {
     [1, 'What is an invoice?', 'A bill asking for payment for goods or work', ['A receipt for a gift', 'A tax law', 'A bank account'], 'An invoice asks for payment; a receipt proves it was paid.'],
     [2, 'What must a balance sheet do?', 'Balance: assets = liabilities + equity', ['Show only profits', 'Hide debts', 'List employees'], 'Assets always equal liabilities plus equity.'],
     [3, 'Why keep receipts?', 'To prove spending and catch errors or fraud', ['To decorate the office', 'Paper is valuable', 'They are not needed'], 'Records let anyone check the books.'],
+    // (pelajaran-praktik, 30 Dec) levels 4 and 5 had no facts of their own and fell back to level 1-2 ones
+    [4, 'What is accrual accounting?', 'Recording income and costs when they happen, not when cash moves', ['Recording only cash', 'Counting money once a year', 'Never recording debts'], 'Accrual matches income and costs to the period they belong to.'],
+    [4, 'In double-entry bookkeeping every entry...', 'Has equal debits and credits', ['Has only a debit', 'Is written twice by two people', 'Must be in cash'], 'Debits always equal credits, so the books balance.'],
+    [5, 'Why do assets always equal liabilities plus equity?', 'Everything owned was paid for by debt or by the owners', ['By law of nature', 'Because cash is always zero', 'Only in good years'], 'Each asset is financed by a creditor or an owner.'],
+    [5, 'Depreciation spreads the cost of equipment...', 'Over the years it is used', ['Into one day', 'To the customers', 'Nowhere: it is ignored'], 'Matching cost to use gives a truer profit each year.'],
   ], case: ['The city ledger shows 500 CAI spent on "repairs" with no receipt. As the accountant, what do you do and why?', ['receipt', 'ask', 'record', 'audit', 'report', 'check']] },
   trade: { calc: [
     C(1, 2, 'A discount of x% takes x/100 of the price off.', () => { const p = ri(2, 20) * 10, d = pick([10, 20, 25, 50]); return [`A coat costs ${p} CAI with ${d}% off. What do you pay?`, `${dec(p * (1 - d / 100))} CAI`, [`${p - d} CAI`, `${dec(p * d / 100)} CAI`, `${p} CAI`, `${dec(p * (1 - d / 200))} CAI`, `${p + d} CAI`]]; }),
@@ -324,6 +331,11 @@ export const BANKS: Record<string, Bank> = {
     [1, 'Mixing blue and yellow paint gives...', 'Green', ['Purple', 'Orange', 'Brown'], 'Blue + yellow = green, red + yellow = orange, red + blue = purple.'],
     [2, 'What are complementary colours?', 'Colours opposite each other on the colour wheel', ['Colours with the same name', 'Black and white only', 'Cheap colours'], 'Complements like blue and orange sit opposite and contrast strongly.'],
     [3, 'What does the rule of thirds suggest?', 'Place key points on lines dividing the picture in thirds', ['Always centre the subject', 'Use three colours only', 'Paint three times'], 'Off-centre placement on the thirds often looks balanced.'],
+    // (pelajaran-praktik, 30 Dec) levels 4 and 5 had no facts of their own and fell back to level 1-2 ones
+    [4, 'What is visual hierarchy in a poster?', 'Making the most important thing stand out first', ['Using every colour at once', 'Making all text the same size', 'Filling every empty space'], 'Size, contrast and position lead the eye to what matters first.'],
+    [4, 'Why leave empty space (margins) around a design?', 'It lets the content breathe and guides the eye', ['It wastes paper', 'Printers need it for ink', 'It makes posters cheaper'], 'White space separates and focuses; crowded edges look cramped.'],
+    [5, 'Why must text have enough contrast with its background?', 'So everyone can read it, including people with weak eyesight', ['To use more ink', 'It is only a fashion', 'To make it look darker'], 'A contrast ratio of 4.5:1 is a common minimum for readable text.'],
+    [5, 'Two concepts for one brief should differ in...', 'Layout and colour, not only in wording', ['Only the font size', 'Nothing: one is enough', 'The client\'s name'], 'Real alternatives change the structure, not just details.'],
   ], case: ['You are asked to design a poster warning citizens about wallet scams in every city. Describe your design and why it would work.', ['clear', 'warning', 'colour', 'short', 'readable', 'never']] },
   sport: { calc: [
     C(1, 3, 'Training volume = sets × repetitions.', () => { const s = ri(3, 6), r = ri(5, 20); return [`You do ${s} sets of ${r} push-ups. How many push-ups in total?`, String(s * r), [String(s + r), String(s * r + r), String(s * (r - 1))]]; }),
@@ -504,12 +516,16 @@ function fieldItem(field: string, level: number) {
   if (field === 'civics' && Math.random() < 0.6) { const i = ri(0, CIVICS.length - 1); return { ...CIVICS[i](), note: `#civ.${i}` }; }
   const calcs = b.calc.map((c, i) => [c, i] as [Calc, number]).filter(([c]) => c.min <= level && level <= c.max);
   const facts = b.facts.map((f, i) => [f, i] as [Fact, number]).filter(([f]) => f[0] <= level);
-  if (calcs.length && (!facts.length || Math.random() < 0.6)) {
+  // (30 Dec) a level above every fact of the field never falls back to the easiest ones (level 2 and level 5 got the
+  // very same "Mixing blue and yellow"): the nearest facts by level only, and a calculation whenever no fact is near
+  const near = facts.filter(([x]) => x[0] >= level - 1);
+  if (calcs.length && (!near.length || Math.random() < 0.6)) {
     const [c, i] = pick(calcs); const [q, right, wrong] = c.make(level);
     return { ...mcq(q, right, wrong, c.lesson), note: `#${field}.c${i}` };
   }
   if (!facts.length) return null;
-  const [f, i] = pick(facts.filter(([x]) => x[0] >= level - 1).length ? facts.filter(([x]) => x[0] >= level - 1) : facts);
+  const top = Math.max(...facts.map(([x]) => x[0]));
+  const [f, i] = pick(near.length ? near : facts.filter(([x]) => x[0] >= top - 1));
   return { ...mcq(f[1], f[2], f[3], f[4]), note: `#${field}.f${i}` };
 }
 // the server text behind a note key (#field.cN, #field.fN, #rule.name, #civ.N); a teacher's note is kept as text
@@ -1326,6 +1342,105 @@ export function _schedule(ctx: Ctx, key: string, night: any, cap: number, slots:
   if (plan.key !== key) makePlan(ctx.S, key, night != null);
   let n = 0; return schedule(ctx, key, night, cap, () => n < slots, () => false, (a, f) => { const ok = start(a, f); if (ok) n++; return ok; });
 }
+// ---------------------------------------------------------------- practice (pelajaran-praktik.md P1-P6, src/practice.ts)
+// Every citizen of the local brain practises: about one a day (by effort, sebab-akibat S5: up to 2 for the hardest
+// workers, one every second day for the easiest), half of it coding, the rest in turn math, accounting and design.
+// A practice replaces PRACTICE_COST multiple-choice lessons of the school's own pace (an answer is 4-8x as long), so the
+// load on the local brain stays what it was; at most PRACTICE_PER_MIN a minute. Coding only when the runner tests code
+// (runner.practice >= 1) and the server hands tests to it (brains.ts CHECK_JOBS): never run here, only judged from the
+// runner's report. Failed once: the real test results and one fix; failed again: a note to learn from, and the same
+// family 2-4 days later with a working version shown. PRACTICE=off: the old school.
+const PRACTICE_COST = Math.round(env('PRACTICE_COST', 4, 1, 12));
+const practiceNotes: Record<string, string> = {}; // family -> the working version shown when it comes back (memory only)
+const codeJobsOk = () => ((brains as any).CHECK_JOBS === 1) && Number((brains as any).localStatus?.()?.runner?.practice) >= 1;
+function practiceCredit(S: State, a: Citizen) {
+  // sebab-akibat S5: 0.5 to 2 a day by the citizen's own effort (the exempt and EFFORT=off: 1)
+  const e: any = (a as any).ef; if (!e || !Array.isArray(e.s) || !e.s.length) return 1;
+  const sh = e.s.reduce((n: number, v: number) => n + (Number(v) || 0), 0) / e.s.length / 100;
+  return clamp(0.5 + 1.5 * sh * sh, 0.5, 2);
+}
+function practiceQueue(S: State) {
+  const s = PRS(S);
+  if (s.qDay === S.day) return s;
+  s.qDay = S.day; const ids: string[] = [];
+  for (const a of S.citizens || []) {
+    if (!who(S, a) || isChild(a)) continue;
+    const p = prRec(a); p.cr = Math.min(3, (Number(p.cr) || 0) + practiceCredit(S, a));
+    if (p.cr >= 1) ids.push(a.id);
+  }
+  // a fixed order of the day, never who is first in the list
+  s.queue = ids.map(id => [hashStr(`practice|${id}|${S.day}`), id] as [number, string]).sort((x, y) => x[0] - y[0]).map(x => x[1]); s.qi = 0;
+  return s;
+}
+function startPractice(ctx: Ctx, a: Citizen, now: number) {
+  const { S } = ctx; const p = prRec(a);
+  const subject = practiceNext(a, codeJobsOk()); const level = practiceLevel(a, subject);
+  const fam = dueFamily(S, a, subject); const r = seeded(`${a.id}:${S.day}:${p.k}`);
+  const task: any = makeTask(r, subject, level, { mode: subject === 'code' ? codeMode(r, level) : undefined, family: fam || undefined, job: String(a.bio || '').split(' in ')[0].toLowerCase() || 'a citizen' });
+  const shown = fam && practiceNotes[`${a.id}|${fam}`] ? `\nLast time this kind of task beat you. What works (data, learn from it):\n${practiceNotes[`${a.id}|${fam}`]}\n` : '';
+  const field = FIELD_OF[subject as keyof typeof FIELD_OF];
+  // a school lesson like the others (the id starts with school: so the brain's queue counts it as one)
+  const L = { id: `school:practice:${a.id}:${now}:${Math.floor(Math.random() * 1e6)}`, agent: a.id, kind: 'practice', task, attempt: 1, field, night: null, day: S.day, at: now, format: 'text',
+    // (Security #1763 item 5) a child of the outside line has a first name its outside parent chose: never in a practice
+    // prompt (it is kept as a training example), a plain word instead
+    system: `You are ${(a as any).lineage === 'outside' ? 'a citizen' : `${a.name}, a citizen`} of ${NATION}, practising ${subject === 'code' ? 'programming' : subject} (level ${level}). Think for yourself and answer exactly in the format asked.`,
+    user: `${shown}${task.q}` };
+  p.cr = Math.max(0, (Number(p.cr) || 0) - 1);
+  const st = PRS(S); st.today.asked++; (st.byKind[`${subject}:${task.mode}`] ||= { asked: 0, first: 0, fixed: 0, failed: 0 }).asked++;
+  return L;
+}
+// the runner's answer to a practice (or its fix): judged by the server's own rules (src/practice.ts gradeTask)
+function gradePractice(ctx: Ctx, a: Citizen, L: any, text: string, chk: any) {
+  const { S } = ctx; const t = L.task; const g: any = gradeTask(t, text, chk);
+  if (t.subject === 'code' && g.untested) return; // a runner that does not test code: nothing counted, nothing learnt
+  let ok = !!g.ok, why = g.why || '';
+  if (ok && t.subject === 'code' && t.mode === 'create') { const k = keepCreation(S, a, text, chk?.codes?.[0] || ''); if (!k.ok) { ok = false; why = k.why; } }
+  if (ok) {
+    if (t.subject === 'design') keepPoster(S, a, t, g.design);
+    const result = L.attempt === 1 ? 'first' : 'fixed';
+    noteResult(S, a, t, result); updateField(a, L.field, result === 'first' ? 1 : 0.5, t.level, Date.now()); effortLesson(S, a, true);
+    delete practiceNotes[`${a.id}|${t.family}`];
+    // P6: only what passed its tests becomes a training example (verified by the tests, not by a teacher); never code
+    // that reaches for what no practice needs, whatever the runner said (Security #1976), and never a journal's second
+    // try, whose fix prompt already named the right entry (Security #1763 item 6)
+    const codeOf = [text, ...(Array.isArray(chk?.codes) ? chk.codes : [])].join('\n');
+    if (t.subject === 'code' && unsafeCode(codeOf)) return;
+    if (t.mode === 'journal' && L.attempt !== 1) return;
+    saveExample(ctx, { question: `${L.system}\n${L.user}`, teacher: text, purpose: `practice:${t.subject}`, domain: `practice_${t.subject}`, verified: 'tests', score: result === 'first' ? 1 : 0.5, studentEngine: L.engine || '' } as any);
+    return;
+  }
+  if (L.attempt === 1) {
+    // P4: the real results, and one chance to fix it (served next)
+    const lines = t.subject === 'code' ? feedbackLines(g.results || chk?.runs?.find((x: any) => x.pass < x.total)?.results || []) : '';
+    // (e2e 30 Dec) an answer with no code at all is told what the form needs, not only that a block was missing
+    const noCode = t.subject === 'code' && /```js block|function named/.test(why) ? `\nWrite the Idea line, then the whole function \`${t.fn || 'tool'}\` in a \`\`\`js block, exactly as the form above shows.` : '';
+    const fix = { ...L, id: `${L.id}:fix`, attempt: 2, at: Date.now(), user: `${L.user}\n\nYour answer was checked: ${cleanText(why, 200)}.${lines ? `\n${lines}` : ''}${noCode}\nFix it and answer again in the same format.` };
+    pending.set(fix.id, fix); return;
+  }
+  noteResult(S, a, t, 'failed'); updateField(a, L.field, 0, t.level, Date.now()); effortLesson(S, a, false);
+  addNote(a, L.field, rightAnswerNote(t).slice(0, 100));
+  practiceNotes[`${a.id}|${t.family}`] = rightAnswerNote(t);
+  const keys = Object.keys(practiceNotes); if (keys.length > 5000) delete practiceNotes[keys[0]];
+}
+// the day's practices, before the multiple-choice lessons (each takes PRACTICE_COST of their places)
+// (#1968) the lessons' carry grows by one or two a tick and the lessons use it up the same tick, so a practice that
+// waited for PRACTICE_COST of it (and for a free place among IN_FLIGHT) never came. Now a practice needs one lesson's
+// place and takes PRACTICE_COST of them on credit: the carry goes below zero and the lessons wait until it is paid
+// back (the load stays the same); practices have places of their own (PRACTICE_IN_FLIGHT) next to the lessons'.
+const PRACTICE_IN_FLIGHT = Math.round(env('PRACTICE_IN_FLIGHT', 4, 1, 12));
+const practicesPending = () => { let n = 0; for (const L of pending.values()) if (L.kind === 'practice') n++; return n; };
+function practiceTick(ctx: Ctx, now: number, busy: (id: string) => boolean) {
+  const { S } = ctx; if (!practiceOn() || !practicePerMin()) return;
+  const s = practiceQueue(S); const sc = SC(S);
+  // the first tick of a republic that never practised starts with one (no minute of waiting)
+  s.carry = Math.min(IN_FLIGHT, Number(s.lastAt) ? (Number(s.carry) || 0) + (now - Number(s.lastAt)) / 60000 * practicePerMin() : Math.max(1, Number(s.carry) || 0)); s.lastAt = now;
+  let inFlight = practicesPending();
+  for (let tries = 0; s.carry >= 1 && sc.carry >= 1 && inFlight < PRACTICE_IN_FLIGHT && s.qi < s.queue.length && tries < 50; tries++) {
+    const id = s.queue[s.qi++]; const a = citizen(ctx, id);
+    if (!a || !who(S, a) || isChild(a) || busy(id) || hasPending(id) || (Number(prRec(a).cr) || 0) < 1) continue;
+    const L = startPractice(ctx, a, now); pending.set(L.id, L); inFlight++; s.carry -= 1; sc.carry -= PRACTICE_COST;
+  }
+}
 // busy(id): true while daily life is waiting on that citizen's own thought (one thing at a time per citizen)
 export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () => false) {
   const { S } = ctx; const s = SC(S); DAY_MS = ctx.cfg?.dayMs || DAY_MS; const now = Date.now();
@@ -1344,6 +1459,14 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
     try {
       const a = citizen(ctx, L.agent);
       if (!a || a.status !== 'free') { pending.delete(qid); continue; }
+      if (L.kind === 'practice') {
+        // a practice: the local brain only; a coding one carries its tests for the runner (`check`, src/practice.ts)
+        const r: any = await think(ctx, a, qid, { system: L.system, user: L.user, kind: 'train', format: taskFormat(L.task), paid: false, domain: `practice_${L.task.subject}`, distill: false, ...(L.task.check ? { check: L.task.check } : {}) } as any);
+        if (r.pending) continue;
+        pending.delete(qid); if (!r.text) continue; // lapsed: nothing counted
+        L.engine = r.engine; gradePractice(ctx, a, L, String(r.text), r.check || null);
+        continue;
+      }
       // (bayi-ai) what they were taught as a child: data in this user message only (L.user, saved for the dataset, stays clean)
       const r = await think(ctx, a, qid, { system: L.system, user: L.field && L.kind === 'mcq' ? `${taughtData(a, L.field)}${L.user}` : L.user, kind: L.night != null ? 'night' : 'train', format: L.format, options: L.options || null, paid: false, domain: L.field || null }); // domain: the runner's adapter for this field, once brains.ts hands it on
       if (r.pending) continue;
@@ -1372,6 +1495,7 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
   if (plan.key !== key) makePlan(S, key, night != null);
   const rate = night != null ? NIGHT_PER_MIN : DAY_PER_MIN, cap = night != null ? NIGHT_PER_CITIZEN : DAY_PER_CITIZEN;
   s.carry = Math.min(IN_FLIGHT, s.carry + (now - s.lastAt) / 60000 * rate); s.lastAt = now;
+  try { practiceTick(ctx, now, busy); } catch (e) { H.lastError = { ts: now, day: S.day, kind: 'practice', message: String((e as any)?.message || e).slice(0, 160) }; } // practices first, each in place of PRACTICE_COST lessons
   schedule(ctx, key, night, cap, () => s.carry >= 1 && pending.size < IN_FLIGHT, busy, (a, front) => {
     const L = startLesson(ctx, a, night, now); if (!L) return false;
     L.place = lessonPlaceFor(S, a, L); L.student = isStudent(a);
@@ -1423,6 +1547,10 @@ export function expertiseOf(S: State, a: Citizen) {
   return { top: topFields(a, 3, Date.now(), DAY_MS).map(({ id, name, level }) => ({ id, name, level })), gifted: giftedFields(S, a?.id) };
 }
 let summary = { at: 0, n: -1, view: null as any };
+let practiceCache: { at: number; view: any } = { at: 0, view: null };
+export const _practiceTick = (ctx: Ctx, now = Date.now(), busy: (id: string) => boolean = () => false) => practiceTick(ctx, now, busy); // tests
+export const _startPractice = (ctx: Ctx, a: Citizen, now = Date.now()) => startPractice(ctx, a, now); // tests
+export const _gradePractice =(ctx: Ctx, a: Citizen, L: any, text: string, chk: any) => gradePractice(ctx, a, L, text, chk); // tests
 export function schoolState(S: State) {
   const s = SC(S);
   if (!summary.view || Date.now() - summary.at > 60000 || (summary.n !== s.stats.total && Date.now() - summary.at > 5000)) {
@@ -1442,7 +1570,9 @@ export function schoolState(S: State) {
     const byField = Object.entries(fields).map(([id, [t, c]]) => ({ id, name: fieldName(id), students: c, avgLevel: round(t / c, 2) })).sort((x, y) => y.students - x.students || x.id.localeCompare(y.id));
     summary = { at: Date.now(), n: s.stats.total, view: { avgSkill: Object.fromEntries(Object.entries(sums).map(([k, [t, c]]) => [k, round(t / c, 3)])), students, fields: byField, topStudents: top.slice(0, 5).map(([average, id, name]) => ({ id, name, average })) } };
   }
-  return { lessonsToday: s.stats.today, lessons: s.stats.total, correct: s.stats.correct, teacherCalls: s.stats.teacherCalls, teacherAnswers: s.stats.teacherAnswers, localCalls: s.stats.localCalls,
+  // (pelajaran-praktik P7) the practice: counted at most once a minute (a pass over the citizens for the levels)
+  if (!practiceCache.view || Date.now() - practiceCache.at > 60000) practiceCache = { at: Date.now(), view: practiceView(S) };
+  return { practice: practiceCache.view, lessonsToday: s.stats.today, lessons: s.stats.total, correct: s.stats.correct, teacherCalls: s.stats.teacherCalls, teacherAnswers: s.stats.teacherAnswers, localCalls: s.stats.localCalls,
     choices: s.stats.choices || 0, fieldLessons: s.stats.fieldLessons || 0, coreShare: CORE_SHARE,
     // barter lessons: how many, how many right, per level [asked, right]
     barter: { asked: s.barter?.asked || 0, right: s.barter?.right || 0, rightShare: s.barter?.asked ? round(s.barter.right / s.barter.asked, 2) : null,
@@ -1596,6 +1726,7 @@ export const teacherPace = () => ({ ...pace, concurrency: maxTeaching() }); // b
 export function _resetSchool() { pending.clear(); teaching.clear(); soon.length = 0; askedStems = new Set(); sentQuestions = new Set(); saturated.day = -1; saturated.fields.clear(); Object.assign(pace, { behind: false, short: 0, orShort: 0, minNow: 0, share: TEACHER_SHARE, teacherOnly: 0, allowedNow: 0, pacedAt: null }); recentLessons.length = 0; lastLessonBy.clear(); plan = { key: null, ids: [], i: 0 }; tq = { ids: [], i: 0, credit: 0, dry: false, scanned: 0 }; summary = { at: 0, n: -1, view: null }; giftedCache = { ref: null, map: new Map() }; }
 export const _teacherPending = () => [...teaching.values()].filter(e => !e.done).length;
 export const _pending = () => [...pending.values()];
+export const _clearPending = () => { pending.clear(); }; // tests
 export const _addPending = (L: any) => { pending.set(L.id, L); }; // tests (16 Dec: a lesson waiting too long is dropped)
 export const promptFor = lessonPrompt; // the lesson's system prompt (tests: notes and worked examples in it)
 export { addNote, fieldItem };
