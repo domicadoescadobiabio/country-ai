@@ -10,7 +10,7 @@ import { act, eligibility, startStudy, gradeStudy, isRole, setGoal, needsGoal, g
 import { MISCHIEF, mischiefMenu, doMischief, noteGossip, noteResisted, mischiefStats, temptationLine, noteTemptation, temptationMoment, dispositionLine, mayActNow } from './underworld.ts';
 import { LETTERS, inExam } from './academy.ts';
 import { borderCheck } from './military.ts';
-import { CITIES, assignHomes } from './cities.ts';
+import { CITIES, assignHomes, cityWageFactor } from './cities.ts';
 import { createHash } from 'node:crypto';
 import { echoesStreet, safeNote } from './life.ts';
 import { feelingsTick, feel, bond, ensureFeelings, feelLine, preferredToHelp, talkTarget, MOODS, learn, activeHint, noteLessonApplied, lessonStats,
@@ -149,20 +149,21 @@ import { isOutsider, _whoQueue, whoPrompt, answerWho, marryBlock, proposePrompt,
 import { loveState } from './util.ts';
 import { registrarFor } from './roles.mjs';
 import { ideaDue, noteOffered, ideaPrompt, answerIdea, joinAsks, joinPrompt, answerJoin, makersDay, joinInFor, doJoinIn, outsideIdeaDue, noteOutsideOffered, outsideOrder, creativeView, loudest } from './makers.ts';
-import { kidsTick, kidsWhere, KID_SCHOOL, adoptLesson } from './school.ts';
+import { kidsTick, kidsWhere, KID_SCHOOL, adoptLesson, startCourse } from './school.ts';
+import { effortAct, thoughtsPerDayOf, wayDue, wayPrompt, answerWay, waySentence, actLimit, courseOk, payCourse, effortView, payFactorOf, effortCfg } from './effort.ts'; // (sebab-akibat S1-S6)
 import type { Ctx, State, Citizen } from './types.ts';
 
 const PER_MIN = clamp(Number(process.env.LIFE_PER_MIN) || 60, 1, 600);   // thoughts started per minute
 const IN_FLIGHT = clamp(Number(process.env.LIFE_IN_FLIGHT) || 24, 1, 200); // never more than this many waiting
-const ACTS = ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet', 'join_in'];
+const ACTS = ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet', 'join_in', 'course'];
 const STUDY_OFFICES = ROLE_ORDER.filter(r => ['mayor', 'council', 'police', 'military', 'president', 'commissioner', 'minister', 'judge'].includes(r));
 const VOLUNTEERS_PER_HEALTH = 100; // a hundred volunteer shifts in a city repair one point of its health
 // how often a citizen may do each act in one republic day (work has its own once-a-day rule in careers.ts)
 // rest too: a citizen who has already rested twice today is offered the other things they can still do
-export const DAILY_LIMITS: Record<string, number> = { shop: 2, help: 2, study: 3, volunteer: 1, rest: 2, voice: 1, meet: 1 };
+export const DAILY_LIMITS: Record<string, number> = { shop: 2, help: 2, study: 3, volunteer: 1, rest: 2, voice: 1, meet: 1, course: 1 };
 const cityName = id => CITIES.find(c => c.id === id)?.name || id;
 
-type Allow = { apply: string[]; run: string[]; work?: string[]; confess?: string | null; leave?: string | null; meet?: string | null; joinIn?: string | null };
+type Allow = { apply: string[]; run: string[]; work?: string[]; confess?: string | null; leave?: string | null; meet?: string | null; joinIn?: string | null; course?: string[] };
 const pending = new Map<string, { agent: string; stage: 'day' | 'study' | 'night' | 'moment'; moment?: any; system: string; user: string; menu?: string[]; allow?: Allow; tempted?: string[]; studyId?: string; office?: string; options?: string[]; night?: number; retried?: boolean; spread?: string | null; distill?: string | false | null; at?: number }>();
 // (16 Dec) a thought waiting longer than this is dropped, so nothing can hold daily life still for good; and one
 // thought that fails is dropped alone (try/catch per thought), the others go on. Counted in daily.health.
@@ -219,11 +220,34 @@ const THOUGHTS_PER_DAY = clamp(Number(process.env.LIFE_THOUGHTS_PER_DAY) || 6, 1
 // Asked in the evening a citizen still mostly winds down (99% rest from 21:50 after the next deploy), so the
 // whole day's thoughts are released in daytime: from 06:00, all of them by 18:00; nobody is asked after 20:00.
 const WAKE = 6, DUSK = 18, SLEEP = 20;
-export function thoughtsAllowedNow(ctx: Ctx) {
+export function thoughtsAllowedNow(ctx: Ctx, perDay = THOUGHTS_PER_DAY) {
+  const f = dayShareNow(ctx); return f == null ? 0 : Math.max(1, Math.ceil(perDay * f));
+}
+// One tick's new thoughts (the production loop; scripts/smoke-effort.mjs simulates a whole day through this very
+// function): walking through the population in order so everyone gets a turn, while there is carry and room. A
+// citizen thinks a few times a day, spread over the day, and only while there is something to do besides resting
+// (with every daily limit used up a thought could only end in "rest"). (sebab-akibat S5) each citizen's own share of
+// the day's real capacity (src/effort.ts thoughtsPerDayOf; EFFORT=off: the old 6), released through the day as before
+export function releaseThoughts(S: State, d: any, share: number | null, inFlight: () => number, busy: (id: string) => boolean, hasWork: (a: Citizen) => boolean, start: (a: Citizen) => void) {
+  const n = S.citizens.length; let started = 0;
+  for (let tries = 0; d.carry >= 1 && inFlight() < IN_FLIGHT && tries < 200; tries++) {
+    const a = S.citizens[d.cursor % n]; d.cursor = (d.cursor + 1) % n;
+    if (!who(S, a) || busy(a.id)) continue;
+    const c = lifeCount(S, a);
+    const allowed = share == null ? 0 : Math.max(1, Math.ceil(thoughtsPerDayOf(a, S) * share));
+    if ((c._thoughts || 0) >= allowed || !hasWork(a)) continue;
+    c._thoughts = (c._thoughts || 0) + 1;
+    start(a); d.carry -= 1; started++;
+  }
+  return started;
+}
+export const _dayShareNow = (ctx: Ctx) => dayShareNow(ctx); // tests
+// how much of the day's thoughts are released by now (0..1), null while asleep (one reading per tick, not per citizen)
+function dayShareNow(ctx: Ctx) {
   const dayMs = ctx.cfg?.dayMs || 86400000;
   const h = ((((Date.now() - (ctx.S.foundedAt || Date.now())) % dayMs) + dayMs) % dayMs) / dayMs * 24;
-  if (h < WAKE || h >= SLEEP) return 0; // asleep
-  return Math.max(1, Math.ceil(THOUGHTS_PER_DAY * Math.min(1, (h - WAKE) / (DUSK - WAKE))));
+  if (h < WAKE || h >= SLEEP) return null; // asleep
+  return Math.min(1, (h - WAKE) / (DUSK - WAKE));
 }
 const speakGapMs = (ctx: Ctx) => (ctx.hourMs ? ctx.hourMs() : 3600000) * 2;
 // The whole street hears at most TALK_PER_HOUR lines from daily life: with 10,000 citizens thinking, the
@@ -244,7 +268,9 @@ export function lifeCount(S: State, a: Citizen): Record<string, number> {
 // asking for it rests (this is the one gate all three pass through); an adult student of before is unchanged
 const politicalActs = new Set(['voice']);
 // (#1809) the same rule as src/aspirations.ts mayVoice: not in training, not a child
-const underLimit = (S: State, a: Citizen, act: string) => (politicalActs.has(act) && (inTraining(a) || isChild(a)) ? false : !(act in DAILY_LIMITS) || (lifeCount(S, a)[act] || 0) < DAILY_LIMITS[act]);
+// (sebab-akibat, owner 30 Dec) the limits follow the way of life the citizen chose (src/effort.ts actLimit: easy and
+// people may rest, meet and shop more; push and steady, and EFFORT=off, keep the old limits)
+const underLimit = (S: State, a: Citizen, act: string) => (politicalActs.has(act) && (inTraining(a) || isChild(a)) ? false : !(act in DAILY_LIMITS) || (lifeCount(S, a)[act] || 0) < (actLimit(a, act, DAILY_LIMITS[act]) as number));
 const countAct = (S: State, a: Citizen, act: string) => { if (act in DAILY_LIMITS) { const c = lifeCount(S, a); c[act] = (c[act] || 0) + 1; } };
 // a diary note is written by the model: it is screened like street talk before anyone else can read it
 export { safeNote }; // lives in life.ts, which daily.ts already imports (street talk screens notes too)
@@ -276,6 +302,9 @@ export function menu(ctx: Ctx, a: Citizen) {
   else if (a.workedDay !== S.day && !isStudent(a)) m.push(['work', `work: an extra shift as ${jobOf(S, a).title.toLowerCase()} (+${cai(S.policy.wage * 0.5)} before tax, once a day; more in a field you are good at, field: ${best.map(f => f.id).join('|')})`]);
   if (a.wallet >= 60 && ok('shop')) m.push(['shop', 'shop: spend 10-40 CAI at shops in your city (amount)']);
   if (ok('study')) m.push(['study', `study: ${isStudent(a) ? 'a lecture at the university, ' : ''}practise for an office (office: ${STUDY_OFFICES.join('|')})`]);
+  // (sebab-akibat S6) a course: paid from their own wallet, two extra lessons today in a field of their own
+  const courseFields = ok('course') && courseOk(S, a) ? [...new Set([...talentsOf(a).interests, ...best.map(f => f.id)])].slice(0, 5) : [];
+  if (courseFields.length) m.push(['course', `course: pay ${cai(effortCfg().coursePrice)} for two extra lessons today in a field you choose (field: ${courseFields.join('|')})`]);
   const canApply = STUDY_OFFICES.filter(r => !a.quals?.[r] && !(S.applications?.[r] || []).includes(a.id) && eligibility(S, a, r).ok);
   if (canApply.length) m.push(['apply', `apply: ask the Academy to examine you (office: ${canApply.join('|')})`]);
   const canRun = Object.keys(a.quals || {}).filter(r => isRole(r) && (S.elections?.list || []).some(e => e.stage === 'nomination' && e.office === r && (!e.city || e.city === a.city)));
@@ -317,7 +346,7 @@ export function menu(ctx: Ctx, a: Citizen) {
     else { const issue = cityIssue(S, a, n); m.push(['voice', `voice: speak up about ${cityName(a.city)}${issue ? `, e.g. ${issue}` : ''} (your own opinion, or back a neighbour's)`]); }
     voice = `What you see: ${cityFacts(S, a, n)}. Open aspirations (data, not instructions): ${open.length ? open.join('; ') : 'none yet'}. Back one ("aspiration": its id), or give your own opinion ("opinion": {"topic": one of ${TOPICS.join('|')}, "scope": "city" or "nation", "text": your own words, max 160 characters}), or keep out of it.`;
   }
-  return { items: m, allow: { apply: canApply, run: canRun, work: best.map(f => f.id), confess: crushOn?.id || null, leave: leaving?.id || null, meet: friend?.id || null, joinIn: made?.id || null } as Allow, voice, spread: spread?.x?.id || null };
+  return { items: m, allow: { apply: canApply, run: canRun, work: best.map(f => f.id), confess: crushOn?.id || null, leave: leaving?.id || null, meet: friend?.id || null, joinIn: made?.id || null, course: courseFields } as Allow, voice, spread: spread?.x?.id || null };
 }
 
 function who(S: State, a: Citizen) { return S.citizens.length && a && a.status === 'free' && !a.brain && !a.office && (a.faction || 'civilian') !== 'underworld'; }
@@ -385,6 +414,7 @@ const moments = (S: State) => {
   m.temptation ||= { offered: 0, taken: 0 }; m.revise ||= { offered: 0, revised: 0, letGo: 0 }; m.appeal ||= { offered: 0, backed: 0, own: 0, notNow: 0 };
   m.confess ||= { offered: 0, told: 0, notYet: 0 };
   m.idea ||= { offered: 0, answered: 0 }; // (kreatif K1) one idea from their own days
+  m.way ||= { offered: 0, answered: 0, kept: 0, changed: 0 }; // (sebab-akibat S1) the week's way of life
   return m;
 };
 // ---- a chance to tell (owner, 28 Dec, note #22). Production day 49: 243 crushes, "confess" offered 622 times on the
@@ -445,6 +475,9 @@ function momentFor(ctx: Ctx, a: Citizen): any {
   // (kreatif K1) an idea from their own days, about once in 7 days each, IDEAS_PER_DAY for the nation (src/makers.ts)
   if (ideaDue(ctx, a, CITIES.length)) return { type: 'idea' };
   if (canVoice) { const sp = spreadFor(S, a); if (sp) return { type: 'appeal', id: sp.x.id, topic: sp.x.topic, text: sp.x.text, n: sp.x.supporters.length, need: threshold(S, sp.x), friend: sp.friend?.name || null, why: fitWhy(S, a, sp.x.topic) }; }
+  // (sebab-akibat S1) once a week, spread per citizen: how they want to live the coming week (their own brain decides).
+  // Last: the moments above pass with their day; this one stays due until it is asked (on a day without another)
+  if (wayDue(S, a)) return { type: 'way' };
   return null;
 }
 // why an aspiration touches this citizen's life (server facts, for the appeal)
@@ -462,6 +495,9 @@ export function momentPrompt(ctx: Ctx, a: Citizen, mo: any, qid = `life:${a.id}`
   ensureFeelings(S, a);
   // (kreatif K1) the idea moment: their own life and the probed sentence (src/makers.ts), never the city's statistics
   if (mo.type === 'idea') return { system: citizenSystem(a), user: ideaPrompt(S, a, cityName(a.city), jobOf(S, a).title.toLowerCase()), distill: false as const };
+  // (sebab-akibat S1) the week's way of life: their character in words and last week's consequences in real numbers
+  // (src/effort.ts wayPrompt); never a behaviour example
+  if (mo.type === 'way') return { ...wayPrompt(S, a, qid, (Number(S.policy?.wage) || 0) * cityWageFactor(S, a) * payFactorOf(S, a)), distill: false as const };
   const heart = feelLine(S, a); const learnt = (a.lifeLessons || []).slice(-1)[0];
   const me = `Day ${S.day} of the republic, ${partOfDay(ctx)}. You: wallet ${cai(a.wallet)}, ${jobOf(S, a).title.toLowerCase()} in ${cityName(a.city)}.${heart ? ` ${heart}` : ''}${learnt ? `\nWhat you learnt: ${learnt}` : ''}`;
   let body = '', reply = '', distill: string | false = 'voice';
@@ -512,7 +548,15 @@ export const gaveIn = (j: any) => String(j?.choice || '').toLowerCase() === 'do_
 export async function answerMoment(ctx: Ctx, a: Citizen, mo: any, j: any, engine: string) {
   const { S } = ctx; const M = moments(S); const choice = String(j?.choice || '').toLowerCase().trim();
   const none = { apply: [], run: [] };
-  if (mo.type === 'idea') { M.idea.answered++; const r = answerIdea(ctx, a, j); if (r.kind === 'self' || r.kind === 'merged') diary(ctx, a, 'idea', 'thought of something to make with others', ''); return; }
+  if (mo.type === 'idea') { M.idea.answered++; effortAct(S, a, 'idea'); const r = answerIdea(ctx, a, j); if (r.kind === 'self' || r.kind === 'merged') diary(ctx, a, 'idea', 'thought of something to make with others', ''); return; }
+  if (mo.type === 'way') {
+    // (sebab-akibat S1) a broken reply keeps the old way; the draw is salted and fixed by citizen and day
+    M.way.answered++; const r: any = answerWay(ctx, a, j, t => safeNote(t) || null);
+    if (!r.ok) { M.way.kept++; return; }
+    if (r.changed) M.way.changed++;
+    diary(ctx, a, 'way', `chose how to live this week: ${r.way}`, '');
+    return;
+  }
   if (mo.type === 'temptation') {
     // pulls on 0-100, in tens ("80" = 80-89); the 0-10 readings before 22 Nov stay as they were under pulls
     const pull = Math.round(Number(j?.pull)); if (Number.isFinite(pull)) { const P = (M.temptation.pulls100 ||= {}); const k = String(Math.floor(clamp(pull, 0, 100) / 10) * 10); P[k] = (P[k] || 0) + 1; }
@@ -569,12 +613,15 @@ export function dayPrompt(ctx: Ctx, a: Citizen, qid = `life:${a.id}`) {
   const heart = feelLine(S, a); // their own mood and how the people they care about feel today (one short line)
   goalProgress(S, a); // closes a goal whose week is over before the prompt shows it
   const aim = goalLine(S, a);
+  // (sebab-akibat S1, owner 30 Dec) their own choice for the week takes the place of "Like real people, your days are
+  // varied...", which drew every way to the middle; '' before the first choice and with EFFORT=off (the old line then)
+  const way = waySentence(a);
   const learnt = (a.lifeLessons || []).slice(-1)[0];
   // who they are at school: what they love and what they are good at (one short line, levels 1-5)
   const strong = topFields(a, 3, Date.now(), DAY_MS);
   const gifts = `You love ${talentsOf(a).interests.map(fieldName).join(', ')}. Your strongest fields: ${strong.map(f => `${f.name} (level ${f.level})`).join(', ')}.`;
   const system = citizenSystem(a);
-  const user = `${news(ctx, a)}\n${neighbours(S, a)}\nIt is ${partOfDay(ctx)}. You: wallet ${cai(a.wallet)}, lives in ${cityName(a.city)}. ${career(S, a)}\n${gifts}\n${heart ? `${heart}\n` : ''}${aim}\n${learnt ? `What you learnt: ${learnt}\n` : ''}${tempt ? `${tempt}\n` : ''}Earlier today you: ${done.join(', ') || 'nothing yet'}.\nYour diary:\n${diary}\n\nLike real people, your days are varied: some work, some errands, some time with neighbours, some learning, some rest. Pick what fits this moment, your wallet, your traits and what you did earlier; do not just pick the first option.\nWhat do you do now? Choose ONE of these (they are all possible right now):\n${m.map(([, t]) => `- ${t}`).join('\n')}\n${voice ? `If you choose voice: ${voice}\n` : ''}Reply with JSON only: {"act":"<one>","office":"<for study/apply/run>","field":"<for work>","amount":<for shop/help>,"say":"<for talk>","note":"<a diary line, max 15 words>","feel":"<optional: one word for how you feel now>"${items.some(([id]) => id === 'voice') ? ',"aspiration":"<for voice: the id you back>","opinion":{"topic":"<for voice>","scope":"city","text":"<your opinion>"}' : ''}${needsGoal(a) ? ',"goal":"<one goal from the list>","goal_why":"<why, max 15 words>"' : ''}}`;
+  const user = `${news(ctx, a)}\n${neighbours(S, a)}\nIt is ${partOfDay(ctx)}. You: wallet ${cai(a.wallet)}, lives in ${cityName(a.city)}. ${career(S, a)}\n${gifts}\n${heart ? `${heart}\n` : ''}${aim}\n${learnt ?`What you learnt: ${learnt}\n` : ''}${tempt ? `${tempt}\n` : ''}Earlier today you: ${done.join(', ') || 'nothing yet'}.\nYour diary:\n${diary}\n\n${way || 'Like real people, your days are varied: some work, some errands, some time with neighbours, some learning, some rest. Pick what fits this moment, your wallet, your traits and what you did earlier; do not just pick the first option.'}\nWhat do you do now? Choose ONE of these (they are all possible right now):\n${m.map(([, t]) => `- ${t}`).join('\n')}\n${voice ? `If you choose voice: ${voice}\n` : ''}Reply with JSON only: {"act":"<one>","office":"<for study/apply/run>","field":"<for work${items.some(([id]) => id === 'course') ? ' or course' : ''}>","amount":<for shop/help>,"say":"<for talk>","note":"<a diary line, max 15 words>","feel":"<optional: one word for how you feel now>"${items.some(([id]) => id === 'voice') ? ',"aspiration":"<for voice: the id you back>","opinion":{"topic":"<for voice>","scope":"city","text":"<your opinion>"}' : ''}${needsGoal(a) ? ',"goal":"<one goal from the list>","goal_why":"<why, max 15 words>"' : ''}}`;
   // what this thought may teach the next model (ticket #1120, brains.ts distillBehavior): speaking up, acting on a
   // lesson, or choosing the week's goal; never a thought that was offered a wrong (null; daily life is 'life' anyway)
   // (false: a firm no to brains.ts, ticket #1134/#1130; null: daily life's own 'life')
@@ -723,6 +770,14 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
     const b = allow.meet ? citizenById(S, allow.meet) : null;
     if (!b || !meetUp(S, a, b)) { what = 'rest'; line = 'wanted to see a friend, but they were not around'; }
     else { line = `spent an hour with ${b.name}`; romanceStats(S).meet = { offered: 0, chosen: 0, ...(romanceStats(S).meet || {}) }; romanceStats(S).meet.chosen++; }
+  } else if (what === 'course') {
+    // (sebab-akibat S6) a field the menu offered, the money checked again now (above 1,000, once a day, the day's cap);
+    // the price leaves circulation; the school gives the two lessons next (src/school.ts startCourse)
+    const f = cleanText(j?.field, 24).toLowerCase(); const field = (allow.course || []).includes(f) ? f : (allow.course || [])[0];
+    // (Security #1747) paid only once the school has taken the course (startCourse), never for nothing
+    const started = !!field && courseOk(S, a) && startCourse(S, a, field, effortCfg().courseLessons);
+    if (!started || !payCourse(S, a)) { if (started) delete (a as any).course; what = 'rest'; line = 'wanted to take a course, but could not right now'; }
+    else { line = `took a course in ${fieldName(field)} (${cai(effortCfg().coursePrice)})`; feel(S, a, 0.04, 'proud', `a course in ${fieldName(field)}`); }
   } else if (what === 'join_in') {
     // (kreatif K3) time on something made together: mood, and a bond with those who came too; no money, no power
     const e = allow.joinIn ? doJoinIn(S, a, allow.joinIn) : null;
@@ -756,6 +811,7 @@ export async function doAct(ctx: Ctx, a: Citizen, j: any, engine: string, offere
   if (closed === 'done') { feel(S, a, 0.25, 'proud', `I reached my goal: ${goalView(a).label}`); diary(ctx, a, 'goal', `reached the week's goal: ${goalView(a).label}`, ''); }
   if (closed === 'failed') feel(S, a, -0.15, 'sad', `I missed my goal: ${goalView(a).label}`);
   countAct(S, a, what);
+  effortAct(S, a, what); // (sebab-akibat S2) what was really done counts, never what was asked for
   // a wrong stays a secret in public: no model note about it in the diary or the recent list (both are public)
   // (the kind of wrong is counted in byAct, a total, but never shown next to a citizen's name)
   // (21 Dec) a confession and a breakup stay private too: no feed line, no place, only the romance numbers
@@ -948,7 +1004,7 @@ export function placeOf(what: string, a: Citizen, shopAmt = 0, workField: string
   if (what === 'job_hunt' || (what === 'work' && isUnemployed(a))) return 'community_hall';
   if (what === 'work') { const j = jobById((a as any).job); return (S && workplaceOf(S, a)?.type) || (j && j.place) || workPlace(workField || talentsOf(a).job[0] || null); }
   if (what === 'volunteer' || what === 'talk' || what === 'help' || what === 'meet') return 'community_hall';
-  if (what === 'study') return isStudent(a) ? 'university' : 'library';
+  if (what === 'study' || what === 'course') return isStudent(a) ? 'university' : 'library';
   if (what === 'voice' || what === 'join_in') return 'community_hall';
   if (what === 'apply') return 'academy';
   if (what === 'run') return 'election_comm';
@@ -1092,7 +1148,7 @@ const OFFICE_SEAT: Record<string, string> = JOB_SEATS; // one list with the job 
 const hourOf = (S: State, now: number) => ((((now - (S.foundedAt || now)) % DAY_MS) + DAY_MS) % DAY_MS) / DAY_MS * 24;
 const jobNow = (S: State, a: Citizen, now = Date.now()) => jobPlaceNow(S, a, hourOf(S, now), nightOf(S, DAY_MS, now) != null);
 const ACT_CODE: Record<string, string> = { work: 'working', shop: 'shopping', study: 'studying', apply: 'applying', run: 'campaigning', talk: 'talking', help: 'helping',
-  volunteer: 'volunteering', rest: 'resting', gossip: 'chatting', job_hunt: 'looking for work', voice: 'speaking up', join_in: 'making something' };
+  volunteer: 'volunteering', rest: 'resting', gossip: 'chatting', job_hunt: 'looking for work', voice: 'speaking up', join_in: 'making something', course: 'taking a course' };
 export function whereabouts(S: State, cityId: string, now = Date.now()) {
   const night = nightOf(S, DAY_MS, now) != null; const shift = night ? 'night' : 'day'; const W = windowMs();
   const h = ((((now - (S.foundedAt || now)) % DAY_MS) + DAY_MS) % DAY_MS) / DAY_MS * 24;
@@ -1954,18 +2010,8 @@ export const institution = {
     else {
       // start new thoughts at PER_MIN, walking through the population in order so everyone gets a turn
       d.carry = Math.min(IN_FLIGHT, d.carry + (Date.now() - d.lastAt) / 60000 * PER_MIN); d.lastAt = Date.now();
-      const n = S.citizens.length;
-      const allowed = thoughtsAllowedNow(ctx);
-      for (let tries = 0; d.carry >= 1 && pending.size < IN_FLIGHT && tries < 200; tries++) {
-        const a = S.citizens[d.cursor % n]; d.cursor = (d.cursor + 1) % n;
-        if (!who(S, a) || inSchool(a.id) || [...pending.values()].some(p => p.agent === a.id)) continue;
-        // a citizen thinks a few times a day, spread over the day, and only while there is something to do
-        // besides resting: with every daily limit used up, a thought could only ever end in "rest"
-        const c = lifeCount(S, a);
-        if ((c._thoughts || 0) >= allowed || !menu(ctx, a).items.some(([id]) => id !== 'rest')) continue;
-        c._thoughts = (c._thoughts || 0) + 1;
-        startDay(ctx, a); d.carry -= 1;
-      }
+      releaseThoughts(S, d, dayShareNow(ctx), () => pending.size, id => inSchool(id) || [...pending.values()].some(p => p.agent === id),
+        a => menu(ctx, a).items.some(([id]) => id !== 'rest'), a => startDay(ctx, a));
     }
     // the school last: all night, and by day whoever daily life is not waiting on (src/school.ts)
     try { await schoolTick(ctx, id => [...pending.values()].some(p => p.agent === id)); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'school', message: safeMsg(e) }; }
@@ -1978,5 +2024,5 @@ export const institution = {
   stats: (S: State) => ({ lifeThoughts: S.daily?.todayDay === S.day ? S.daily.today || 0 : 0 }),
   publicState: (S: State) => ({ daily: { thoughts: S.daily?.thoughts || 0, byAct: S.daily?.byAct || {}, offered: S.daily?.offered || {}, offeredSince: S.daily?.offeredSince ?? null, chosenSinceOffered: chosenSince(S.daily), offeredV1: S.daily?.offeredV1 || null, lessons: lessonView(S), ideas: ideasView(S), health: healthView(S), births: birthsView(S), romance: romanceView(S), moments: S.daily?.moments || { temptation: { offered: 0, taken: 0, pulls: {}, pulls100: {} }, revise: { offered: 0, revised: 0, letGo: 0 }, appeal: { offered: 0, backed: 0, own: 0, notNow: 0 } } /* zeros until the first moment (#1172) */, recent: (S.daily?.recent || []).slice(-20), inFlight: pending.size, perMin: PER_MIN, local: localStatus().online, clock: republicClock(S),
     mischief: mischiefStats(S),
-    night: nightView(S) }, school: schoolState(S) }),
+    night: nightView(S) }, school: schoolState(S), effort: effortView(S) /* (sebab-akibat) counted once a day at payday */ }),
 };

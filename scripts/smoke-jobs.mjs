@@ -3,6 +3,9 @@
 // that ARE the role; whereabouts puts workers in their job's building; the first assignment runs once.
 // Run: node scripts/smoke-jobs.mjs (no server, no network)
 const realNow = Date.now; let skew = 0; Date.now = () => realNow() + skew;
+// (30 Dec) cause and effect (src/effort.ts) has its own suite, scripts/smoke-effort.mjs; here payday's wage and tax
+// policies and the day's moments are checked exactly as they were, so the effort rule is off (EFFORT=off = the old ways)
+process.env.EFFORT = 'off';
 const pop = await import('../src/population.mjs');
 const jobs = await import('../src/jobs.ts');
 const daily = await import('../src/daily.ts');

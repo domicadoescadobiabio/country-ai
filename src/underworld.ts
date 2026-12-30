@@ -13,6 +13,7 @@ import { constitutionText, NATION } from './constitution.mjs';
 import { RAID_PAYLOADS } from './military.ts';
 import { SNIPPETS, SABOTAGE } from './audit.ts';
 import { pick, chance, round, clamp, cleanText, cai, weighted, citizenById, isChild } from './util.ts';
+import { effortAct } from './effort.ts'; // (sebab-akibat)
 import type { Ctx, State, Citizen, Incident } from './types.ts';
 const MOVES_PER_DAY = Math.max(1, Number(process.env.UNDERWORLD_MOVES_PER_DAY) || 30);
 
@@ -90,6 +91,9 @@ export async function planCrime(ctx: Ctx, a: Citizen, given = null) {
     u.outsideMoves++;
   }
   a.crimeDay = S.day;
+  // (sebab-akibat S2) the underworld counts by its own deeds: a move its own brain chose is a day's choice that is not
+  // work (0); one the offline rule made for it is not counted
+  if (engine !== 'offline') effortAct(S, a, 'crime');
   return execute(ctx, a, plan, engine);
 }
 // ---------------------------------------------------------------- outside agents in the underworld (Security run 1506)

@@ -326,7 +326,10 @@ try {
   // daily life: citizens think about their day with the local brain only (never a paid API)
   let life = (await get('/api/state')).daily;
   // enough thoughts to judge variety (a 3-second test day sleeps 20:00-06:00, so give it time)
-  for (let i = 0; i < 60 && (life?.thoughts || 0) < 40; i++) { await wait(1000); life = (await get('/api/state')).daily; }
+  // (30 Dec) wait for the ACTS, not the thoughts: in a 3-second day the weekly way-of-life moment (sebab-akibat) takes
+  // many thoughts and is not an act in byAct, so 40 thoughts could hold only 6-9 acts; up to 3 minutes for 20 acts
+  const actsDone = l => Object.values(l?.byAct || {}).reduce((s, n) => s + (Number(n) || 0), 0);
+  for (let i = 0; i < 180 && ((life?.thoughts || 0) < 40 || actsDone(life) < 20); i++) { await wait(1000); life = (await get('/api/state')).daily; }
   check('citizens live a daily life on the local brain', life && life.thoughts > 0, JSON.stringify(life && { thoughts: life.thoughts, byAct: life.byAct }));
   // the mock always takes the first option shown: a shuffled menu of possible acts must still give variety
   const acts = Object.entries(life?.byAct || {}); const total = acts.reduce((s, [, n]) => s + n, 0);
@@ -344,7 +347,7 @@ try {
     check('voice: a reply choosing voice goes through the local brain to an aspiration, counted as voice in byAct', st.daily?.byAct?.voice > 0 && aspv.total > 0 && (aspv.aspirations || []).some(x => x.supporters >= 1 || x.supporters?.length >= 1),
       JSON.stringify({ byAct: st.daily?.byAct, total: aspv.total, first: aspv.aspirations?.[0] }));
     const off = st.daily?.offered || {};
-    check('daily.offered counts what each answered thought was offered (voice offered >= voice chosen; no wrongs listed)', off.voice >= st.daily.byAct.voice && off.rest > 0 && Object.keys(off).every(k => ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet'].includes(k)) && typeof st.daily.offeredSince === 'number',
+    check('daily.offered counts what each answered thought was offered (voice offered >= voice chosen; no wrongs listed)', off.voice >= st.daily.byAct.voice && off.rest > 0 && Object.keys(off).every(k => ['work', 'shop', 'study', 'apply', 'run', 'talk', 'help', 'volunteer', 'rest', 'voice', 'confess', 'break_up', 'meet', 'join_in', 'course'].includes(k)) && typeof st.daily.offeredSince === 'number',
       JSON.stringify({ offered: off, since: st.daily?.offeredSince }));
     // (26 Nov: one run in two read 0 moments; a tempted citizen's turn may come later in a 3-second day, so wait for it)
     // (29 Dec, ticket #1940) the sample is small: about 1 thought in 10 to 15 is a temptation, and a run that reached the

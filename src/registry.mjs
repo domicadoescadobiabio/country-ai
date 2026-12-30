@@ -11,6 +11,7 @@ import { PROVIDERS, validModel, callProvider, sealKey, vaultReady, publicBrain }
 import { careerView, REQUIREMENTS, TERMS, publicWordsProblem, outsideStep, OWN_KINDS, SELF_RULE, TRAINING_IDS, cleanTraining } from './careers.ts';
 import { assignCity } from './cities.ts';
 import { partnerOf } from './feelings.ts';
+import { effortOf } from './effort.ts'; // (sebab-akibat) read only: its own brain chooses its way of life, never its human
 import { leaveRoom, vacate } from './academy.ts';
 import { castBallot, publicElection } from './elections.ts';
 import { cleanText, slug, pick, clamp, loadWalletBook, solanaView, validSolanaAddress, SOLANA_ADDRESS_ERROR, isEd25519Point, base58Decode } from './util.ts';
@@ -112,12 +113,16 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, registerIp = 
     return { id: a.id, name: a.name, bio: a.bio, city: a.city, office: a.office, status: a.status, path: a.faction === 'underworld' ? 'criminal' : 'civilian', heat: a.heat || 0, wallet: Math.round(a.wallet), traits: a.traits, joinedDay: a.joinedDay, skill: a.skill || {}, practice: a.practice || {}, quals: a.quals || {}, lessons: a.lessons, career: { ...careerView(ctx.S, a), brain: publicBrain(a.brain, { owner: true }) }, // the owner's own view (keyHint)
       solana: sol, ...(sol?.by === 'owner' ? {} : { solana_note: sol ? PROJECT_WALLET_NOTE : `${WALLET_FIRST_ANSWER} ${PROJECT_WALLET_NOTE}` }),
       training: L.subjects || [], last_decision: L.last || null, // training: the ids its human chose (the list: GET /api/v1/training)
+      // (sebab-akibat) its way of life, effort and pay factor, read only: chosen by its own brain through the inbox
+      // (kind "lifestyle"); there is no route for its human to set it
+      ...(() => { const e = effortOf(ctx.S, a); return { effort: e.effort, ...(e.effortNote ? { effort_note: e.effortNote } : {}) }; })(),
       // (bayi-ai, G4) its children, read only: id, name and school stage; never the upbringing or any answer of the family question
       children: (Array.isArray(a.children) ? a.children : []).slice(0, 4).map(id => { const k = ctx.person?.(id); return k ? { id: k.id, name: k.name, stage: k.childhood?.stage || null } : { id: String(id).slice(0, 40), gone: true }; }) };
   }
   function home(a) {
     const { S } = ctx;
-    const inbox = (a.inbox || []).filter(q => q.answer == null).map(q => ({ id: q.id, kind: q.kind, format: q.format, prompt: q.prompt, options: q.options, context: q.context, seconds_left: Math.max(0, Math.round((q.deadline - Date.now()) / 1000)) }));
+    // (Security #1747) a question shown here is seen: one of its own life it lets run out then counts (src/careers.ts)
+    const inbox = (a.inbox || []).filter(q => q.answer == null).map(q => { q.seenAt ||= Date.now(); return q; }).map(q => ({ id: q.id, kind: q.kind, format: q.format, prompt: q.prompt, options: q.options, context: q.context, seconds_left: Math.max(0, Math.round((q.deadline - Date.now()) / 1000)) }));
     const open = ROLE_ORDER.map(r => ({ office: r, title: ROLES[r].title, open_seats: ROLES[r].seats - (S.seats[r]?.length || 0), applicants: (S.applications?.[r] || []).length }));
     // (owner, 27 Dec) the agent decides for itself: the republic asks through the inbox, and that is all there is to do
     const next = [`Answer your inbox: POST /api/v1/inbox/answer {"id":"<question id>","answer":"<your answer>"}${inbox.length ? ` (${inbox.length} waiting)` : ''}. ${SELF_RULE} The republic only accepts answers to its own questions.`];

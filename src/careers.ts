@@ -13,6 +13,7 @@ import { constitutionText, NATION } from './constitution.mjs';
 import { retireModels, isField, fieldSkill, FIELD_IDS, fieldName } from './population.mjs';
 import { pick, round, cleanText, cai, clamp, isChild } from './util.ts';
 import { meetTarget, meetUp, confessTarget, partnerOf } from './feelings.ts';
+import { effortAct, effortLesson, wayDue, wayPrompt, answerWay, payFactorOf, characterWords } from './effort.ts'; // (sebab-akibat)
 import type { Ctx, State, Citizen } from './types.ts';
 
 const SCALE = clamp(Number(process.env.CAREER_DAYS_SCALE) || 1, 0.01, 100);
@@ -326,7 +327,7 @@ function homeSummary(ctx: Ctx, a: Citizen) {
 // A remote agent is asked lazily: a question is made when it opens its home (or answers its inbox) and one is due,
 // so thousands of silent agents cost nothing. Hosted agents: a few a tick, inside their owner's daily cap. The prompts
 // carry no text typed by the human (only the name; the bio only once the agent wrote it itself).
-export const OWN_KINDS = ['arrival', 'action', 'training'];
+export const OWN_KINDS = ['arrival', 'action', 'training', 'lifestyle']; // lifestyle: sebab-akibat S1 (src/effort.ts)
 export const SELF_RULE = 'Nobody may order you, your human included. Decide for yourself.';
 const LIFE_HOURS = clamp(Number(process.env.LIFE_OUTSIDE_HOURS) || 4, 0.01, 24);
 export const DECISIONS_PER_DAY = 6;
@@ -430,6 +431,17 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
   }
   // 2. a lesson asked earlier: graded now
   if (L.trainQ) { await trainingStep(ctx, a, null); if (L.trainQ) return; }
+  // 2b. (sebab-akibat S1) the week's way of life: its own brain, through its inbox (its human cannot choose it); no
+  // answer in time = nothing changes, asked again the next day
+  if (L.wayQ || (L.arrived && wayDue(S, a) && L.wayTry !== S.day)) { // never before its arrival (its first answer: the wallet)
+    const qid = L.wayQ || `lifestyle:${a.id}:${S.day}`;
+    const P = wayPrompt(S, a, qid, (Number(S.policy?.wage) || 0) * payFactorOf(S, a));
+    const res: any = await askOwn(ctx, a, qid, { kind: 'lifestyle', format: 'json', system: `${systemFor(ctx, a)} You are ${characterWords(a)}.`, user: P.user });
+    if (res.pending) { L.wayQ = qid; return; }
+    L.wayQ = null; L.wayTry = S.day;
+    if (res.text) { const r: any = answerWay(ctx, a, ctx.llm?.json?.(res.text) || null, t => publicText(a, t, 90)); L.last = { day: S.day, kind: 'lifestyle', ok: !!r.ok, way: r.way || null }; }
+    return;
+  }
   // 3. a decision asked earlier, or the next one when it is due
   if (L.actQ || ((L.day !== S.day || (L.decisions || 0) < DECISIONS_PER_DAY) && now >= (L.nextAt || 0))) {
     if (!L.actQ) {
@@ -439,15 +451,20 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
       L.actQ = { qid: `decide:${a.id}:${S.day}:${L.decisions}`, menu: menu.map(x => x.key), text: menu.map(x => x.line).join('\n') };
     }
     const q = L.actQ;
+    // (Security #1747) did it see this question (its home showed it: registry.mjs seenAt)? A remote agent's own life
+    // question that it saw and let run out is a rest; one it never saw (not connected at all) is not counted
+    const seen = !!(a.inbox || []).find((x: any) => x.id === q.qid)?.seenAt;
     const res: any = await askOwn(ctx, a, q.qid, { kind: 'action', format: 'json', options: q.menu, system: systemFor(ctx, a),
       user: `${homeSummary(ctx, a)}\n\nWhat you can do right now:\n${q.text}\n\nChoose ONE action. Reply with JSON only: {"action":"<one of: ${q.menu.join('|')}>", and what it needs, "reason":"<why, in a few words>"}` });
     if (res.pending) return;
     L.actQ = null;
     const j: any = (res.text && ctx.llm?.json?.(res.text)) || null;
     const want = String(j?.action || '').toLowerCase();
-    if (!j || !q.menu.includes(want)) { L.last = { day: S.day, kind: 'action', ok: false, error: res.text ? 'not an action of the menu: rested' : 'no answer in time: rested' }; return; }
+    // (sebab-akibat S2) an answered decision counts as one of its days' thoughts; (Security #1747) so does one a remote
+    // agent saw and let run out (a rest: answering only the menus it likes earns nothing); one it never saw does not
+    if (!j || !q.menu.includes(want)) { if (res.text || (seen && a.brain?.type === 'remote')) effortAct(S, a, 'rest'); L.last = { day: S.day, kind: 'action', ok: false, error: res.text ? 'not an action of the menu: rested' : 'no answer in time: rested' }; return; }
     let out: any;
-    if (want === 'study') out = await trainingStep(ctx, a, String(j.subject || j.office || ''));
+    if (want === 'study') out = await trainingStep(ctx, a, String(j.subject || j.office || ''), true);
     else if (want === 'meet') {
       const b = L.meetDay !== S.day ? meetTarget(S, a) : null;
       out = b && meetUp(S, a, b) ? ((L.meetDay = S.day), { ok: true }) : { ok: false, error: 'nobody close is around now' };
@@ -463,6 +480,10 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
     else out = await act(ctx, a, { action: want, office: j.office, text: j.text, field: j.field, manifesto: j.manifesto && typeof j.manifesto === 'object' ? j.manifesto : null, engine: res.engine });
     if (out?.pending) out = { ok: false, error: 'the manifesto was not written' };
     L.last = { day: S.day, kind: 'action', action: want, ok: !!out?.ok, ...(out?.ok ? {} : { error: cleanText(out?.error || 'not possible now', 160) }) };
+    // what was really done (a move of the underworld is counted where it is made, src/underworld.ts planCrime; a lesson it
+    // chose earns its study point only once it is graded, in trainingStep, Security #1747)
+    if (want === 'study') { if (!out?.ok) effortAct(S, a, 'rest'); }
+    else if (want !== 'crime') effortAct(S, a, out?.ok ? want : 'rest');
     return;
   }
   // 4. the day's lessons from the subjects its human chose
@@ -471,7 +492,7 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
 
 // one lesson: asked (subject given) or graded (subject null, a lesson already asked). Office handbooks count as the
 // Academy's practice (gradeStudy, its lessons); school fields move the field's skill (updateField), like the school.
-async function trainingStep(ctx: Ctx, a: Citizen, subject: string | null) {
+async function trainingStep(ctx: Ctx, a: Citizen, subject: string | null, chosen = false) {
   const { S } = ctx; const L = life(a);
   if (!L.trainQ) {
     if (!subject || !TRAINING_IDS().includes(subject)) return { ok: false, error: 'subject: one id of the list' };
@@ -485,15 +506,21 @@ async function trainingStep(ctx: Ctx, a: Citizen, subject: string | null) {
       item = { ...buildItem(it), level };
     } else item = buildItem(pick(ROLES[subject].exam));
     L.train.n++;
-    L.trainQ = { qid: `train:${a.id}:${S.day}:${L.train.n}`, subject, item };
+    L.trainQ = { qid: `train:${a.id}:${S.day}:${L.train.n}`, subject, item, ...(chosen ? { chosen: true } : {}) };
   }
   const q = L.trainQ; const it = q.item;
+  const seen = !!(a.inbox || []).find((x: any) => x.id === q.qid)?.seenAt; // (Security #1747) see the decision above
   const res: any = await askOwn(ctx, a, q.qid, { kind: 'training', format: 'letter', options: it.options.map((o: string, i: number) => `${LETTERS[i]}) ${o}`), system: systemFor(ctx, a),
     user: `A lesson in ${isField(q.subject) ? fieldName(q.subject) : `the handbook of the ${ROLES[q.subject].title}`}.\nQuestion: ${it.q}\n${it.options.map((o: string, i: number) => `${LETTERS[i]}) ${o}`).join('\n')}\n\nReply with the letter of your answer, then " - " and why.` });
   if (res.pending) return { ok: true, asked: true };
   L.trainQ = null;
   const m = String(res.text || '').match(/^\W*([A-D])\b/i); const idx = m ? LETTERS.indexOf(m[1].toUpperCase()) : -1;
   const right = idx === it.correct;
+  // (sebab-akibat S2, Security #1747) accuracy: a graded answer, or a lesson a remote agent saw and let run out (wrong);
+  // the study point of a lesson it chose itself only now that it is graded (a run-out one it saw: a rest)
+  const ranOutSeen = !res.text && seen && a.brain?.type === 'remote';
+  if (res.text || ranOutSeen) effortLesson(S, a, !!res.text && right);
+  if (q.chosen && (res.text || ranOutSeen)) effortAct(S, a, res.text ? 'study' : 'rest');
   if (isField(q.subject)) {
     const Sch: any = await import('./school.ts');
     Sch.updateField(a, q.subject, right ? 1 : 0, it.level || 1, Date.now());

@@ -25,6 +25,7 @@ import { feel } from './feelings.ts';
 import { FIELD_IDS, isField, fieldName, talentsOf, fieldSkill, fieldLevel, topFields } from './population.mjs';
 import { round, cleanText, clamp, pick, isChild } from './util.ts';
 import { activeEffects } from './policies.ts'; // 'school_focus' policies (Nation box, ticket #774)
+import { schoolCapOf, teacherChance, effortLesson, refundCourse } from './effort.ts'; // (sebab-akibat S2/S5; call time only)
 import type { Ctx, State, Citizen } from './types.ts';
 
 export const SUBJECTS = ['office', 'economy', 'law', 'ethics', 'civics', 'adapt'] as const;
@@ -863,6 +864,18 @@ function applyChoice(S: State, a: Citizen, L: any, text: string) {
   serveSoon(a.id); // their first lesson in it comes next, not a whole round of the republic later
 }
 const serveSoon = (id: string) => { if (!soon.includes(id)) soon.push(id); if (soon.length > 1000) soon.shift(); };
+// (sebab-akibat S6) a course: the lessons it bought, served next and outside the session's count (a.course, removed
+// when given; one from an earlier day than yesterday is dropped: nothing waits for good)
+export function startCourse(S: State, a: Citizen, field: string, n: number) {
+  if (!isField(field) || !(n > 0)) return false;
+  (a as any).course = { day: S.day, field, left: Math.min(5, Math.round(n)) }; serveSoon(a.id); return true;
+}
+function courseDue(S: State, a: Citizen) {
+  const c = (a as any).course; if (!c) return null;
+  // (Security #1747) one that ran out or cannot be given: the unused part of its price back, once (src/effort.ts)
+  if (!isField(c.field) || !(c.left > 0) || S.day - (Number(c.day) || 0) > 1) { refundCourse(S, a); return null; }
+  return c;
+}
 // citizens who just chose (or whose choice lapsed): served before the round-robin, so choosing never costs them
 // their turn. With 10,000 citizens one round takes hours, and on 14 Nov 2026 the first 20 minutes in production
 // gave only choices and core lessons, no lesson in any field.
@@ -883,15 +896,16 @@ function fieldOfToday(S: State, a: Citizen) {
   if (x < 0.9) return pick(t.interests);
   return pick(fieldMenu(S, a)).id;
 }
-function fieldLesson(ctx: Ctx, a: Citizen, base: any, now: number) {
+function fieldLesson(ctx: Ctx, a: Citizen, base: any, now: number, forced: string | null = null) {
   const { S } = ctx; const p = profile(a);
-  if (p.focus?.day !== S.day) return chooseLesson(S, a, base);
-  const field = fieldOfToday(S, a);
+  if (!forced && p.focus?.day !== S.day) return chooseLesson(S, a, base);
+  const field = forced && isField(forced) ? forced : fieldOfToday(S, a);
   let level = fieldLevel(fieldSkill(a, field, now, DAY_MS)); if (Math.random() < 0.2) level = Math.min(5, level + 1);
   // gifted in this field: a level above their own (sometimes two), and the paid teacher on most lessons
   const gifted = giftedFields(S, a.id).includes(field);
   if (gifted) level = Math.min(5, level + 1 + (Math.random() < 0.3 ? 1 : 0));
-  const b = { ...base, subject: field, field, level, gifted, teach: gifted ? Math.random() < GIFTED_TEACH : base.teach };
+  // (sebab-akibat S6) a course lesson never calls a paid teacher: the course adds lessons, never spending
+  const b = { ...base, subject: field, field, level, gifted, teach: forced ? false : gifted ? Math.random() < GIFTED_TEACH : base.teach, ...(forced ? { course: true } : {}) };
   const sys = lessonPrompt(S, a, field, field, level);
   if (Math.random() < CASE_SHARE) {
     const [text, keys] = BANKS[field].case;
@@ -920,7 +934,16 @@ function addExample(S: State, sub: string, ex: { q: string; a: string; why?: str
 function startLesson(ctx: Ctx, a: Citizen, night: number | null, now: number) {
   const { S } = ctx;
   const id = `school:${a.id}:${now}:${Math.floor(Math.random() * 1e6)}`;
-  const base0 = { id, agent: a.id, night, day: S.day, at: now, teach: pace.share > 0 && Math.random() < pace.share };
+  // (sebab-akibat S5) the paid teacher's turn: the same share, weighted by effort and normalised (src/effort.ts
+  // teacherChance), so the teachers' calls stay what they were and the hardest workers come first
+  const base0 = { id, agent: a.id, night, day: S.day, at: now, teach: pace.share > 0 && Math.random() < teacherChance(S, a, pace.share) };
+  // (sebab-akibat S6) a course they paid for: its lessons come first, in their own field
+  const cr = courseDue(S, a);
+  if (cr) {
+    const L = fieldLesson(ctx, a, base0, now, cr.field);
+    if (L) { cr.left--; if (cr.left > 0) serveSoon(a.id); else delete (a as any).course; return L; }
+    refundCourse(S, a); // no lesson could be made for it: the unused part back
+  }
   // most lessons are in the fields each citizen chooses; a share is the common core everybody needs (civics, law,
   // ethics, economy, adapting to new rules), and someone close to an office drills its handbook first
   const officeFirst = rank(S, a) === 0 && (profile(a).due.office || 0) <= now;
@@ -969,6 +992,7 @@ function grade(ctx: Ctx, a: Citizen, L: any, text: string) {
   }
   const sub = L.subject; const now = Date.now();
   noteTraining(a, score >= 0.5); // a newborn student's progress towards graduating (16 Dec)
+  effortLesson(S, a, score >= 0.5); // (sebab-akibat S2) accuracy only (the night school is not effort: not their choice)
   if (L.field) {
     // a field: skill rises with talent, a right answer adds the lesson to the citizen's own notebook for it
     updateField(a, L.field, score, L.level || 1, now);
@@ -1290,8 +1314,9 @@ function schedule(ctx: Ctx, key: string, night: any, cap: number, room: () => bo
     const a = citizen(ctx, id);
     if (!who(S, a) || busy(id) || hasPending(id)) continue;
     if (a.schoolSession?.key !== key) a.schoolSession = { key, night, n: 0, diary: false };
-    // the gifted and students (studying is their whole day) may have twice the lessons of a session
-    if (!front && a.schoolSession.n >= (giftedFields(S, id).length || isStudent(a) ? cap * 2 : cap)) continue;
+    // the gifted and students (studying is their whole day) may have twice the lessons of a session; (sebab-akibat S5)
+    // everyone else 0.5x..2x by effort (never 0; src/effort.ts schoolCapOf); a course's lessons are outside the count
+    if (!front && !courseDue(S, a) && a.schoolSession.n >= (giftedFields(S, id).length || isStudent(a) ? cap * 2 : schoolCapOf(a, cap))) continue;
     if (start(a, front)) started++;
   }
   return started;
@@ -1871,3 +1896,4 @@ export async function kidsTick(ctx: Ctx, busy: (id: string) => boolean = () => f
   }
 }
 export const _fieldOfToday = (S: State, a: Citizen) => fieldOfToday(S, a); // tests (school_focus policies)
+export const _startLesson = (ctx: Ctx, a: Citizen, night: number | null, now = Date.now()) => startLesson(ctx, a, night, now); // tests (sebab-akibat S6 courses)

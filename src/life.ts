@@ -9,6 +9,7 @@ import { cityWageFactor } from './cities.ts';
 import type { Ctx } from './types.ts';
 import { think } from './brains.ts';
 import { activeEffects, groupMembers } from './policies.ts'; // wage and tax_delta policies (Nation box, ticket #774)
+import { effortOn, effortDay, payScale, takesPart, rawPayFactor, livingCosts, effortAfterPayday, E } from './effort.ts'; // (sebab-akibat)
 
 // Policies (ticket #774, src/policies.ts): 'wage' moves one job's daily wage by a percent (the nation's, or one
 // city's); 'tax_delta' moves a group's tax rate by points, the result kept within 0..50%. Built once per payday.
@@ -28,10 +29,17 @@ export function payday(ctx: Ctx) {
   const { S } = ctx; const p = S.policy;
   let gross = 0, tax = 0;
   const { wageBy, taxBy } = policyAdjustments(S);
+  // several wage policies on one job (nation and city) never stack past ±20% together (ticket #805)
+  const baseOf = (a: any) => round(p.wage * cityWageFactor(S, a) * Math.max(0.8, Math.min(1.2, wageBy.get(a.id) ?? 1)), 2);
+  // (sebab-akibat S2/S3, src/effort.ts) yesterday's deeds rolled in once a day; the pay of those who take part follows
+  // their effort (0.25..2.0), normalised so their gross pay together is what it was, and the tax with it. Officials,
+  // students, trainees and children keep the old wage. EFFORT=off: exactly the old payday.
+  const eon = effortOn(); if (eon) effortDay(ctx);
+  const scale = eon ? payScale(S, baseOf) : 1;
   for (const a of S.citizens) {
     if (a.status !== 'free') continue;
-    // several wage policies on one job (nation and city) never stack past ±20% together (ticket #805)
-    const wage = round(p.wage * cityWageFactor(S, a) * Math.max(0.8, Math.min(1.2, wageBy.get(a.id) ?? 1)), 2);
+    const base = baseOf(a);
+    const wage = eon && takesPart(a) ? round(base * rawPayFactor(a, S) * scale, 2) : base;
     const t = round(wage * Math.max(0, Math.min(0.5, p.taxRate + (taxBy.get(a.id) || 0))), 2);
     a.wallet = round(a.wallet + wage - t, 2);
     if (a.debt > 0) { const pay = Math.min(a.debt, round((wage - t) * 0.5, 2)); a.debt = round(a.debt - pay, 2); a.wallet = round(a.wallet - pay, 2); S.treasury = round(S.treasury + pay, 2); }
@@ -39,7 +47,10 @@ export function payday(ctx: Ctx) {
   }
   S.treasury = round(S.treasury + tax, 2);
   S.econ.taxCollected = round(S.econ.taxCollected + tax, 2);
-  ctx.say('streets', 'state', `Day ${S.day}. Wages paid: ${cai(gross)}. Tax collected at ${Math.round(p.taxRate * 100)}%: ${cai(tax)}. Treasury: ${cai(S.treasury)}.`, { kind: 'payday' });
+  // (S4) living costs after the wages: out of circulation, never below zero, never a debt; once a day
+  const living = eon ? livingCosts(ctx) : 0;
+  if (eon) { effortAfterPayday(ctx, (a, d, label, why) => feel(S, a, d, label as any, why)); E(S).today.wages = round(gross, 2); }
+  ctx.say('streets', 'state', `Day ${S.day}. Wages paid: ${cai(gross)}. Tax collected at ${Math.round(p.taxRate * 100)}%: ${cai(tax)}. Treasury: ${cai(S.treasury)}.${living > 0 ? ` Living costs: ${cai(living)}.` : ''}`, { kind: 'payday' });
 }
 
 function vars(ctx: Ctx) {
