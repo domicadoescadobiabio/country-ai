@@ -139,6 +139,12 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `EFFORT_LIVING_SHARE` | `0.015` | extra cost of living a day on what a wallet holds above 3,000 CAI |
 | `COURSES_PER_DAY` | `1500` | extra lessons citizens may buy with their own CAI, a republic day for the nation |
 | `EFFORT_BRAIN_USD_PER_DAY` | `0` | real dollars a day for hosted thinking as a reward for hard work; `0` = local brain only |
+| `PRACTICE` | on | hands-on lessons (coding, math, accounting, graphic design); `off` is the old school |
+| `PRACTICE_PER_MIN` | `8` | at most this many hands-on lessons a minute; lower it when the local brain is busy, `0` stops them |
+| `PRACTICE_COST` | `4` | how many quiz questions one hands-on lesson takes the place of (1–12) |
+| `PRACTICE_BENCH_DAYS` | `7` | days between two hands-on exams (40 fixed tasks that are never taught) |
+| `PRACTICE_BENCH_PER_MIN` | `2` | exam tasks handed out a minute (at most 2) |
+| `LOCAL_CHECK_TOKENS` | `1200` | room kept in the local brain's context for an answer that holds code |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
 
 ## The local brain
