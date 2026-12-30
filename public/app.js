@@ -566,7 +566,7 @@ async function refreshTab() {
   if (st.tab === 'citizens' && st.cres) searchCitizens(); // (and below: its 'daily' part, for the Relationships numbers)
   if (st.tab === 'policies') loadPolicies();
   if (st.tab === 'aspirations') loadAspirations();
-  if (st.tab === 'school') loadBench();
+  if (st.tab === 'school') { loadBench(); loadPractice(); }
   const every = TAB_EVERY[st.tab] || 60000; const now = Date.now();
   const stale = (TAB_PARTS[st.tab] || []).filter(k => now - (seenAt[k] || 0) > Math.max(45000, every - 5000));
   if (!stale.length) return;
@@ -638,6 +638,8 @@ const PANELS = {
     const mk = madeCard(a); if (mk) out.push(mk);
     // their way of living and what it brings (sebab-akibat); nothing on an older server
     const ef = effortProfileCard(a); if (ef) out.splice(1, 0, ef);
+    // what they know beside what they can really do (pelajaran praktik P7); nothing on an older server
+    const pc = practiceProfileCard(a); if (pc) out.push(pc);
     // their Solana wallet, part of their identity (owner, 27 Dec); nothing at all without one or on an older server
     const sol = solanaCard(a.solana); if (sol) out.push(sol);    // the week's goal: chosen by the citizen from a menu, progress measured by the server from what happened
     const g = a.goal;
@@ -1047,7 +1049,136 @@ function schoolPanel() {
   const top = Array.isArray(s.topStudents) ? s.topStudents : [];
   if (top.length) out.push(h('div', { class: 'card' }, h('h4', { text: 'Top students (core subjects)' }), top.map(x => h('div', { class: 'list-row' }, h('b', { class: 'link', text: x.name || x.id, onclick: () => openCitizen(x.id) }), ` · average ${pct(x.average)}`))));
   const bench = benchCard(); if (bench) out.splice(1, 0, bench); // the brain's own exam, right under the school's numbers
+  // hands-on lessons first (P7, owner 30 Dec: coding above all): what they can really do, then what they made
+  out.unshift(...practiceCards(s?.practice));
   return out;
+}
+// ------------------------------------------------------------ hands-on lessons (pelajaran praktik P7, owner 30 Dec)
+// /api/state.school.practice = { on, perMin, today {asked, first, fixed, failed}, byKind, levels { code|math|accounting|design:
+// [n1..n5] }, creations [{ id, name, problem, code, by {id,name}, day }], posters [{ id, by, day, title, bg, shapes }], bench
+// [{ day, code {ok, n}, math, accounting, design }] }. Citizens' words and code are only ever set as text; their code is
+// never run here; posters are drawn again from their numbers (createElementNS), their words set as text.
+const PRAC = [['code', 'Coding'], ['math', 'Math'], ['accounting', 'Accounting'], ['design', 'Graphic design']];
+const PRAC_FIELD = { code: 'programming', math: 'math', accounting: 'accounting', design: 'art' };
+const HEX = /^#[0-9a-f]{6}$/i;
+const pn = v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : null);
+// The whole gallery (20 tools with their code, 12 posters, #1967): GET /api/practice when the School tab is open, at
+// most once a minute; /api/state carries only the newest 4 + 4, which stay shown when this read fails
+let practiceAt = 0;
+async function loadPractice() {
+  if (st.practiceTest || Date.now() - practiceAt < 60000) return; practiceAt = Date.now();
+  try {
+    const r = await fetch('/api/practice'); if (!r.ok) return; // (an older server, or updating: the 4 + 4 stay)
+    const j = await r.json(); if (j?.practice && typeof j.practice === 'object') { st.practiceFull = j.practice; if (st.tab === 'school') renderPanel(); }
+  } catch { /* keep what is shown */ }
+}
+function practiceCards(P0) {
+  if (!P0 || typeof P0 !== 'object' || P0.on === false) return []; // an older server, or switched off: nothing
+  loadPractice();
+  // the full gallery when it came, else the state's newest few
+  const full = st.practiceFull && typeof st.practiceFull === 'object' ? st.practiceFull : null;
+  const P = { ...P0, creations: full?.creations ?? P0.creations, posters: full?.posters ?? P0.posters };
+  const G = P0.gallery && typeof P0.gallery === 'object' ? P0.gallery : null;
+  const more = (shown, key) => { const t = pn(G?.[key]); return !full && t != null && t > shown ? h('p', { class: 'note-small', text: `Showing the newest ${shown} of ${t.toLocaleString('en')}.` }) : null; };
+  const ex = st.practiceTest ? ' (example data)' : '';
+  const card = h('div', { class: 'card prac' }, h('h4', { text: `Hands-on lessons${ex}` }),
+    h('p', { class: 'note-small', text: 'Here citizens do real work instead of quizzes: they write small programs, work out sums, keep accounts and design posters. Every answer is checked. Coding comes first.' }));
+  const T = P.today && typeof P.today === 'object' ? P.today : null; const asked = pn(T?.asked);
+  if (asked) card.append(kv([['Tried today', asked.toLocaleString('en')], ['Right the first time', (pn(T.first) ?? 0).toLocaleString('en')], ['Right after one fix', (pn(T.fixed) ?? 0).toLocaleString('en')], ['Not right yet', (pn(T.failed) ?? 0).toLocaleString('en')]]));
+  else card.append(h('p', { text: 'No hands-on lessons yet today.' }));
+  // how many citizens are at each level, 1 (beginner) to 5, per subject; coding first and highlighted
+  const L = P.levels && typeof P.levels === 'object' ? P.levels : null;
+  const lv = L ? PRAC.filter(([k]) => Array.isArray(L[k]) && L[k].length === 5 && L[k].some(v => pn(v))) : [];
+  if (lv.length) {
+    card.append(h('h4', { class: 'sub', text: 'Citizens at each level (1 = beginner, 5 = best)' }),
+      h('div', { class: 'prac-levels' }, h('div', { class: 'prac-lrow head' }, h('span', { text: '' }), ...[1, 2, 3, 4, 5].map(i => h('span', { text: `L${i}` }))),
+        ...lv.map(([k, name]) => h('div', { class: `prac-lrow${k === 'code' ? ' main' : ''}` }, h('span', { text: name }), ...L[k].map(v => h('span', { text: pn(v) == null ? '-' : pn(v).toLocaleString('en') }))))));
+  }
+  // the weekly hands-on exam: the same 40 tasks never taught, results as they are
+  const B = (Array.isArray(P.bench) ? P.bench : []).filter(b => b && Number.isInteger(b.day)).slice(-4).reverse();
+  card.append(h('h4', { class: 'sub', text: 'Weekly hands-on exam' }));
+  if (!B.length) card.append(h('p', { class: 'note-small', text: 'The weekly hands-on exam has not been held yet.' }));
+  else for (const b of B) card.append(h('div', { class: 'list-row' }, h('small', { text: `day ${b.day}` }),
+    h('div', { text: PRAC.map(([k, name]) => { const r = b[k]; const ok = pn(r?.ok), n = pn(r?.n); return n ? `${name} ${ok ?? 0}/${n}` : null; }).filter(Boolean).join(' · ') || '-' })));
+  const out = [card];
+  // tools citizens invented in their coding lessons, each for a problem of their own life: the problem, who, and the code as text (folded)
+  const C = (Array.isArray(P.creations) ? P.creations : []).filter(c => c && typeof c.name === 'string').slice(0, 20);
+  const tools = h('div', { class: 'card prac' }, h('h4', { text: `Tools citizens made${ex}` }), h('p', { class: 'note-small', text: 'Small programs citizens invented in their coding lessons, each for a problem from their own life. They are shown as text and never run here.' }));
+  if (!C.length) tools.append(h('p', { text: 'No citizen has made a tool yet.' }));
+  for (const c of C) {
+    const by = c.by && typeof c.by === 'object' && KIN_ID.test(String(c.by.id)) ? c.by : null;
+    tools.append(h('div', { class: 'list-row prac-tool' }, h('b', { text: c.name.slice(0, 60) }),
+      typeof c.problem === 'string' && c.problem ? h('div', { class: 'q', text: c.problem.slice(0, 200) }) : null,
+      h('small', {}, 'by ', by ? h('b', { class: 'link', text: String(by.name || by.id).slice(0, 40), onclick: () => openCitizen(by.id) }) : 'a citizen', Number.isInteger(c.day) ? ` · day ${c.day}` : ''),
+      typeof c.code === 'string' && c.code ? h('details', {}, h('summary', { text: 'Show the code' }), h('pre', { class: 'prac-code', text: c.code.slice(0, 3000) })) : null));
+  }
+  if (C.length) { const m = more(C.length, 'creations'); if (m) tools.append(m); }
+  out.push(tools);
+  // the poster gallery: each poster drawn again from its numbers
+  const PS = (Array.isArray(P.posters) ? P.posters : []).filter(p => p && HEX.test(String(p.bg)) && Array.isArray(p.shapes)).slice(0, 12);
+  const gal = h('div', { class: 'card prac' }, h('h4', { text: `Poster gallery${ex}` }), h('p', { class: 'note-small', text: 'Posters from the design lessons. Passing the checks (readable, no words off the edge, few colours) does not mean a poster is beautiful.' }));
+  if (!PS.length) gal.append(h('p', { text: 'No posters yet.' }));
+  else gal.append(h('div', { class: 'poster-grid' }, ...PS.map(p => {
+    const by = p.by && typeof p.by === 'object' && KIN_ID.test(String(p.by.id)) ? p.by : null;
+    return h('figure', { class: 'poster' }, posterSvg(p), h('figcaption', {}, h('b', { text: String(p.title || '').slice(0, 40) }),
+      h('small', {}, ' by ', by ? h('b', { class: 'link', text: String(by.name || by.id).slice(0, 40), onclick: () => openCitizen(by.id) }) : 'a citizen')));
+  })));
+  if (PS.length) { const m = more(PS.length, 'posters'); if (m) gal.append(m); }
+  out.push(gal);
+  return out;
+}
+// one poster, 400 x 300, from plain numbers and colours (rect, circle, text); anything else is left out
+function posterSvg(p) {
+  const NS = 'http://www.w3.org/2000/svg'; const n = v => (typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 2000 ? String(Math.round(v * 10) / 10) : null);
+  const el = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  // (#1973) shapes may run past the 400 x 300 canvas (bleed): the SVG clips at its edge (CSS overflow: hidden)
+  const svg = el('svg', { viewBox: '0 0 400 300', role: 'img', 'aria-label': `Poster: ${String(p.title || '').slice(0, 40)}`, preserveAspectRatio: 'xMidYMid slice' });
+  svg.append(el('rect', { x: '0', y: '0', width: '400', height: '300', fill: p.bg }));
+  for (const s of p.shapes.slice(0, 30)) {
+    if (!s || typeof s !== 'object' || !HEX.test(String(s.fill))) continue;
+    if (s.t === 'rect') { const v = [s.x, s.y, s.w, s.h].map(n); if (v.every(x => x != null)) svg.append(el('rect', { x: v[0], y: v[1], width: v[2], height: v[3], fill: s.fill })); }
+    else if (s.t === 'circle') { const v = [s.cx, s.cy, s.r].map(n); if (v.every(x => x != null)) svg.append(el('circle', { cx: v[0], cy: v[1], r: v[2], fill: s.fill })); }
+    else if (s.t === 'text' && typeof s.text === 'string') { const v = [s.x, s.y, s.size].map(n); if (v.every(x => x != null)) { const t = el('text', { x: v[0], y: v[1], 'font-size': v[2], fill: s.fill, 'font-family': 'Inter, system-ui, sans-serif', 'dominant-baseline': 'hanging' }); t.textContent = s.text.slice(0, 60); svg.append(t); } }
+  }
+  return svg;
+}
+// on a profile: what they know (quizzes) next to what they can do (hands-on, checked), per subject
+function practiceProfileCard(a) {
+  // (#1971) the card shows when there is a practice record at all; levels null = studied but never practised
+  const pr = a.practice && typeof a.practice === 'object' ? a.practice : null; if (!pr) return null;
+  const can = pr.levels && typeof pr.levels === 'object' ? pr.levels : null;
+  if (!can && !(pr.knows && typeof pr.knows === 'object')) return null;
+  const top = Array.isArray(a.school?.top) ? a.school.top : Array.isArray(st.sch?.[a.id]?.top) ? st.sch[a.id].top : [];
+  // practice.knows (#1967): the quiz level per subject, null = never studied that subject; an older server without it:
+  // the citizen's best fields from the school record, else a dash
+  const knows = k => {
+    if (pr.knows && typeof pr.knows === 'object') { const v = pn(pr.knows[k]); return v ? `level ${v}` : 'not studied yet'; }
+    const f = top.find(x => x?.id === PRAC_FIELD[k]); return f && pn(f.level) ? `level ${pn(f.level)}` : '-';
+  };
+  return h('div', { class: 'card prac' }, h('h4', {}, 'Knows and can do', st.practiceTest && String(a.id).startsWith('test-') ? h('small', { text: ' (example)' }) : null),
+    h('p', { class: 'note-small', text: '"Knows" is what they get right in quizzes. "Can do" is what they really manage in hands-on lessons, where their work is checked. The two can be far apart.' }),
+    h('div', { class: 'prac-kc' }, h('div', { class: 'prac-kcrow head' }, h('span', { text: '' }), h('span', { text: 'Knows' }), h('span', { text: 'Can do' })),
+      ...PRAC.map(([k, name]) => h('div', { class: `prac-kcrow${k === 'code' ? ' main' : ''}` }, h('span', { text: name }), h('span', { text: knows(k) }), h('span', { text: pn(can?.[k]) ? `level ${pn(can[k])}` : 'not tried yet' })))));
+}
+// ?selftest=practice: made-up numbers, tools and posters (marked as examples), with naughty text on purpose (tags in a
+// name, in code and in a poster) to see that it all stays plain text; nothing is sent anywhere
+function practiceTest() {
+  st.practiceTest = true;
+  const x = (st.citizens || []).find(c => c && c.id && c.name) || { id: 'x', name: 'Someone' };
+  st.practiceFake = { on: true, perMin: 8, today: { asked: 412, first: 133, fixed: 61, failed: 218 },
+    levels: { code: [180, 64, 22, 5, 1], math: [120, 40, 9, 2, 0], accounting: [98, 30, 6, 1, 0], design: [77, 51, 14, 3, 1] },
+    creations: [{ id: 'cr-1', name: '(example) Shift planner', problem: 'Which of my workers is free on a given day?', code: "function freeOn(day, shifts) {\n  // Idea: keep the names whose shift list leaves that day out\n  return Object.keys(shifts).filter(n => !shifts[n].includes(day));\n}", by: { id: x.id, name: x.name }, day: 6 },
+      { id: 'cr-2', name: '<img src=x onerror=alert(1)>Budget<b>tool</b>', problem: 'A "naughty" example: <script>alert(1)</script> must show as text.', code: "function f(a) { return a; }\n</pre><script>alert('not run')</script>", by: { id: x.id, name: '<i>Tag</i> name' }, day: 7 }],
+    posters: [{ id: 'po-1', by: { id: x.id, name: x.name }, day: 7, title: '(example) Night market', bg: '#0d0a2b', shapes: [{ t: 'rect', x: -30, y: 262, w: 460, h: 80, fill: '#f472b6' }, { t: 'rect', x: 20, y: 200, w: 360, h: 70, fill: '#22d3ee' }, { t: 'circle', cx: 320, cy: 80, r: 40, fill: '#f472b6' }, { t: 'text', x: 30, y: 40, size: 40, fill: '#ffffff', text: 'NIGHT MARKET' }, { t: 'text', x: 30, y: 220, size: 22, fill: '#0d0a2b', text: 'Fridays 7 pm' }] },
+      { id: 'po-2', by: { id: x.id, name: x.name }, day: 7, title: '<b>naughty</b>', bg: '#fef3c7', shapes: [{ t: 'text', x: 20, y: 120, size: 24, fill: '#1f2937', text: '<svg onload=alert(1)>' }, { t: 'rect', x: 20, y: 20, w: 120, h: 60, fill: 'red;stroke:url(x)' }] }],
+    bench: [{ day: 7, code: { ok: 6, n: 20 }, math: { ok: 3, n: 8 }, accounting: { ok: 2, n: 6 }, design: { ok: 4, n: 6 } }] };
+  st.school = { ...(st.school || {}), practice: st.practiceFake };
+  st.found ||= {}; st.sch ||= {};
+  st.found['test-practice'] = { ...x, id: 'test-practice', name: '(example) Theo', bonds: [], practice: { levels: new URLSearchParams(location.search).has('nolevels') ? null : { code: 2, math: 1, accounting: 3, design: 2 }, knows: { code: 5, math: 4, accounting: null, design: 2 } }, // (&nolevels=1: studied, never practised)
+    school: { interests: ['programming'], top: [{ id: 'programming', name: 'programming', level: 5 }, { id: 'math', name: 'math', level: 4 }] } };
+  st.sch['test-practice'] = st.found['test-practice'].school;
+  if (location.hash === '#citizen') st.citizen = 'test-practice';
+  setTimeout(() => document.querySelector('.card.prac')?.scrollIntoView({ block: 'start' }), 1200); // in view, for the picture (a phone)
 }
 // the local brain's daily fixed exam (ticket #775): the same questions every day, so the score shows whether the
 // lessons and the LoRA adapters make it better; state.bench (stream) first, /api/bench for the history
@@ -1541,7 +1672,7 @@ function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() 
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
 // (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)
-function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; } if (st.effortFake) st.effort = st.effortFake; if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
+function applyCompact(d) { if (d?.daily && st.daily && typeof d.daily === 'object') d = { ...d, daily: { ...st.daily, ...d.daily } }; Object.assign(st, d); if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; } if (st.effortFake) st.effort = st.effortFake; if (st.practiceFake) st.school = { ...(st.school || {}), practice: st.practiceFake }; if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest(); markSeen(d); renderStats(); renderGov(); if (['academy', 'treasury', 'citizen'].includes(st.tab) || TABS.some(t => t[0] === st.tab && t[3])) renderPanel(); }
 
 // ------------------------------------------------------------ boot + stream
 // again: read once more after the stream came back or a reset (R5): only the data, never the page's first-time steps
@@ -1553,6 +1684,7 @@ async function load(again = false) {
   Object.assign(st, d); markSeen(d); lastFull = Date.now();
   if (st.famTest) { st.kids = st.famTest; if (st.famLove) st.love = st.famLove; }
   if (st.effortFake) st.effort = st.effortFake;
+  if (st.practiceFake) st.school = { ...(st.school || {}), practice: st.practiceFake };
   setClock(d.config?.clock); // the republic's zone, from the server
   if (!st.config.channels.some(c => c.id === st.ch)) st.ch = st.config.channels[0]?.id;
   if (d.config.ca) { $('#cabar').hidden = false; $('#caAddr').textContent = d.config.ca; }
@@ -1564,6 +1696,7 @@ async function load(again = false) {
   if (new URLSearchParams(location.search).get('selftest') === 'births') birthsTest();
   if (new URLSearchParams(location.search).get('selftest') === 'family') familyTest();
   if (new URLSearchParams(location.search).get('selftest') === 'effort') effortTest();
+  if (new URLSearchParams(location.search).get('selftest') === 'practice') practiceTest();
   testRibbon();
   renderAll();
   // /#join (the map's "Join" button, shared links): straight to the dialog
@@ -1573,7 +1706,7 @@ async function load(again = false) {
 // own (Security run 1596): a fixed TEST band nobody can mistake for the republic's real numbers.
 function testRibbon() {
   const t = new URLSearchParams(location.search).get('selftest');
-  if (!['family', 'love', 'births', 'effort'].includes(t) || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
+  if (!['family', 'love', 'births', 'effort', 'practice'].includes(t) || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) return;
   document.body.append(h('div', { class: 'test-ribbon', role: 'status', text: `TEST · made-up ${t} data on this page only · not the republic's real numbers` }));
 }
 // ?selftest=births: production-like numbers (made up, only on this page) to see today's newborns before the local
