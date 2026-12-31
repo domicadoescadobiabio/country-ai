@@ -384,6 +384,46 @@ dialog::backdrop { background: rgba(5, 3, 15, .7); backdrop-filter: blur(4px); }
 .poster { overflow: hidden; }
 .poster figcaption { font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
 .poster figcaption small { color: var(--muted); }
+/* lessons by profession (pelajaran-profesi stage 1): one block per profession, the "accused someone innocent" line stands out */
+.trade-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; overflow-wrap: anywhere; }
+.trade-head b { font-size: 14px; }
+.trade-head small { color: var(--muted); }
+.trade-clean { margin: 6px 0; padding: 5px 8px; border-left: 3px solid #f59e0b; background: rgba(245, 158, 11, .08); font-size: 12.5px; border-radius: 0 4px 4px 0; }
+.prac-trade { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 4px 0 8px; padding: 6px 8px; border: 1px solid var(--line2); border-radius: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.prac-trade span:first-child { color: var(--muted); font-size: 12px; }
+.prac-trade span:last-child { font-family: var(--mono); font-size: 12px; color: #22d3ee; }
+.poster figcaption .guess { display: block; }
+/* 54 professions in seven folding groups (profesi-50), a small search box */
+.trade-q { width: 100%; margin: 4px 0 8px; }
+.trade-tops { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0 14px; margin-bottom: 6px; }
+.trade-top .list-row { overflow-wrap: anywhere; font-size: 12.5px; }
+.trade-top small { color: var(--muted); font-family: var(--mono); }
+.trade-group { border-top: 1px solid var(--line2); padding: 2px 0; }
+.trade-group > summary { cursor: pointer; padding: 7px 0; list-style-position: inside; font-size: 13.5px; }
+.trade-group > summary small { color: var(--muted); font-weight: 400; }
+.trade-row { padding: 7px 0 8px 10px; border-left: 2px solid var(--line2); margin: 0 0 6px 2px; }
+.trade-row .trade-head { flex-direction: column; align-items: flex-start; gap: 1px; }
+.trade-row .trade-head .note-small { margin: 0; }
+.trade-nums { display: flex; flex-wrap: wrap; gap: 2px 12px; font: 12px var(--mono); margin-top: 3px; }
+.trade-nums.muted { color: var(--muted); font-family: inherit; }
+.trade-warn { margin: 4px 0; padding: 4px 8px; font-size: 12px; border: 1px dashed #f59e0b; border-radius: 4px; color: var(--text); }
+.trade-more > summary { cursor: pointer; color: var(--gold); font-size: 12px; margin-top: 4px; }
+.trade-row .trade-clean { margin: 5px 0 2px; }
+/* the gallery's other kinds: a label, a play button for melodies, animations one frame at a time (slowly) */
+.poster figcaption .kind { display: block; color: #22d3ee; font: 600 10.5px var(--mono); letter-spacing: .04em; text-transform: uppercase; }
+.poster .play { margin-top: 4px; padding: 3px 10px; font-size: 12px; }
+.anim .fr { visibility: hidden; }
+.anim.anim-4 .fr { animation: frame-show 4s step-end infinite; }
+.anim.anim-4 .fr-0 { animation-delay: -4s; }
+.anim.anim-4 .fr-1 { animation-delay: -3s; }
+.anim.anim-4 .fr-2 { animation-delay: -2s; }
+.anim.anim-4 .fr-3 { animation-delay: -1s; }
+.anim:not(.anim-4) .fr-0 { visibility: visible; }
+@keyframes frame-show { 0% { visibility: visible; } 25% { visibility: hidden; } 100% { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .anim.anim-4 .fr { animation: none; visibility: hidden; }
+  .anim.anim-4 .fr-0 { visibility: visible; }
+}
 /* made by citizens (kreatif K10): a soft violet glow, the founder marked */
 .badge.made { color: #e879f9; border-color: rgba(232, 121, 249, .5); }
 .msg.made .av { background: rgba(232, 121, 249, .14); color: #e879f9; }

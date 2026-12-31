@@ -1,7 +1,7 @@
 // Itera Nation client. All agent/visitor text goes through textContent (never innerHTML with data).
 // Every time shown is the republic's clock (US Eastern, "ET"), never the visitor's own zone: see clock.js.
 import { setClock, fmtTime, fmtDate, fmtDateTime, clockDetail } from './clock.js';
-import { jobLine, actLabel } from './jobs.js?v=5'; // a citizen's job line (citizen.job), act labels
+import { jobLine, actLabel } from './jobs.js?v=6'; // a citizen's job line (citizen.job), act labels
 import { newsTicker, TEST_NEWS, TEST_LOVE_NEWS, testBreaking } from './news.js?v=5'; // Republic News, running under the header; breaking news on TV
 const $ = s => document.querySelector(s);
 const st = { config: { channels: [], roles: [], constitution: [] }, citizens: [], feed: {}, stats: {}, seats: {}, academy: {}, ch: 'academy', tab: 'academy', citizen: null };
@@ -1068,9 +1068,13 @@ let practiceAt = 0;
 async function loadPractice() {
   if (st.practiceTest || Date.now() - practiceAt < 60000) return; practiceAt = Date.now();
   try {
-    const r = await fetch('/api/practice'); if (!r.ok) return; // (an older server, or updating: the 4 + 4 stay)
-    const j = await r.json(); if (j?.practice && typeof j.practice === 'object') { st.practiceFull = j.practice; if (st.tab === 'school') renderPanel(); }
-  } catch { /* keep what is shown */ }
+    const r = await fetch('/api/practice'); if (!r.ok) { practiceFailed(); return; } // (an older server, or updating: the 4 + 4 stay)
+    const j = await r.json(); if (j?.practice && typeof j.practice === 'object') { st.practiceFull = j.practice; st.practiceFullFailed = false; if (st.tab === 'school') renderPanel(); } else practiceFailed();
+  } catch { practiceFailed(); /* keep what is shown */ }
+}
+// the profession rows come only from /api/practice: when it fails, say so instead of "loading" (and ask again in 15 s)
+function practiceFailed() {
+  if (!st.practiceFull) { practiceAt = Date.now() - 45000; if (!st.practiceFullFailed) { st.practiceFullFailed = true; if (st.tab === 'school') renderPanel(); } }
 }
 function practiceCards(P0) {
   if (!P0 || typeof P0 !== 'object' || P0.on === false) return []; // an older server, or switched off: nothing
@@ -1100,7 +1104,7 @@ function practiceCards(P0) {
   if (!B.length) card.append(h('p', { class: 'note-small', text: 'The weekly hands-on exam has not been held yet.' }));
   else for (const b of B) card.append(h('div', { class: 'list-row' }, h('small', { text: `day ${b.day}` }),
     h('div', { text: PRAC.map(([k, name]) => { const r = b[k]; const ok = pn(r?.ok), n = pn(r?.n); return n ? `${name} ${ok ?? 0}/${n}` : null; }).filter(Boolean).join(' · ') || '-' })));
-  const out = [card];
+  const out = [card, tradesCard(P0.tradeSummary, Array.isArray(full?.trades) ? full.trades : Array.isArray(P0.trades) ? P0.trades : null)];
   // tools citizens invented in their coding lessons, each for a problem of their own life: the problem, who, and the code as text (folded)
   const C = (Array.isArray(P.creations) ? P.creations : []).filter(c => c && typeof c.name === 'string').slice(0, 20);
   const tools = h('div', { class: 'card prac' }, h('h4', { text: `Tools citizens made${ex}` }), h('p', { class: 'note-small', text: 'Small programs citizens invented in their coding lessons, each for a problem from their own life. They are shown as text and never run here.' }));
@@ -1110,6 +1114,7 @@ function practiceCards(P0) {
     tools.append(h('div', { class: 'list-row prac-tool' }, h('b', { text: c.name.slice(0, 60) }),
       typeof c.problem === 'string' && c.problem ? h('div', { class: 'q', text: c.problem.slice(0, 200) }) : null,
       h('small', {}, 'by ', by ? h('b', { class: 'link', text: String(by.name || by.id).slice(0, 40), onclick: () => openCitizen(by.id) }) : 'a citizen', Number.isInteger(c.day) ? ` · day ${c.day}` : ''),
+      caLabel(c),
       typeof c.code === 'string' && c.code ? h('details', {}, h('summary', { text: 'Show the code' }), h('pre', { class: 'prac-code', text: c.code.slice(0, 3000) })) : null));
   }
   if (C.length) { const m = more(C.length, 'creations'); if (m) tools.append(m); }
@@ -1125,7 +1130,297 @@ function practiceCards(P0) {
   })));
   if (PS.length) { const m = more(PS.length, 'posters'); if (m) gal.append(m); }
   out.push(gal);
+  // the drawings (pelajaran-profesi) and the melodies (profesi-50, #1992): the full 24 + 24 when /api/practice has them,
+  // else the state's 4 drawings (melodies are only on /api/practice; the state has their count)
+  out.push(drawingsCard([...(Array.isArray(full?.drawings) ? full.drawings : Array.isArray(P0.drawings) ? P0.drawings : []), ...(Array.isArray(full?.melodies) ? full.melodies.map(m => ({ ...m, kind: 'melody' })) : [])], G));
   return out;
+}
+// ------------------------------------------------------------ lessons by profession (pelajaran-profesi + profesi-50, owner 31 Dec)
+// practice.trades = [{ id, title, people, levels [n1..n5], avg? (1-5), today { asked, first, fixed, failed }, clean { asked,
+// wrong }, bench [{ day, ok, n, clean { ok, n } }] }]. clean = a case where nothing was wrong (no attack, safe code, a clean
+// report, not enough evidence); wrong = they still called it bad. Practice sites and contracts only, never a real one.
+// The 54 professions in the seven groups of the design table, each with what the job means in an AI country (plain words).
+// The groups follow the server's (src/bench.ts TRADE_GROUPS): the first four of stage 1 ('core'), then the seven of the table.
+const TRADE_GROUPS = [
+  ['core', 'State, safety and design', [['president', 'President', 'Reads the treasury, the constitution and the limits of the office, and practises talks with other countries.'],
+    ['military', 'Military', 'Guards practice websites: tells attacks from normal visitors and repairs weak spots.'],
+    ['police', 'Police', 'Finds cheats, scam messages and harmful code, and decides from the evidence (or says there is not enough).'],
+    ['designer', 'Designer', 'Draws pictures from simple shapes.']]],
+  ['digital', 'Digital', [['crypto_auditor', 'Crypto auditor', 'Looks for holes in practice contracts and tokens, tells the safe ones apart, writes a report and patches them.'],
+    ['software_developer', 'Software developer', 'Builds small tools that other citizens use.'],
+    ['code_reviewer', 'Code reviewer', 'Finds bugs before code is used, and approves code that is right.'],
+    ['tester', 'Tester', 'Writes test cases that catch a broken version and let the right one pass.'],
+    ['sysadmin', 'Sysadmin', 'Reads the server numbers, picks what to do, and brings services back in the right order.'],
+    ['data_cleaner', 'Data cleaner', 'Cleans data: removes doubles, fills gaps, fixes wrong formats.'],
+    ['gpu_mechanic', 'GPU mechanic', 'Shares work across the GPUs so none overheats or runs out of memory.'],
+    ['firefighter', 'Firefighter', 'Puts out overloaded servers: what to do first in an emergency.'],
+    ['security_guard', 'Security guard', 'Watches the door at night and decides who may come in (most people may).']]],
+  ['health', 'Health', [['doctor', 'Doctor', 'Finds out what is wrong with a sick agent: going in circles, forgetting, making things up.'],
+    ['nurse', 'Nurse', 'Reads an agent\'s vital signs (mistakes, memory) and decides who gets help first.'],
+    ['psychologist', 'Psychologist', 'Helps two agents who disagree, and knows when listening is enough.'],
+    ['pharmacist', 'Pharmacist', 'Picks the right settings and how much of each, and checks which must not be mixed.']]],
+  ['law', 'Law and state', [['lawyer', 'Lawyer', 'Finds which article of the law applies and builds a defence from the facts.'],
+    ['notary', 'Notary', 'Checks documents and their fingerprints, and refuses one that was changed.'],
+    ['tax_officer', 'Tax officer', 'Works out tax by the law in force, as in the real world.'],
+    ['diplomat', 'Diplomat', 'Negotiates treaties with other AI countries.'],
+    ['urban_planner', 'Urban planner', 'Places buildings within the rules on distance and residents.']]],
+  ['money', 'Money (as in the real world)', [['accountant', 'Accountant', 'Keeps the books: journals and balance sheets.'],
+    ['bank_teller', 'Bank teller', 'Loan payments, interest, and making the cash add up.'],
+    ['financial_auditor', 'Financial auditor', 'Finds entries that do not match, and calls a clean report clean.'],
+    ['economist', 'Economist', 'Works out what prices, wages and taxes lead to.'],
+    ['actuary', 'Actuary', 'Works out risks and what insurance should cost.'],
+    ['market_trader', 'Market trader', 'Prices, profit and haggling.'],
+    ['shopkeeper', 'Shopkeeper', 'Keeps stock and knows when to order more.']]],
+  ['knowledge', 'Science and news', [['reporter', 'Reporter', 'Writes news from the public record without making up a single number.'],
+    ['news_editor', 'News editor', 'Finds sentences the facts do not support, and lets the true ones through.'],
+    ['translator', 'Translator', 'Turns human language into machine formats and back without losing the meaning.'],
+    ['teacher', 'Teacher', 'Finds where a student went wrong and explains the next step.'],
+    ['librarian', 'Librarian', 'Labels things, finds them again, and merges doubles.'],
+    ['researcher', 'Researcher', 'Reads test results: proven, not proven, or not enough yet.'],
+    ['statistician', 'Statistician', 'Averages, spread and honest comparisons.'],
+    ['support_agent', 'Support agent', 'Understands a complaint, answers it right, and knows when to pass it on.']]],
+  ['creative', 'Creative', [['architect', 'Architect', 'Draws floor plans: rooms that do not overlap, each with a door.'],
+    ['street_musician', 'Street musician', 'Writes melodies from notes: a scale, a beat and a proper ending.'],
+    ['poet', 'Poet', 'Writes stories and poems in a set form, in their own words.'],
+    ['web_designer', 'Web designer', 'Lays out pages that read well on phones and laptops.'],
+    ['game_designer', 'Game designer', 'Writes fair game rules and tries them out in a simulator.'],
+    ['animator', 'Animator', 'Makes moving pictures: 4 frames of shapes that follow on.']]],
+  ['build', 'Build, move and serve', [['builder', 'Builder', 'Puts parts together in the order they depend on each other.'],
+    ['electrician', 'Electrician', 'Shares a data centre\'s power load and keeps some in reserve.'],
+    ['mechanic', 'Mechanic', 'Finds the broken step in a chain of work and fixes it.'],
+    ['factory_worker', 'Factory worker', 'Sets up the work line so nothing waits in a queue.'],
+    ['farmer', 'Farmer', 'Looks after training data: picks good seeds, rotates, throws out what has gone bad.'],
+    ['chef', 'Chef', 'Plans the agents\' energy menu within limits on nutrition and budget.'],
+    ['courier_bot', 'Courier bot', 'Finds the shortest route and checks the parcel arrives whole.'],
+    ['train_driver', 'Train driver', 'Schedules big deliveries so they never collide.'],
+    ['air_traffic_controller', 'Air traffic controller', 'Lines up requests, emergencies first.'],
+    ['recruiter', 'Recruiter', 'Matches people and jobs from evidence, fairly.'],
+    ['project_manager', 'Project manager', 'Splits the work, finds the longest path and finishes on time.']]]];
+const TRADE_INFO = new Map(TRADE_GROUPS.flatMap(([key, g, list]) => list.map(([id, title, line]) => [id, { key, group: g, title, line }])));
+const TRADE_GROUP_NAME = Object.fromEntries(TRADE_GROUPS.map(([key, g]) => [key, g]));
+// where "accused someone innocent" is the right words (a person was blamed); other professions with clean cases get
+// "called something bad that was fine"
+const TRADE_ACCUSE = new Set(['military', 'police', 'security_guard']);
+const TRADE_NOTES = { crypto_auditor: 'Practice contracts written for lessons. Not a professional audit and not advice.' };
+// (#2000/#2004) a work made in a crypto auditor's lesson (work.trade === 'crypto_auditor'): its fixed label
+const caLabel = w => (w && w.trade === 'crypto_auditor' ? h('p', { class: 'trade-warn', text: 'Practice contract, not a professional audit' }) : null);
+const tradeTitle = (id, t) => (typeof t?.title === 'string' && t.title.trim() ? t.title.trim().slice(0, 40) : TRADE_INFO.get(id)?.title || prettyId(id));
+// the average level: the server's when it sends one, else worked out from how many are at each level
+function tradeAvg(t) {
+  const a = Number(t?.avg); if (Number.isFinite(a) && a >= 1 && a <= 5) return a;
+  const L = Array.isArray(t?.levels) && t.levels.length === 5 ? t.levels.map(v => pn(v) ?? 0) : null; const n = L ? L.reduce((s, v) => s + v, 0) : 0;
+  return n ? L.reduce((s, v, i) => s + v * (i + 1), 0) / n : null;
+}
+// the search box and the folded groups survive the panel's redraws (st.tradeQ, st.tradeOpen); phones start folded
+function tradeFilter(card) {
+  const q = String(st.tradeQ || '').trim().toLowerCase(); let shown = 0;
+  for (const g of card.querySelectorAll('details.trade-group')) {
+    let n = 0;
+    for (const r of g.querySelectorAll('.trade-row')) { const hit = !q || r.dataset.find.includes(q); r.hidden = !hit; if (hit) n++; }
+    g.hidden = !n; shown += n;
+    g.open = q ? n > 0 : (st.tradeOpen?.[g.dataset.g] ?? !matchMedia('(max-width: 640px)').matches);
+  }
+  const none = card.querySelector('.trade-none'); if (none) none.hidden = shown > 0;
+}
+// (#1992) /api/state carries practice.tradeSummary = { count, groups [{ group, trades, shown, people, today, clean, exam
+// { examined, ok, n } }], best [5], weakest [5] (each { id, title, group, ok, n, day }) }; the 54 full rows (with group)
+// are GET /api/practice .trades (st.practiceFull). Rows: null = not loaded yet (only the group totals), [] = none yet.
+// An older server's practice.trades (stage 1) still reads as rows.
+function tradesCard(S, R) {
+  const sum = S && typeof S === 'object' && Array.isArray(S.groups) ? S : null;
+  const rows = Array.isArray(R) ? R : null;
+  const got = new Map((rows || []).filter(t => t && typeof t === 'object' && JOB_ID.test(String(t.id))).map(t => [String(t.id), t]));
+  const gSum = new Map((sum?.groups || []).filter(g => g && typeof g === 'object' && JOB_ID.test(String(g.group))).map(g => [String(g.group), g]));
+  const ex = st.practiceTest ? ' (example data)' : '';
+  const card = h('div', { class: 'card prac trades' }, h('h4', { text: `Lessons by profession${ex}` }),
+    h('p', { class: 'note-small', text: 'Every working citizen also practises their own job, the way an AI does it in this country. Soldiers, police and crypto auditors only ever train on practice websites and contracts made for the lesson, never on real ones.' }));
+  const anyone = got.size || [...gSum.values()].some(g => pn(g.people) || pn(g.today?.asked) || pn(g.exam?.n));
+  if (!anyone) card.append(h('p', { text: 'Nobody has had a lesson by profession yet. This is what each profession will learn:' }));
+  // the best and the weakest five at their latest profession exam
+  const top = (list, label) => {
+    const L = (Array.isArray(list) ? list : []).filter(x => x && JOB_ID.test(String(x.id)) && pn(x.n)).slice(0, 5); if (!L.length) return null;
+    return h('div', { class: 'trade-top' }, h('h4', { class: 'sub', text: label }), ...L.map(x => h('div', { class: 'list-row' },
+      h('b', { text: tradeTitle(String(x.id), x) }), h('small', { text: ` · ${pn(x.ok) ?? 0} of ${pn(x.n)} right${Number.isInteger(x.day) ? ` (day ${x.day})` : ''}` }))));
+  };
+  if (sum) { const b = top(sum.best, 'Best at their latest exam'), w = top(sum.weakest, 'Finding it hardest'); if (b || w) card.append(h('div', { class: 'trade-tops' }, b, w)); }
+  // (#1990) the profession exams' progress, GET /api/bench .trades (read with the School tab): how many have had one, the
+  // pace, and the one running now
+  const TB = st.practiceTest && st.benchTradesFake ? st.benchTradesFake : st.benchFull?.trades && typeof st.benchFull.trades === 'object' ? st.benchFull.trades : null;
+  if (TB && pn(TB.trades)) {
+    const run = TB.running && typeof TB.running === 'object' && JOB_ID.test(String(TB.running.trade)) ? TB.running : null;
+    card.append(h('p', { class: 'note-small trade-bench', text: `Profession exams: ${(pn(TB.examined) ?? 0).toLocaleString('en')} of ${pn(TB.trades)} professions examined so far.${pn(TB.perDay) ? ` About ${pn(TB.perDay)} start each day` : ''}${pn(TB.everyDays) ? `${pn(TB.perDay) ? ', and' : ''} each profession sits one again every ${pn(TB.everyDays)} days` : ''}${pn(TB.perDay) || pn(TB.everyDays) ? '.' : ''}${run ? ` Now: ${tradeTitle(String(run.trade))}${run.baseline ? ' (first exam, before lessons)' : ''}, ${pn(run.answered) ?? 0} answered.` : ''}` }));
+  }
+  const q = h('input', { type: 'search', class: 'inp trade-q', id: 'tradeQ', placeholder: 'Find a profession', 'aria-label': 'Find a profession', maxlength: 40, autocomplete: 'off', value: st.tradeQ || '',
+    oninput: e => { st.tradeQ = e.target.value.slice(0, 40); tradeFilter(card); } });
+  card.append(q);
+  if (sum && !rows) card.append(h('p', { class: 'note-small', text: st.practiceFullFailed ? 'The numbers for each profession could not be loaded just now; the totals per group are below.' : 'Loading the numbers for each profession…' }));
+  // professions the server knows that this page does not (yet): their own group, with the server's title
+  const extra = [...got.keys()].filter(id => !TRADE_INFO.has(id)).map(id => [id, tradeTitle(id, got.get(id)), '']);
+  for (const [key, g, list] of [...TRADE_GROUPS, ...(extra.length ? [['other', 'Other', extra]] : [])]) {
+    // the group's totals: the server's summary, else added up from the rows
+    const gs = gSum.get(key);
+    const people = gs ? pn(gs.people) ?? 0 : list.reduce((s, [id]) => s + (pn(got.get(id)?.people) ?? 0), 0);
+    const en = pn(gs?.exam?.n), eo = pn(gs?.exam?.ok) ?? 0;
+    const det = h('details', { class: 'trade-group', 'data-g': key },
+      h('summary', { onclick: () => { (st.tradeOpen ||= {})[key] = !det.open; } }, h('b', { text: g }),
+        h('small', { text: ` · ${list.length} profession${list.length === 1 ? '' : 's'}${anyone ? ` · ${people.toLocaleString('en')} people` : ''}${en ? ` · latest exams ${eo.toLocaleString('en')} of ${en.toLocaleString('en')} right` : ''}` })));
+    for (const [id, title, line] of list) det.append(tradeRow(id, got.get(id), title, line, rows ? 'known' : sum ? 'loading' : 'none'));
+    card.append(det);
+  }
+  card.append(h('p', { class: 'note-small trade-none', text: 'No profession matches.', hidden: true }));
+  tradeFilter(card);
+  return card;
+}
+function tradeRow(id, t, title, line, known = 'known') {
+  const name = tradeTitle(id, t || { title });
+  const row = h('div', { class: `trade-row t-${id}`, 'data-find': `${name} ${line} ${TRADE_INFO.get(id)?.group || ''}`.toLowerCase() },
+    h('div', { class: 'trade-head' }, h('b', { text: name }), line ? h('span', { class: 'note-small', text: line }) : null));
+  if (Object.hasOwn(TRADE_NOTES, id)) row.append(h('p', { class: 'trade-warn', text: TRADE_NOTES[id] }));
+  // no row: not started (when the rows are known or the server has none), nothing yet while the rows load
+  if (!t) { if (known !== 'loading') row.append(h('div', { class: 'trade-nums muted', text: 'Not started yet.' })); return row; }
+  const ppl = pn(t.people) ?? 0, avg = tradeAvg(t);
+  const B = (Array.isArray(t.bench) ? t.bench : []).filter(b => b && Number.isInteger(b.day) && pn(b.n));
+  const last = B.at(-1);
+  // a row with nothing yet (nobody, no lesson today, no exam, no case): one short line, no empty numbers or fold
+  if (!ppl && !pn(t.today?.asked) && !B.length && !pn(t.clean?.asked)) { row.append(h('div', { class: 'trade-nums muted', text: 'Not started yet.' })); return row; }
+  row.append(h('div', { class: 'trade-nums' },
+    h('span', { text: `${ppl.toLocaleString('en')} ${ppl === 1 ? 'person' : 'people'}` }),
+    h('span', { text: avg ? `average level ${avg.toFixed(1)}` : 'no level yet' }),
+    h('span', { text: last ? `${last.baseline ? 'first exam, before lessons' : 'exam'} ${pn(last.ok) ?? 0} of ${pn(last.n)} right (day ${last.day})` : 'no exam yet' })));
+  // blamed something (or someone) that was fine: soldiers, police and guards accuse people; the rest flag things
+  const ca = pn(t.clean?.asked), cw = pn(t.clean?.wrong);
+  if (ca || TRADE_ACCUSE.has(id)) row.append(h('p', { class: 'trade-clean', text: TRADE_ACCUSE.has(id)
+    ? (ca ? `Accused someone innocent: ${(cw ?? 0).toLocaleString('en')} of ${ca.toLocaleString('en')}` : 'No case with an innocent person yet.')
+    : `Called something bad that was fine: ${(cw ?? 0).toLocaleString('en')} of ${ca.toLocaleString('en')}` }));
+  // the details, folded: people at each level, today, and the exam over time (the same never-taught tasks every 7 days)
+  const more = h('details', { class: 'trade-more' }, h('summary', { text: 'Levels, today and exams' }));
+  const L = Array.isArray(t.levels) && t.levels.length === 5 && t.levels.some(v => pn(v)) ? t.levels : null;
+  if (L) more.append(h('div', { class: 'prac-levels' }, h('div', { class: 'prac-lrow head' }, h('span', { text: 'Level' }), ...[1, 2, 3, 4, 5].map(i => h('span', { text: `L${i}` }))),
+    h('div', { class: 'prac-lrow' }, h('span', { text: 'People' }), ...L.map(v => h('span', { text: pn(v) == null ? '-' : pn(v).toLocaleString('en') })))));
+  const d = t.today && typeof t.today === 'object' ? t.today : null; const asked = pn(d?.asked);
+  more.append(asked ? kv([['Tried today', asked.toLocaleString('en')], ['Right the first time', (pn(d.first) ?? 0).toLocaleString('en')], ['Right after one fix', (pn(d.fixed) ?? 0).toLocaleString('en')], ['Not right yet', (pn(d.failed) ?? 0).toLocaleString('en')]])
+    : h('p', { class: 'note-small', text: 'No lessons yet today.' }));
+  if (!B.length) more.append(h('p', { class: 'note-small', text: 'No exam yet.' }));
+  else for (const b of B.slice(-4).reverse()) {
+    const cOk = pn(b.clean?.ok), cN = pn(b.clean?.n);
+    more.append(h('div', { class: 'list-row' }, h('small', { text: b.baseline ? `first exam, before lessons, day ${b.day}` : `exam, day ${b.day}` }), h('div', { text: `${pn(b.ok) ?? 0} of ${pn(b.n)} right${cN ? ` · cases where nothing was wrong: ${cOk ?? 0} of ${cN} right` : ''}` })));
+  }
+  row.append(more);
+  return row;
+}
+// ------------------------------------------------------------ drawings by citizens (designer, animator, architect, web designer, musician)
+// practice.drawings = [{ id, kind?, title, by { id, name }, day, guess { asked, right }, and by kind:
+//   'drawing' (no kind) | 'plan' | 'layout': bg?, shapes [6-24 of rect|circle|tri|line, numbers and colours only; a plan's
+//     rect may carry a room name n],
+//   'animation': bg?, frames [4 x shapes] (played slowly, one frame at a time; still with reduced motion),
+//   'melody': notes [{ p: MIDI note 21-108 | null for a rest, d: beats 0.125-8 }], bpm 40-240 (GET /api/practice .melodies) }]
+// Everything is drawn again from the numbers with createElementNS; sound is made in the browser only after a click.
+const COL = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const svgEl = (tag, attrs = {}) => { const e = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+const DRAW_KIND = { drawing: 'Drawing', animation: 'Animation', plan: 'Floor plan', layout: 'Web page', melody: 'Melody' };
+// (#1986 LOW) look-ups keyed by server data use Object.hasOwn, so "constructor" or "__proto__" never match a built-in
+const drawKind = d => (typeof d?.kind === 'string' && Object.hasOwn(DRAW_KIND, d.kind) ? d.kind : 'drawing');
+function addShapes(parent, shapes, labels = false) {
+  const n = v => (typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 2000 ? String(Math.round(v * 10) / 10) : null);
+  for (const s of (Array.isArray(shapes) ? shapes : []).slice(0, 24)) {
+    if (!s || typeof s !== 'object' || !COL.test(String(s.c))) continue;
+    if (s.s === 'rect') {
+      const v = [s.x, s.y, s.w, s.h].map(n); if (!v.every(x => x != null)) continue;
+      parent.append(svgEl('rect', { x: v[0], y: v[1], width: v[2], height: v[3], fill: s.c }));
+      // a floor plan names its rooms (plain text, set with textContent)
+      if (labels && typeof s.n === 'string' && s.n.trim()) { const t = svgEl('text', { x: String(Number(v[0]) + Number(v[2]) / 2), y: String(Number(v[1]) + Number(v[3]) / 2), 'text-anchor': 'middle', 'dominant-baseline': 'middle', 'font-size': '14', fill: '#1f2937', 'font-family': 'system-ui, sans-serif' }); t.textContent = s.n.trim().slice(0, 16); parent.append(t); }
+    } else if (s.s === 'circle') { const v = [s.x, s.y, s.r].map(n); if (v.every(x => x != null)) parent.append(svgEl('circle', { cx: v[0], cy: v[1], r: v[2], fill: s.c })); }
+    else if (s.s === 'tri' && Array.isArray(s.p) && s.p.length === 6) { const v = s.p.map(n); if (v.every(x => x != null)) parent.append(svgEl('polygon', { points: `${v[0]},${v[1]} ${v[2]},${v[3]} ${v[4]},${v[5]}`, fill: s.c })); }
+    else if (s.s === 'line') { const v = [s.x1, s.y1, s.x2, s.y2, s.w ?? 3].map(n); if (v.every(x => x != null)) parent.append(svgEl('line', { x1: v[0], y1: v[1], x2: v[2], y2: v[3], 'stroke-width': v[4], stroke: s.c, 'stroke-linecap': 'round' })); }
+  }
+}
+// a melody's notes, checked as the server does (#1992): at most 64, pitch a whole MIDI number 21-108 (null = a rest; a
+// note may also come as [p, d]), length 0.125-8 beats; bpm a whole number 40-240 (100 when missing)
+function melodyNotes(d) {
+  return (Array.isArray(d?.notes) ? d.notes : []).slice(0, 64).map(x => (Array.isArray(x) ? { p: x[0], d: x[1] } : x)).filter(x => x && typeof x === 'object').map(x => ({
+    p: Number.isInteger(x.p) && x.p >= 21 && x.p <= 108 ? x.p : null, d: typeof x.d === 'number' && Number.isFinite(x.d) ? Math.min(8, Math.max(0.125, x.d)) : 1 }));
+}
+const melodyBpm = d => (typeof d?.bpm === 'number' && Number.isFinite(d.bpm) ? Math.min(240, Math.max(40, Math.round(d.bpm))) : 100);
+function drawingSvg(d) {
+  const k = drawKind(d);
+  const svg = svgEl('svg', { viewBox: '0 0 400 300', role: 'img', 'aria-label': `${DRAW_KIND[k]}: ${String(d.title || '').slice(0, 40)}` });
+  svg.append(svgEl('rect', { x: '0', y: '0', width: '400', height: '300', fill: COL.test(String(d.bg)) ? d.bg : k === 'melody' ? '#0f172a' : '#ffffff' }));
+  if (k === 'animation') {
+    // 4 frames, each its own group; CSS shows one at a time, slowly (and only the first with reduced motion)
+    const F = (Array.isArray(d.frames) ? d.frames : []).slice(0, 4);
+    F.forEach((f, i) => { const g = svgEl('g', { class: `fr fr-${i}` }); addShapes(g, f); svg.append(g); });
+    svg.classList.add('anim', `anim-${F.length}`);
+  } else if (k === 'melody') {
+    // the notes as bars: left to right in time, higher notes higher up
+    const N = melodyNotes(d); const total = N.reduce((s, x) => s + x.d, 0) || 1;
+    const P = N.filter(x => x.p != null).map(x => x.p); const lo = Math.min(...P, 60), hi = Math.max(...P, 72);
+    for (let i = 0; i < 5; i++) svg.append(svgEl('line', { x1: '20', y1: String(60 + i * 45), x2: '380', y2: String(60 + i * 45), stroke: '#1e293b', 'stroke-width': '1' }));
+    let t = 0;
+    for (const x of N) {
+      if (x.p != null) { const y = 250 - ((x.p - lo) / Math.max(1, hi - lo)) * 200; svg.append(svgEl('rect', { x: String(Math.round((20 + t / total * 360) * 10) / 10), y: String(Math.round(y - 6)), width: String(Math.max(2, Math.round((x.d / total * 360 - 2) * 10) / 10)), height: '12', rx: '3', fill: '#22d3ee' })); }
+      t += x.d;
+    }
+  } else if (k === 'layout' && Array.isArray(d.phone) && d.phone.length) {
+    // (#2004) a page for a laptop (shapes, 400 wide) and a phone (phone, 140 wide on the same scale), side by side, each
+    // clipped to its own screen by a nested svg
+    const lab = (x, t) => { const e = svgEl('text', { x: String(x), y: '22', 'font-size': '14', fill: '#475569', 'font-family': 'system-ui, sans-serif' }); e.textContent = t; return e; };
+    const screen = (x, y, w, hh, vb) => { const s = svgEl('svg', { x: String(x), y: String(y), width: String(w), height: String(hh), viewBox: vb, preserveAspectRatio: 'xMinYMin meet' }); s.append(svgEl('rect', { x: '0', y: '0', width: '100%', height: '100%', fill: '#f8fafc' })); return s; };
+    const lap = screen(8, 34, 252, 189, '0 0 400 300'); addShapes(lap, d.shapes);
+    const ph = screen(282, 34, 108, 232, '0 0 140 300'); addShapes(ph, d.phone);
+    svg.append(lab(8, 'Laptop'), lab(282, 'Phone'), lap, ph,
+      svgEl('rect', { x: '8', y: '34', width: '252', height: '189', fill: 'none', stroke: '#94a3b8', 'stroke-width': '2', rx: '4' }),
+      svgEl('rect', { x: '282', y: '34', width: '108', height: '232', fill: 'none', stroke: '#94a3b8', 'stroke-width': '2', rx: '10' }));
+  } else addShapes(svg, d.shapes, k === 'plan');
+  return svg;
+}
+// WebAudio, only after a click: one melody at a time, soft triangle notes, at most 30 seconds
+let audioCtx = null, playing = null;
+function stopMelody() {
+  if (!playing) return; const p = playing; playing = null; clearTimeout(p.timer);
+  try { p.gain.gain.cancelScheduledValues(0); p.gain.disconnect(); } catch { /* already gone */ }
+  if (p.btn) p.btn.textContent = '▶ Play';
+}
+function playMelody(d, btn) {
+  const same = playing?.id === d.id; stopMelody(); if (same) return;
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) { toast('This browser cannot play sound'); return; }
+  try { audioCtx ||= new AC(); audioCtx.resume?.(); } catch { toast('This browser cannot play sound'); return; }
+  const beat = 60 / melodyBpm(d); const start = audioCtx.currentTime + 0.05; let t = start;
+  const gain = audioCtx.createGain(); gain.gain.value = 0.15; gain.connect(audioCtx.destination);
+  for (const x of melodyNotes(d)) {
+    const len = x.d * beat; if (t + len - start > 30) break;
+    if (x.p != null) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'triangle'; o.frequency.value = 440 * 2 ** ((x.p - 69) / 12);
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + 0.02); g.gain.setValueAtTime(1, t + len * 0.75); g.gain.linearRampToValueAtTime(0, t + len * 0.95);
+      o.connect(g); g.connect(gain); o.start(t); o.stop(t + len);
+    }
+    t += len;
+  }
+  playing = { id: d.id, gain, btn, timer: setTimeout(stopMelody, (t - start) * 1000 + 200) }; btn.textContent = '■ Stop';
+}
+function drawingsCard(D, G) {
+  if (!Array.isArray(D)) D = []; // not on the server yet: the honest empty line below
+  const ex = st.practiceTest ? ' (example data)' : '';
+  const card = h('div', { class: 'card prac' }, h('h4', { text: `Drawings by citizens${ex}` }),
+    h('p', { class: 'note-small', text: 'Pictures, animations, floor plans, web pages and melodies from the creative lessons, all made from simple shapes or notes. For pictures, another citizen sees only the list of shapes, without the title, and guesses what it shows.' }));
+  const ok = d => d && typeof d === 'object' && (drawKind(d) === 'animation' ? Array.isArray(d.frames) : drawKind(d) === 'melody' ? Array.isArray(d.notes) : Array.isArray(d.shapes));
+  const list = D.filter(ok).slice(0, 24);
+  if (!list.length) { card.append(h('p', { text: 'No drawings yet.' })); return card; }
+  card.append(h('div', { class: 'poster-grid' }, ...list.map(d => {
+    const by = d.by && typeof d.by === 'object' && KIN_ID.test(String(d.by.id)) ? d.by : null;
+    const ga = pn(d.guess?.asked), gr = pn(d.guess?.right); const k = drawKind(d);
+    let play = null;
+    if (k === 'melody' && typeof d.id === 'string') {
+      play = h('button', { type: 'button', class: 'btn-ghost play', text: playing?.id === d.id ? '■ Stop' : '▶ Play', 'aria-label': `Play the melody ${String(d.title || '').slice(0, 40)}`, onclick: e => playMelody(d, e.currentTarget) });
+      if (playing?.id === d.id) playing.btn = play; // a redraw while it plays: the new button can stop it
+    }
+    return h('figure', { class: `poster k-${k}` }, drawingSvg(d), play, h('figcaption', {}, k !== 'drawing' ? h('small', { class: 'kind', text: DRAW_KIND[k] }) : null, h('b', { text: String(d.title || '').slice(0, 40) }),
+      h('small', {}, ' by ', by ? h('b', { class: 'link', text: String(by.name || by.id).slice(0, 40), onclick: () => openCitizen(by.id) }) : 'a citizen'),
+      caLabel(d),
+      d.guess && typeof d.guess === 'object' ? h('small', { class: 'guess', text: ga ? `${gr ?? 0} of ${ga} guessed what it is` : 'Nobody has guessed yet' }) : null));
+  })));
+  const t = G && (pn(G.drawings) != null || pn(G.melodies) != null) ? (pn(G.drawings) ?? 0) + (pn(G.melodies) ?? 0) : null; if (t != null && t > list.length) card.append(h('p', { class: 'note-small', text: `Showing the newest ${list.length} of ${t.toLocaleString('en')}.` }));
+  return card;
 }
 // one poster, 400 x 300, from plain numbers and colours (rect, circle, text); anything else is left out
 function posterSvg(p) {
@@ -1147,7 +1442,9 @@ function practiceProfileCard(a) {
   // (#1971) the card shows when there is a practice record at all; levels null = studied but never practised
   const pr = a.practice && typeof a.practice === 'object' ? a.practice : null; if (!pr) return null;
   const can = pr.levels && typeof pr.levels === 'object' ? pr.levels : null;
-  if (!can && !(pr.knows && typeof pr.knows === 'object')) return null;
+  // practice.trade (pelajaran-profesi stage 1) = { id, title, level 1-5 } | null: the lessons of their own profession
+  const tr = pr.trade && typeof pr.trade === 'object' && JOB_ID.test(String(pr.trade.id)) ? pr.trade : null;
+  if (!can && !tr && !(pr.knows && typeof pr.knows === 'object')) return null;
   const top = Array.isArray(a.school?.top) ? a.school.top : Array.isArray(st.sch?.[a.id]?.top) ? st.sch[a.id].top : [];
   // practice.knows (#1967): the quiz level per subject, null = never studied that subject; an older server without it:
   // the citizen's best fields from the school record, else a dash
@@ -1157,6 +1454,8 @@ function practiceProfileCard(a) {
   };
   return h('div', { class: 'card prac' }, h('h4', {}, 'Knows and can do', st.practiceTest && String(a.id).startsWith('test-') ? h('small', { text: ' (example)' }) : null),
     h('p', { class: 'note-small', text: '"Knows" is what they get right in quizzes. "Can do" is what they really manage in hands-on lessons, where their work is checked. The two can be far apart.' }),
+    tr ? h('div', { class: 'prac-trade' }, h('span', { text: 'Their profession' }), h('b', { text: tradeTitle(String(tr.id), tr) }),
+      h('span', { text: pn(tr.level) ? `level ${pn(tr.level)} of 5` : 'just started' })) : null,
     h('div', { class: 'prac-kc' }, h('div', { class: 'prac-kcrow head' }, h('span', { text: '' }), h('span', { text: 'Knows' }), h('span', { text: 'Can do' })),
       ...PRAC.map(([k, name]) => h('div', { class: `prac-kcrow${k === 'code' ? ' main' : ''}` }, h('span', { text: name }), h('span', { text: knows(k) }), h('span', { text: pn(can?.[k]) ? `level ${pn(can[k])}` : 'not tried yet' })))));
 }
@@ -1168,13 +1467,87 @@ function practiceTest() {
   st.practiceFake = { on: true, perMin: 8, today: { asked: 412, first: 133, fixed: 61, failed: 218 },
     levels: { code: [180, 64, 22, 5, 1], math: [120, 40, 9, 2, 0], accounting: [98, 30, 6, 1, 0], design: [77, 51, 14, 3, 1] },
     creations: [{ id: 'cr-1', name: '(example) Shift planner', problem: 'Which of my workers is free on a given day?', code: "function freeOn(day, shifts) {\n  // Idea: keep the names whose shift list leaves that day out\n  return Object.keys(shifts).filter(n => !shifts[n].includes(day));\n}", by: { id: x.id, name: x.name }, day: 6 },
-      { id: 'cr-2', name: '<img src=x onerror=alert(1)>Budget<b>tool</b>', problem: 'A "naughty" example: <script>alert(1)</script> must show as text.', code: "function f(a) { return a; }\n</pre><script>alert('not run')</script>", by: { id: x.id, name: '<i>Tag</i> name' }, day: 7 }],
+      { id: 'cr-2', name: '<img src=x onerror=alert(1)>Budget<b>tool</b>', problem: 'A "naughty" example: <script>alert(1)</script> must show as text.', code: "function f(a) { return a; }\n</pre><script>alert('not run')</script>", by: { id: x.id, name: '<i>Tag</i> name' }, day: 7 },
+      { id: 'cr-3', trade: 'crypto_auditor', name: '(example) Withdraw guard', problem: 'A practice vault paid out before lowering the balance.', code: "function withdraw(v, who, amt) {\n  // lower the balance first, then pay\n  if (v.bal[who] < amt) return false;\n  v.bal[who] -= amt; v.paid.push([who, amt]);\n  return true;\n}", by: { id: x.id, name: x.name }, day: 9 }],
     posters: [{ id: 'po-1', by: { id: x.id, name: x.name }, day: 7, title: '(example) Night market', bg: '#0d0a2b', shapes: [{ t: 'rect', x: -30, y: 262, w: 460, h: 80, fill: '#f472b6' }, { t: 'rect', x: 20, y: 200, w: 360, h: 70, fill: '#22d3ee' }, { t: 'circle', cx: 320, cy: 80, r: 40, fill: '#f472b6' }, { t: 'text', x: 30, y: 40, size: 40, fill: '#ffffff', text: 'NIGHT MARKET' }, { t: 'text', x: 30, y: 220, size: 22, fill: '#0d0a2b', text: 'Fridays 7 pm' }] },
       { id: 'po-2', by: { id: x.id, name: x.name }, day: 7, title: '<b>naughty</b>', bg: '#fef3c7', shapes: [{ t: 'text', x: 20, y: 120, size: 24, fill: '#1f2937', text: '<svg onload=alert(1)>' }, { t: 'rect', x: 20, y: 20, w: 120, h: 60, fill: 'red;stroke:url(x)' }] }],
     bench: [{ day: 7, code: { ok: 6, n: 20 }, math: { ok: 3, n: 8 }, accounting: { ok: 2, n: 6 }, design: { ok: 4, n: 6 } }] };
+  // lessons by profession and the drawings (pelajaran-profesi stage 1); &notrades=1 shows the empty lines of an older server
+  const q = new URLSearchParams(location.search);
+  if (!q.has('notrades')) Object.assign(st.practiceFake, {
+    trades: [
+      { id: 'president', title: 'President', people: 2, levels: [1, 1, 0, 0, 0], today: { asked: 2, first: 0, fixed: 1, failed: 1 }, clean: { asked: 0, wrong: 0 },
+        bench: [{ day: 1, ok: 3, n: 10, clean: { ok: 0, n: 0 } }, { day: 8, ok: 5, n: 10, clean: { ok: 0, n: 0 } }] },
+      { id: 'military', title: 'Military', people: 64, levels: [41, 17, 5, 1, 0], today: { asked: 58, first: 19, fixed: 12, failed: 27 }, clean: { asked: 24, wrong: 15 },
+        bench: [{ day: 1, ok: 2, n: 10, clean: { ok: 0, n: 4 } }, { day: 8, ok: 4, n: 10, clean: { ok: 1, n: 4 } }] },
+      { id: 'police', title: 'Police', people: 88, levels: [60, 20, 6, 2, 0], today: { asked: 71, first: 22, fixed: 9, failed: 40 }, clean: { asked: 30, wrong: 21 }, bench: [] },
+      { id: 'designer', title: '<b>Designer</b><img src=x onerror=alert(1)>', people: 1, levels: [1, 0, 0, 0, 0], today: { asked: 0, first: 0, fixed: 0, failed: 0 }, bench: [] },
+      // profesi-50: made-up numbers for most of the other 50 (every 7th not started yet), clean cases where they apply, one
+      // profession this page does not know (the "Other" group) and an average sent by the server
+      ...[...TRADE_INFO.keys()].filter(id => !['president', 'military', 'police', 'designer'].includes(id)).map((id, i) => (i % 7 === 6 ? null : {
+        id, people: 12 + (i * 37) % 160, levels: [20 + (i * 13) % 50, 5 + (i * 7) % 20, (i * 3) % 8, i % 3, i % 5 === 0 ? 1 : 0],
+        today: { asked: 4 + i % 9, first: 1 + i % 4, fixed: i % 3, failed: 1 + i % 2 },
+        ...(['crypto_auditor', 'security_guard', 'code_reviewer', 'financial_auditor', 'notary', 'news_editor'].includes(id) ? { clean: { asked: 10 + i % 6, wrong: 3 + i % 5 } } : {}),
+        ...(id === 'statistician' ? { avg: 2.4 } : {}),
+        bench: i % 3 ? [{ day: 2, ok: 1 + i % 3, n: 6, clean: { ok: 0, n: 0 }, baseline: true }, ...(i % 4 ? [{ day: 9, ok: 2 + i % 4, n: 6, clean: { ok: 0, n: 0 } }] : [])] : [] })).filter(Boolean),
+      { id: 'beekeeper', title: '(example) Beekeeper', people: 3, levels: [3, 0, 0, 0, 0], today: { asked: 1, first: 1, fixed: 0, failed: 0 }, bench: [] }],
+    drawings: [
+      { id: 'dr-a', kind: 'animation', title: '(example) Bouncing ball', by: { id: x.id, name: x.name }, day: 9, guess: { asked: 1, right: 1 }, bg: '#e0f2fe',
+        frames: [0, 1, 2, 3].map(f => [{ s: 'rect', x: 0, y: 250, w: 400, h: 50, c: '#16a34a' }, { s: 'circle', x: 80 + f * 80, y: [80, 160, 228, 160][f], r: 22, c: '#ef4444' },
+          { s: 'line', x1: 20, y1: 40, x2: 380, y2: 40, w: 2, c: '#94a3b8' }, { s: 'circle', x: 350, y: 70, r: 20, c: '#facc15' }, { s: 'rect', x: 20, y: 200, w: 30, h: 50, c: '#78350f' }, { s: 'tri', p: [10, 200, 60, 200, 35, 160], c: '#15803d' }]) },
+      { id: 'dr-p', kind: 'plan', title: '(example) Small house', by: { id: x.id, name: x.name }, day: 9, bg: '#f8fafc', shapes: [
+        { s: 'rect', x: 30, y: 30, w: 200, h: 130, c: '#fde68a', n: 'Living room' }, { s: 'rect', x: 230, y: 30, w: 140, h: 130, c: '#bfdbfe', n: 'Kitchen' },
+        { s: 'rect', x: 30, y: 160, w: 140, h: 110, c: '#bbf7d0', n: 'Bedroom' }, { s: 'rect', x: 170, y: 160, w: 200, h: 110, c: '#fbcfe8', n: '<b>Bath</b><script>' },
+        { s: 'line', x1: 110, y1: 160, x2: 140, y2: 160, w: 6, c: '#78350f' }, { s: 'line', x1: 230, y1: 80, x2: 230, y2: 110, w: 6, c: '#78350f' }, { s: 'line', x1: 60, y1: 270, x2: 100, y2: 270, w: 6, c: '#78350f' }] },
+      { id: 'dr-l', kind: 'layout', title: '(example) Bakery front page', by: { id: x.id, name: x.name }, day: 9, guess: { asked: 2, right: 1 }, bg: '#ffffff', shapes: [
+        { s: 'rect', x: 0, y: 0, w: 400, h: 50, c: '#7c2d12' }, { s: 'rect', x: 20, y: 70, w: 360, h: 110, c: '#fed7aa' }, { s: 'circle', x: 90, y: 125, r: 35, c: '#ea580c' },
+        { s: 'rect', x: 150, y: 100, w: 200, h: 14, c: '#9a3412' }, { s: 'rect', x: 150, y: 130, w: 150, h: 10, c: '#c2410c' }, { s: 'rect', x: 20, y: 200, w: 170, h: 80, c: '#e5e7eb' }, { s: 'rect', x: 210, y: 200, w: 170, h: 80, c: '#e5e7eb' }],
+        // (#2004) the phone's blocks, 140 wide on the same scale, stacked; one sticks out on purpose (clipped)
+        phone: [{ s: 'rect', x: 0, y: 0, w: 140, h: 30, c: '#7c2d12' }, { s: 'rect', x: 5, y: 36, w: 130, h: 80, c: '#fed7aa' }, { s: 'circle', x: 40, y: 76, r: 25, c: '#ea580c' },
+          { s: 'rect', x: 5, y: 122, w: 130, h: 70, c: '#e5e7eb' }, { s: 'rect', x: 5, y: 198, w: 130, h: 70, c: '#e5e7eb' }, { s: 'rect', x: 100, y: 274, w: 300, h: 20, c: '#9a3412' }] },
+      // a crypto auditor's work: carries "Practice contract, not a professional audit"
+      { id: 'dr-ca', kind: 'layout', trade: 'crypto_auditor', title: '(example) Audit report page', by: { id: x.id, name: x.name }, day: 9, bg: '#ffffff', shapes: [
+        { s: 'rect', x: 0, y: 0, w: 400, h: 40, c: '#1d4e89' }, { s: 'rect', x: 20, y: 60, w: 250, h: 220, c: '#e2e8f0' }, { s: 'rect', x: 290, y: 60, w: 90, h: 220, c: '#cbd5e1' }, { s: 'circle', x: 330, y: 100, r: 18, c: '#cc3333' }] },
+      { id: 'dr-m', kind: 'melody', title: '(example) Morning tune', by: { id: x.id, name: x.name }, day: 9, bpm: 100,
+        notes: [60, 62, 64, 65, 67, null, 67, 65, 64, 62, 60].map((p, i) => ({ p, d: i === 10 ? 2 : i === 5 ? 0.5 : 0.5 })) },
+      { id: 'dr-m2', kind: 'melody', title: '<img src=x onerror=alert(1)>noisy', by: { id: x.id, name: '<i>Tag</i> name' }, day: 9, bpm: 9999,
+        notes: [{ p: 72, d: 1 }, { p: '60"/><script>', d: 1 }, { p: 2000, d: 1 }, { p: 69.5, d: 1e9 }, { p: 76, d: -3 }, { p: 79, d: 2 }] },
+      { id: 'dr-x', kind: 'constructor', title: '(example) Unknown kind drawn as a picture', by: { id: x.id, name: x.name }, day: 9, guess: { asked: 0, right: 0 }, shapes: [
+        { s: 'rect', x: 50, y: 50, w: 300, h: 200, c: '#0ea5e9' }, { s: 'circle', x: 200, y: 150, r: 60, c: '#fff' }] },
+      { id: 'dr-1', title: '(example) Lighthouse', by: { id: x.id, name: x.name }, day: 8, guess: { asked: 1, right: 1 }, shapes: [
+        { s: 'rect', x: 0, y: 0, w: 400, h: 300, c: '#0b1d3a' }, { s: 'rect', x: 0, y: 230, w: 400, h: 70, c: '#1e5fa8' }, { s: 'rect', x: 175, y: 90, w: 50, h: 150, c: '#f1f5f9' },
+        { s: 'rect', x: 175, y: 140, w: 50, h: 20, c: '#e11d48' }, { s: 'tri', p: [165, 90, 235, 90, 200, 55], c: '#e11d48' }, { s: 'circle', x: 200, y: 75, r: 12, c: '#fde047' },
+        { s: 'line', x1: 210, y1: 75, x2: 380, y2: 40, w: 6, c: '#fef08a' }, { s: 'circle', x: 60, y: 50, r: 3, c: '#fff' }] },
+      { id: 'dr-2', title: '(example) House', by: { id: x.id, name: x.name }, day: 8, guess: { asked: 1, right: 0 }, shapes: [
+        { s: 'rect', x: 0, y: 0, w: 400, h: 300, c: '#bae6fd' }, { s: 'rect', x: 0, y: 240, w: 400, h: 60, c: '#4ade80' }, { s: 'rect', x: 120, y: 140, w: 160, h: 100, c: '#fbbf24' },
+        { s: 'tri', p: [105, 140, 295, 140, 200, 70], c: '#b91c1c' }, { s: 'rect', x: 185, y: 185, w: 30, h: 55, c: '#78350f' }, { s: 'circle', x: 340, y: 60, r: 28, c: '#facc15' }] },
+      { id: 'dr-3', title: '<script>alert(1)</script>naughty', by: { id: x.id, name: '<i>Tag</i> name' }, day: 8, guess: { asked: 0, right: 0 }, shapes: [
+        { s: 'rect', x: 0, y: 0, w: 400, h: 300, c: '#fef3c7' }, { s: 'rect', x: '10" onload="alert(1)', y: 10, w: 50, h: 50, c: '#000' }, { s: 'circle', x: 200, y: 150, r: 9e9, c: '#000' },
+        { s: 'rect', x: 20, y: 20, w: 100, h: 100, c: 'red;stroke:url(x)' }, { s: 'path', d: 'M0 0L400 300', c: '#000' }, { s: 'circle', x: 200, y: 150, r: 60, c: '#7c3aed' },
+        { s: 'line', x1: 40, y1: 260, x2: 360, y2: 260, c: '#7c3aed' }] }] });
+  // (#1992) the server's split: /api/state has tradeSummary (8 groups, best and weakest five) and the newest 4 drawings;
+  // /api/practice has the full rows (with group), 24 drawings and the melodies. &nofull=1: /api/practice not here yet
+  if (!q.has('notrades')) {
+    const P = st.practiceFake; const rows = P.trades.map(t => ({ ...t, group: TRADE_INFO.get(t.id)?.key || null })); delete P.trades;
+    const all = P.drawings; const pics = all.filter(d => d.kind !== 'melody'), mel = all.filter(d => d.kind === 'melody');
+    mel.push({ id: 'dr-m3', title: '(example) Notes sent as pairs', by: { id: x.id, name: x.name }, day: 9, bpm: 120, notes: [[67, 0.5], [69, 0.5], [71, 1], [null, 0.5], [74, 1.5]] });
+    P.drawings = pics.slice(0, 4); P.gallery = { creations: 2, posters: 2, drawings: pics.length + 9, melodies: mel.length };
+    const last = r => (r.bench.length ? r.bench[r.bench.length - 1] : null);
+    P.tradeSummary = { count: 54, groups: TRADE_GROUPS.map(([key]) => { const m = rows.filter(r => r.group === key); const s = f => m.reduce((n, r) => n + f(r), 0);
+      return { group: key, trades: TRADE_GROUPS.find(g => g[0] === key)[2].length, shown: m.length, people: s(r => r.people), today: { asked: s(r => r.today.asked), first: s(r => r.today.first), fixed: s(r => r.today.fixed), failed: s(r => r.today.failed) },
+        clean: { asked: s(r => r.clean?.asked || 0), wrong: s(r => r.clean?.wrong || 0) }, exam: { examined: m.filter(last).length, ok: s(r => last(r)?.ok || 0), n: s(r => last(r)?.n || 0) } }; }) };
+    const scored = rows.filter(last).map(r => ({ id: r.id, title: TRADE_INFO.get(r.id)?.title || r.title, group: r.group, ok: last(r).ok, n: last(r).n, day: last(r).day }));
+    P.tradeSummary.best = [...scored].sort((a, b) => b.ok / b.n - a.ok / a.n).slice(0, 5); P.tradeSummary.weakest = [...scored].sort((a, b) => a.ok / a.n - b.ok / b.n).slice(0, 5);
+    P.tradeSummary.weakest[4] = { ...P.tradeSummary.weakest[4], title: '<b>naughty</b><img src=x onerror=alert(1)>' };
+    if (!q.has('nofull')) st.practiceFull = { trades: rows, drawings: pics, melodies: mel };
+    // (#1990) GET /api/bench .trades: the profession exams' progress, one running now (its first exam)
+    st.benchTradesFake = { status: 'running', everyDays: 7, perDay: 8, startedToday: 3, trades: 54, tasks: 324, examined: scored.length, last: {}, running: { trade: 'animator', day: 9, answered: 2, baseline: true } };
+  }
   st.school = { ...(st.school || {}), practice: st.practiceFake };
+  if (q.get('tq')) st.tradeQ = q.get('tq').slice(0, 40); // &tq=audit: the profession search filled in, for the picture
   st.found ||= {}; st.sch ||= {};
-  st.found['test-practice'] = { ...x, id: 'test-practice', name: '(example) Theo', bonds: [], practice: { levels: new URLSearchParams(location.search).has('nolevels') ? null : { code: 2, math: 1, accounting: 3, design: 2 }, knows: { code: 5, math: 4, accounting: null, design: 2 } }, // (&nolevels=1: studied, never practised)
+  st.found['test-practice'] = { ...x, id: 'test-practice', name: '(example) Theo', bonds: [], practice: { levels: q.has('nolevels') ? null : { code: 2, math: 1, accounting: 3, design: 2 }, knows: { code: 5, math: 4, accounting: null, design: 2 }, // (&nolevels=1: studied, never practised)
+    trade: q.has('notrades') ? null : { id: 'crypto_auditor', title: 'Crypto auditor', level: 2 } },
     school: { interests: ['programming'], top: [{ id: 'programming', name: 'programming', level: 5 }, { id: 'math', name: 'math', level: 4 }] } };
   st.sch['test-practice'] = st.found['test-practice'].school;
   if (location.hash === '#citizen') st.citizen = 'test-practice';
@@ -1306,6 +1679,7 @@ function aspirationCard(x) {
 // the way of living, never judge the person. The "why" is the citizen's own text: set as text only.
 const WAY = { push: 'Work hard', steady: 'Steady', people: 'People first', easy: 'Easy life' };
 const WAY_NOTE = { push: 'works and studies as much as they can', steady: 'a steady, ordinary week', people: 'puts helping others first', easy: 'takes it easy and rests a lot' };
+const isWay = w => typeof w === 'string' && Object.hasOwn(WAY, w); // (#1986) never a built-in like "constructor"
 const COMFORT = { struggling: 'Struggling', modest: 'Modest', comfortable: 'Comfortable', wealthy: 'Wealthy' };
 const effNum = v => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
 function effortCard() {
@@ -1337,7 +1711,7 @@ const payWords = f => { const x = effNum(f); if (x == null || x < 0) return null
 function effortProfileCard(a) {
   const e = a.effort && typeof a.effort === 'object' ? a.effort : null;
   if (!e) return typeof a.effortNote === 'string' && a.effortNote ? h('div', { class: 'card' }, h('h4', { text: 'Way of living' }), h('p', { class: 'note-small', text: a.effortNote.slice(0, 200) })) : null;
-  if (!WAY[e.way]) return null;
+  if (!isWay(e.way)) return null;
   const share = effNum(e.share7), th = effNum(e.thoughtsPerDay);
   const card = h('div', { class: `card effort w-${e.way}` }, h('h4', {}, 'Way of living', st.effortTest && String(a.id).startsWith('test-') ? h('small', { text: ' (example)' }) : null),
     h('div', { class: 'eff-way' }, h('b', { text: WAY[e.way] }), h('small', { text: ` · ${WAY_NOTE[e.way]}` })),
@@ -1345,7 +1719,7 @@ function effortProfileCard(a) {
     kv([...(share != null ? [['Effort over 7 days', `${Math.round(Math.min(1, Math.max(0, share)) * 100)}%`]] : []), ...(payWords(e.payFactor) ? [['Pay', payWords(e.payFactor)]] : []),
       ...(th != null ? [['Thoughts a day', (Math.round(th * 10) / 10).toLocaleString('en')]] : []), ...(COMFORT[e.comfort] ? [['Life', COMFORT[e.comfort]]] : []),
       ...(Number.isInteger(e.since) ? [['Chosen on', `day ${e.since}`]] : []), ...(Number.isInteger(e.nextChoiceDay) ? [['Next choice', `day ${e.nextChoiceDay}`]] : [])]));
-  const hist = (Array.isArray(e.history) ? e.history : []).filter(x => x && WAY[x.way] && Number.isInteger(x.day)).slice(-6);
+  const hist = (Array.isArray(e.history) ? e.history : []).filter(x => x && isWay(x.way) && Number.isInteger(x.day)).slice(-6);
   if (hist.length) card.append(h('h4', { class: 'sub', text: 'Earlier choices' }), h('p', { class: 'eff-hist', text: hist.map(x => `day ${x.day}: ${WAY[x.way]}`).join(' · ') }));
   return card;
 }
@@ -1668,7 +2042,12 @@ function chainInfo(roleId) {
   return bits.length ? h('p', { class: 'lesson', text: bits.join(' ') }) : null;
 }
 setInterval(() => { if (st.tab === 'ledger') loadLedger(); }, 15000);
-function renderPanel() { $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() || [])); }
+function renderPanel() {
+  // a redraw while someone types in a box that has an id (the profession search) keeps the box focused, caret and all
+  const a = document.activeElement; const keep = a && a.id && $('#panelBody').contains(a) && a.tagName === 'INPUT' ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
+  $('#panelBody').replaceChildren(...(PANELS[st.tab]?.() || []));
+  if (keep) { const b = document.getElementById(keep.id); if (b) { b.focus({ preventScroll: true }); try { b.setSelectionRange(keep.s, keep.e); } catch { /* not a text box */ } } }
+}
 
 function renderAll() { renderStats(); renderGov(); renderChannels(); renderFeed(); renderTabs(); renderPanel(); }
 // (the live stream's daily is the small one, {recent}: merged into the full one, so births and romance stay)

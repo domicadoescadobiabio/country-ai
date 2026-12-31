@@ -8,7 +8,8 @@ const clip = (s, n = 40) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, ''
 // diary: a backer hearing the answer
 // 'join_in' (kreatif K10): spending time with others on something citizens made happen, at the community hall
 const ACT_TEXT = { job_hunt: 'looking for work', voice: 'speaking up', aspiration: 'heard the answer to an aspiration', propose: 'proposing an idea for the city', join_in: 'making something' };
-export const actLabel = act => ACT_TEXT[act] || clip(act, 40);
+// (#1986 LOW) Object.hasOwn: an act named like a built-in ("constructor") is shown as its own text, never a function
+export const actLabel = act => (typeof act === 'string' && Object.hasOwn(ACT_TEXT, act) ? ACT_TEXT[act] : clip(act, 40));
 
 // the job object as the server sent it, checked; null when there is none (an older server)
 export function cleanJob(j) {
