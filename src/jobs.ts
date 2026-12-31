@@ -23,7 +23,7 @@ import { activeEffects } from './policies.ts'; // 'hire' policies (Nation box, t
 import type { Ctx, State, Citizen } from './types.ts';
 
 export type Shift = 'day' | 'night' | 'mixed';
-export type Job = { id: string; title: string; place: string; fields: string[]; shift: Shift; perCity: number; isNew?: boolean; also?: string[] };
+export type Job = { id: string; title: string; place: string; fields: string[]; shift: Shift; perCity: number; isNew?: boolean; also?: string[]; wave?: number };
 const J = (id: string, title: string, place: string, fields: string[], shift: Shift, perCity: number, extra: Partial<Job> = {}): Job => ({ id, title, place, fields, shift, perCity, ...extra });
 
 export const JOBS: Job[] = [
@@ -89,9 +89,31 @@ export const JOBS: Job[] = [
   J('construction_worker', 'Construction worker', 'construction_site', ['engineering'], 'day', 55, { isNew: true }),
   J('farmer', 'Farmer', 'farm', ['agriculture', 'biology'], 'day', 35, { isNew: true }),
   J('lawyer', 'Lawyer', 'law_firm', ['law'], 'day', 20, { isNew: true }),
+  // the 19 jobs of profesi-50 (owner, 31 Dec): every one a trade of its own (src/trades.ts); buildings already on the map
+  J('crypto_auditor', 'Crypto auditor', 'office', ['security', 'programming'], 'day', 6, { wave: 2, isNew: true }),
+  J('software_developer', 'Software developer', 'office', ['programming', 'engineering'], 'day', 20, { wave: 2, isNew: true }),
+  J('psychologist', 'Psychologist', 'hospital', ['psychology', 'medicine'], 'day', 8, { wave: 2, isNew: true }),
+  J('notary', 'Notary', 'law_firm', ['law', 'accounting'], 'day', 5, { wave: 2, isNew: true }),
+  J('tax_officer', 'Tax officer', 'office', ['accounting', 'law'], 'day', 8, { wave: 2, isNew: true }),
+  J('diplomat', 'Diplomat', 'office', ['language', 'civics'], 'day', 3, { wave: 2, isNew: true }),
+  J('urban_planner', 'Urban planner', 'office', ['engineering', 'civics'], 'day', 5, { wave: 2, isNew: true }),
+  J('financial_auditor', 'Financial auditor', 'office', ['accounting', 'economics'], 'day', 6, { wave: 2, isNew: true }),
+  J('economist', 'Economist', 'university', ['economics', 'math'], 'day', 6, { wave: 2, isNew: true }),
+  J('actuary', 'Actuary', 'bank', ['math', 'economics'], 'day', 4, { wave: 2, isNew: true }),
+  J('support_agent', 'Support agent', 'office', ['language', 'psychology'], 'mixed', 20, { wave: 2, isNew: true }),
+  J('architect', 'Architect', 'office', ['engineering', 'art'], 'day', 6, { wave: 2, isNew: true }),
+  J('web_designer', 'Web designer', 'office', ['art', 'programming'], 'day', 10, { wave: 2, isNew: true }),
+  J('game_designer', 'Game designer', 'office', ['art', 'programming'], 'day', 6, { wave: 2, isNew: true }),
+  J('animator', 'Animator', 'office', ['art'], 'day', 6, { wave: 2, isNew: true }),
+  J('electrician', 'Electrician', 'data_center', ['engineering', 'physics'], 'mixed', 10, { wave: 2, isNew: true }),
+  J('air_traffic_controller', 'Air traffic controller', 'data_center', ['logistics', 'math'], 'mixed', 4, { wave: 2, isNew: true }),
+  J('recruiter', 'Recruiter', 'office', ['psychology', 'management'], 'day', 6, { wave: 2, isNew: true }),
+  J('project_manager', 'Project manager', 'office', ['management', 'logistics'], 'day', 8, { wave: 2, isNew: true }),
 ];
 export const JOB_IDS = JOBS.map(j => j.id);
-export const NEW_JOB_IDS = JOBS.filter(j => j.isNew).map(j => j.id);
+// the 20 new jobs of 16 Nov (their buildings: NEW_PLACES); the 19 of profesi-50 are isNew too (the web marks them "new")
+// and carry wave 2
+export const NEW_JOB_IDS = JOBS.filter(j => j.isNew && !j.wave).map(j => j.id);
 const BY_ID = new Map(JOBS.map(j => [j.id, j]));
 export const jobById = (id: string | null | undefined) => (id && BY_ID.get(id)) || null;
 // every id a citizen's job can have (for the server's ?job= whitelist)
@@ -307,11 +329,53 @@ export function fillNewsDesks(ctx: Ctx) {
   }
   return out;
 }
+// (profesi-50, owner 31 Dec) the 19 new jobs are opened ONCE: filled from crowded jobs of a near field, the best
+// suited by talent first, one for each new job in turn; at most 8% of a job in a city, never its last holder; never an
+// official, a student, a news desk, a roster job, an agent with a brain of its own, someone held, or someone whose job
+// a wage or tax policy touches (nobody earns less by the move: pay is the same wage). The choice is fixed by ids and
+// talents (no dice), so a restart before the save picks the very same people; once saved (jobs.opened) it never runs
+// again; one ledger entry jobs_opened (written once) with the number per job. Graduates choose among all jobs.
+const DESK_JOBS = new Set(['reporter', 'news_anchor', 'news_editor']);
+export function openNewJobs(ctx: Ctx) {
+  const { S } = ctx; const st = ((S as any).jobs ||= {});
+  if (st.v !== 1 || st.opened === 1) return null;
+  const touched = new Set<string>(); // jobs a wage or tax policy touches (city or nation)
+  for (const e of [...activeEffects(S, 'wage'), ...activeEffects(S, 'tax_delta')]) { const j = e.params?.job || (String(e.params?.group || '').startsWith('job:') ? String(e.params.group).slice(4) : null); if (j) touched.add(j); }
+  const roster = new Set(Object.values(ROLE_JOB)); const fresh = JOBS.filter(j => j.wave === 2);
+  const byCity = new Map<string, Citizen[]>(); for (const a of S.citizens || []) if (eligibleAdult(a) && a.city) (byCity.get(a.city) || byCity.set(a.city, []).get(a.city)!).push(a);
+  const opened: Record<string, number> = {}; let moved = 0;
+  for (const [city, list] of [...byCity].sort((x, y) => x[0].localeCompare(y[0]))) {
+    const U = unemployedTarget(list.length); const quota = cityQuotas(city, list.length - U);
+    const held = new Map<string, number>(); for (const a of list) { const id = (a as any).job; if (jobById(id)) held.set(id, (held.get(id) || 0) + 1); }
+    const room = new Map<string, number>(); // what each job may give: 8% of its holders in the city, never its last
+    for (const [id, n] of held) if (!DESK_JOBS.has(id) && !roster.has(id) && !touched.has(id) && !jobById(id)?.wave) room.set(id, Math.max(0, Math.min(Math.floor(n * 0.08), n - 1)));
+    // in turns, one citizen for each new job a round, so every new job gets people (not the first ones of the list only)
+    const need = new Map(fresh.map(j => [j.id, Math.max(0, (quota.get(j.id) || 0) - (held.get(j.id) || 0))]));
+    const pool = new Map(fresh.map(j => [j.id, list.filter(a => a.status === 'free' && !(a as any).brain && room.has((a as any).job) && jobById((a as any).job)!.fields.some(f => j.fields.includes(f)))
+      .map(a => ({ a, f: fit(a, j) })).sort((x, y) => y.f - x.f || x.a.id.localeCompare(y.a.id)).map(x => x.a)]));
+    const taken = new Set<string>();
+    for (let progress = true; progress;) {
+      progress = false;
+      for (const j of fresh) {
+        if (!(need.get(j.id)! > 0)) continue;
+        const a = pool.get(j.id)!.find(x => !taken.has(x.id) && (room.get((x as any).job) || 0) > 0); if (!a) continue;
+        const from = (a as any).job; taken.add(a.id); room.set(from, room.get(from)! - 1); held.set(from, held.get(from)! - 1); held.set(j.id, (held.get(j.id) || 0) + 1); need.set(j.id, need.get(j.id)! - 1);
+        setJob(a, j.id, S.day, S); opened[j.id] = (opened[j.id] || 0) + 1; moved++; progress = true;
+      }
+    }
+  }
+  Object.assign(st, { opened: 1, openedDay: S.day });
+  if (!ctx.ledgerHas?.('jobs_opened', { v: 1 })) ctx.record?.('jobs_opened', 'state', { v: 1, day: S.day, moved, opened, rule: 'the 19 new jobs filled once from crowded jobs of a near field, the best suited first; at most 8% of a job in a city; never an official, a student, a news desk, a roster job or a job under a wage or tax policy' });
+  if (moved) ctx.say?.('life', 'state', `${moved} citizens started in the republic's 19 new professions today.`, { kind: 'job' });
+  (ctx as any).flush?.();
+  return { moved, opened };
+}
 // UNEMPLOYED_SHARE stay looking; newcomers without a job get one; a student who took an office has none to keep
 export function jobsTick(ctx: Ctx) {
   const { S } = ctx;
   assignJobs(ctx);
   const st = (S as any).jobs;
+  if (st.opened !== 1) openNewJobs(ctx); // (profesi-50) once
   // bios in line with jobs: once for everyone (v2), then every minute for whoever changed (an office taken or left,
   // a student chosen or gone): only the bios that change are written
   if (st.bioV !== 2) syncAllBios(ctx);

@@ -28,6 +28,8 @@ import { activeEffects } from './policies.ts'; // 'school_focus' policies (Natio
 import { schoolCapOf, teacherChance, effortLesson, refundCourse } from './effort.ts';
 import { practiceOn, practicePerMin, makeTask, gradeTask, taskFormat, codeMode, dueFamily, noteResult, feedbackLines, rightAnswerNote, keepCreation, keepPoster, practiceView, seeded, FIELD_OF, unsafeCode,
   nextSubject as practiceNext, levelOf as practiceLevel, pr as prRec, P as PRS } from './practice.ts'; // (pelajaran-praktik) // (sebab-akibat S2/S5; call time only)
+import { tradeFor, pickTradeTask, noteTrade, tradeLesson, keepDrawing, keepWork, noteGuess, guessTask, leaderPaidOk, leaderSpent, TR as TRS, TRADE_FIELD, TRADE_TITLE } from './trades.ts'; // (pelajaran-profesi; call time only)
+import type { TradeId } from './trades.ts';
 import type { Ctx, State, Citizen } from './types.ts';
 
 export const SUBJECTS = ['office', 'economy', 'law', 'ethics', 'civics', 'adapt'] as const;
@@ -1365,7 +1367,8 @@ function practiceQueue(S: State) {
   s.qDay = S.day; const ids: string[] = [];
   for (const a of S.citizens || []) {
     if (!who(S, a) || isChild(a)) continue;
-    const p = prRec(a); p.cr = Math.min(3, (Number(p.cr) || 0) + practiceCredit(S, a));
+    // (pelajaran-profesi) an official with a trade practises twice a day (about 100 of them; TRADES=off: never)
+    const p = prRec(a); p.cr = Math.min(3, (Number(p.cr) || 0) + practiceCredit(S, a) + (a.office && tradeFor(S, a) ? 1 : 0));
     if (p.cr >= 1) ids.push(a.id);
   }
   // a fixed order of the day, never who is first in the list
@@ -1374,7 +1377,11 @@ function practiceQueue(S: State) {
 }
 function startPractice(ctx: Ctx, a: Citizen, now: number) {
   const { S } = ctx; const p = prRec(a);
-  const subject = practiceNext(a, codeJobsOk()); const level = practiceLevel(a, subject);
+  const trade = tradeFor(S, a); // null without a trade (or before its exam), and always with TRADES=off: the old path
+  let subject = practiceNext(a, codeJobsOk(), trade);
+  // (Security #1799-3) a trade with no family left today (software_developer while the runner does not test code): the old subjects
+  if (subject === 'trade') { const L = startTrade(ctx, a, trade!, now); if (L) return L; subject = practiceNext(a, codeJobsOk(), null); }
+  const level = practiceLevel(a, subject);
   const fam = dueFamily(S, a, subject); const r = seeded(`${a.id}:${S.day}:${p.k}`);
   const task: any = makeTask(r, subject, level, { mode: subject === 'code' ? codeMode(r, level) : undefined, family: fam || undefined, job: String(a.bio || '').split(' in ')[0].toLowerCase() || 'a citizen' });
   const shown = fam && practiceNotes[`${a.id}|${fam}`] ? `\nLast time this kind of task beat you. What works (data, learn from it):\n${practiceNotes[`${a.id}|${fam}`]}\n` : '';
@@ -1389,8 +1396,76 @@ function startPractice(ctx: Ctx, a: Citizen, now: number) {
   const st = PRS(S); st.today.asked++; (st.byKind[`${subject}:${task.mode}`] ||= { asked: 0, first: 0, fixed: 0, failed: 0 }).asked++;
   return L;
 }
+// (pelajaran-profesi) a trade practice: its task from src/trades.ts; the President and the Vice President answer with
+// their own leader brain (one paid practice each a day, under TRADES_LEADER_USD_PER_DAY), everyone else locally
+function startTrade(ctx: Ctx, a: Citizen, trade: TradeId, now: number) {
+  const { S } = ctx; const p = prRec(a); const r = seeded(`${a.id}:${S.day}:${p.k}:trade`);
+  const task: any = pickTradeTask(S, a, r, { codeOk: codeJobsOk() }); if (!task) return null;
+  const shown = practiceNotes[`${a.id}|${task.family}`] ? `\nLast time this kind of task beat you. What works (data, learn from it):\n${practiceNotes[`${a.id}|${task.family}`]}\n` : '';
+  const leader = leaderPaidOk(S, a); if (leader) leaderSpent(S, a);
+  const L = { id: `school:practice:${a.id}:${now}:${Math.floor(Math.random() * 1e6)}`, agent: a.id, kind: 'practice', task, attempt: 1, field: TRADE_FIELD[trade], night: null, day: S.day, at: now, format: 'text', leader,
+    system: `You are ${(a as any).lineage === 'outside' ? 'a citizen' : `${a.name}, a citizen`} of ${NATION}, practising the work of the ${TRADE_TITLE[trade]} (level ${task.level}). Think for yourself, write your steps first, and answer exactly in the format asked.`,
+    user: `${shown}${task.q}` };
+  p.cr = Math.max(0, (Number(p.cr) || 0) - 1);
+  PRS(S).today.asked++;
+  return L;
+}
+function gradeTradePractice(ctx: Ctx, a: Citizen, L: any, text: string, chk: any) {
+  const { S } = ctx; const t = L.task; const g: any = gradeTask(t, text, chk);
+  if (t.mode === 'fix' && g.untested) return; // a runner that does not test code: nothing counted
+  if (L.attempt === 1 && g.accused) TRS(S).by[t.trade].clean.wrong++; // a clean case accused all the same
+  const st = PRS(S);
+  if (g.ok) {
+    const result = L.attempt === 1 ? 'first' : 'fixed';
+    noteTrade(S, a, t, result); st.today[result]++; updateField(a, L.field, result === 'first' ? 1 : 0.5, t.level, Date.now()); effortLesson(S, a, true);
+    delete practiceNotes[`${a.id}|${t.family}`];
+    if (t.mode === 'draw' && g.drawing) { const d = keepDrawing(S, a, t, g.drawing); if (d) guessWait.push({ id: d.id, by: a.id, at: Date.now() }); if (guessWait.length > 24) guessWait.shift(); }
+    if (g.work) keepWork(S, a, t, g.work); // (profesi-50) a plan, a page layout, an animation or a melody to the gallery
+    // a task finally answered right: one sentence of server text into the office's lessons (read in real decisions), one a day
+    const pt: any = (a as any).pr?.t;
+    if (result === 'fixed' && a.office && pt && pt.lessonDay !== S.day) { pt.lessonDay = S.day; a.lessons ||= {}; a.lessons[a.office] = [...new Set([...(a.lessons[a.office] || []), tradeLesson(t)])].slice(-12); }
+    // only a first-try answer of the local brain becomes a training example (a fix prompt names the right answer; a
+    // leader's paid answer is not the citizens' brain), never code reaching for what no practice needs, never the exam
+    const codeOf = [text, ...(Array.isArray(chk?.codes) ? chk.codes : [])].join('\n');
+    // (Security #1799-1) every trade task the runner tested (write as well as fix) is screened
+    if (result !== 'first' || L.leader || t.exam || ((t.check || t.mode === 'fix' || t.mode === 'write') && unsafeCode(codeOf))) return;
+    saveExample(ctx, { question: `${L.system}\n${L.user}`, teacher: text, purpose: `practice:${t.trade}`, domain: `practice_${t.trade}`, verified: 'tests', score: 1, studentEngine: L.engine || '' } as any);
+    return;
+  }
+  if (L.attempt === 1) {
+    const lines = t.mode === 'fix' ? feedbackLines(g.results || chk?.runs?.find((x: any) => x.pass < x.total)?.results || []) : '';
+    const noCode = t.mode === 'fix' && /```js block|function named/.test(g.why || '') ? `\nWrite the Idea line, then the whole function \`${t.fn}\` in a \`\`\`js block, exactly as the form above shows.` : '';
+    const fix = { ...L, id: `${L.id}:fix`, attempt: 2, at: Date.now(), user: `${L.user}\n\nYour answer was checked: ${cleanText(g.why || 'not right', 200)}.${lines ? `\n${lines}` : ''}${noCode}\nWrite your steps again and answer in the same format.` };
+    pending.set(fix.id, fix); return;
+  }
+  noteTrade(S, a, t, 'failed'); st.today.failed++; updateField(a, L.field, 0, t.level, Date.now()); effortLesson(S, a, false);
+  addNote(a, L.field, rightAnswerNote(t).slice(0, 100)); practiceNotes[`${a.id}|${t.family}`] = rightAnswerNote(t);
+}
+// (pelajaran-profesi) another citizen guesses what a drawing shows from its shapes alone (no title, no part names): one
+// drawing at a time, free (the local brain), never in the lessons' places; it never decides whether the drawing passed
+const guessWait: { id: string; by: string; at: number }[] = [];
+let guessOut: { id: string; qid: string; asker: string; answer: string; q: string; at: number } | null = null;
+async function guessTick(ctx: Ctx) {
+  const { S } = ctx; const now = Date.now();
+  if (!guessOut) {
+    const next = guessWait.shift(); if (!next) return;
+    const d = TRS(S).drawings.find((x: any) => x.id === next.id); if (!d) return;
+    const list = S.citizens || []; let asker: Citizen | null = null;
+    for (let i = 0; i < 20 && !asker; i++) { const c = list[Math.floor(Math.random() * list.length)]; if (c && c.id !== next.by && who(S, c) && !isChild(c) && !hasPending(c.id)) asker = c; }
+    if (!asker) return;
+    const g = guessTask(seeded(`guess:${d.id}`), d);
+    guessOut = { id: d.id, qid: `school:guess:${d.id}`, asker: asker.id, answer: g.answer, q: g.q, at: now };
+  }
+  const a = citizen(ctx, guessOut.asker);
+  if (!a || now - guessOut.at > SCHOOL_PENDING_MAX_MS) { guessOut = null; return; }
+  const r: any = await think(ctx, a, guessOut.qid, { system: `You are ${a.name}, a citizen of ${NATION}, looking at a neighbour's drawing.`, user: guessOut.q, kind: 'train', format: 'text', paid: false, distill: false } as any);
+  if (r.pending) return;
+  if (r.text) noteGuess(S, guessOut.id, String(r.text).trim().match(/^\W*([A-D])\b/i)?.[1]?.toUpperCase() === guessOut.answer);
+  guessOut = null;
+}
 // the runner's answer to a practice (or its fix): judged by the server's own rules (src/practice.ts gradeTask)
 function gradePractice(ctx: Ctx, a: Citizen, L: any, text: string, chk: any) {
+  if (L.task?.subject === 'trade') return gradeTradePractice(ctx, a, L, text, chk);
   const { S } = ctx; const t = L.task; const g: any = gradeTask(t, text, chk);
   if (t.subject === 'code' && g.untested) return; // a runner that does not test code: nothing counted, nothing learnt
   let ok = !!g.ok, why = g.why || '';
@@ -1438,7 +1513,9 @@ function practiceTick(ctx: Ctx, now: number, busy: (id: string) => boolean) {
   for (let tries = 0; s.carry >= 1 && sc.carry >= 1 && inFlight < PRACTICE_IN_FLIGHT && s.qi < s.queue.length && tries < 50; tries++) {
     const id = s.queue[s.qi++]; const a = citizen(ctx, id);
     if (!a || !who(S, a) || isChild(a) || busy(id) || hasPending(id) || (Number(prRec(a).cr) || 0) < 1) continue;
-    const L = startPractice(ctx, a, now); pending.set(L.id, L); inFlight++; s.carry -= 1; sc.carry -= PRACTICE_COST;
+    // (Security #1799-3) one citizen's error never stops the others' practice
+    let L: any = null; try { L = startPractice(ctx, a, now); } catch (e: any) { ctx.log?.(`[practice] ${id}: ${String(e?.message || e).slice(0, 120)}`); continue; }
+    pending.set(L.id, L); inFlight++; s.carry -= 1; sc.carry -= PRACTICE_COST;
   }
 }
 // busy(id): true while daily life is waiting on that citizen's own thought (one thing at a time per citizen)
@@ -1461,7 +1538,10 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
       if (!a || a.status !== 'free') { pending.delete(qid); continue; }
       if (L.kind === 'practice') {
         // a practice: the local brain only; a coding one carries its tests for the runner (`check`, src/practice.ts)
-        const r: any = await think(ctx, a, qid, { system: L.system, user: L.user, kind: 'train', format: taskFormat(L.task), paid: false, domain: `practice_${L.task.subject}`, distill: false, ...(L.task.check ? { check: L.task.check } : {}) } as any);
+        // (pelajaran-profesi) the President and the Vice President: their own leader brain (L.leader, under its cap)
+        const r: any = L.leader
+          ? await think(ctx, a, qid, { system: L.system, user: L.user, kind: 'trade', format: taskFormat(L.task), paid: true, effort: 'low', distill: false } as any)
+          : await think(ctx, a, qid, { system: L.system, user: L.user, kind: 'train', format: taskFormat(L.task), paid: false, domain: `practice_${L.task.subject === 'trade' ? L.task.trade : L.task.subject}`, distill: false, ...(L.task.check ? { check: L.task.check } : {}) } as any);
         if (r.pending) continue;
         pending.delete(qid); if (!r.text) continue; // lapsed: nothing counted
         L.engine = r.engine; gradePractice(ctx, a, L, String(r.text), r.check || null);
@@ -1482,6 +1562,7 @@ export async function schoolTick(ctx: Ctx, busy: (id: string) => boolean = () =>
     }
   }
   for (const [id, e] of [...teaching]) if (e.done) { teaching.delete(id); applyTeacher(ctx, e); }
+  if (guessOut || guessWait.length) { try { await guessTick(ctx); } catch { guessOut = null; } } // (pelajaran-profesi) a drawing's guess, outside the lessons
   morningReport(ctx);
   // the teachers' pace (behind the day's OpenRouter minimum or not), and teacher-only lessons while behind: these
   // run whether or not the local brain is online
@@ -1550,6 +1631,7 @@ let summary = { at: 0, n: -1, view: null as any };
 let practiceCache: { at: number; view: any } = { at: 0, view: null };
 export const _practiceTick = (ctx: Ctx, now = Date.now(), busy: (id: string) => boolean = () => false) => practiceTick(ctx, now, busy); // tests
 export const _startPractice = (ctx: Ctx, a: Citizen, now = Date.now()) => startPractice(ctx, a, now); // tests
+export const _guess = () => ({ wait: guessWait.length, out: guessOut ? { ...guessOut } : null }); export const _guessTick = (ctx: Ctx) => guessTick(ctx); // tests
 export const _gradePractice =(ctx: Ctx, a: Citizen, L: any, text: string, chk: any) => gradePractice(ctx, a, L, text, chk); // tests
 export function schoolState(S: State) {
   const s = SC(S);

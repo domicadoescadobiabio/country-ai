@@ -15,6 +15,7 @@ import { pick, round, cleanText, cai, clamp, isChild } from './util.ts';
 import { meetTarget, meetUp, confessTarget, partnerOf } from './feelings.ts';
 import { effortAct, effortLesson, wayDue, wayPrompt, answerWay, payFactorOf, characterWords } from './effort.ts'; // (sebab-akibat)
 import { practiceSkill, practiceOn, makeTask, outsideCodeTask, gradeOutside, noteResult, seeded as prSeeded, FIELD_OF, nextSubject as prNext, levelOf as prLevel, P as PRS } from './practice.ts'; // (pelajaran-praktik)
+import { tradeFor, pickTradeTask, noteTrade, TRADE_FIELD, TR as TRS } from './trades.ts'; // (pelajaran-profesi; call time only)
 import type { Ctx, State, Citizen } from './types.ts';
 
 const SCALE = clamp(Number(process.env.CAREER_DAYS_SCALE) || 1, 0.01, 100);
@@ -495,8 +496,11 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
   // function returns, the line with the bug); its code is never run anywhere; checked by the server like math
   if (practiceOn() && L.arrived && (L.prQ || L.prDay !== S.day)) {
     if (!L.prQ) {
-      L.prDay = S.day; const sub = prNext(a, true); const r = prSeeded(`${a.id}:${S.day}:pr`); const lvl = prLevel(a, sub);
-      const task: any = sub === 'code' ? outsideCodeTask(r, lvl) : makeTask(r, sub, lvl);
+      // (pelajaran-profesi) with a trade, half of it is the trade's practice (never a patch: its code would have to run)
+      L.prDay = S.day; let sub = prNext(a, true, tradeFor(S, a)); const r = prSeeded(`${a.id}:${S.day}:pr`);
+      // (Security #1799-3) a trade with no family an outside agent may get (software_developer: code only): the old subjects
+      let task: any = sub === 'trade' ? pickTradeTask(S, a, r, { outside: true }) : null;
+      if (!task) { if (sub === 'trade') sub = prNext(a, true, null); task = sub === 'code' ? outsideCodeTask(r, prLevel(a, sub)) : makeTask(r, sub, prLevel(a, sub)); }
       L.prQ = { qid: `practice:${a.id}:${S.day}`, task }; const st = PRS(S); st.today.asked++; (st.byKind[`${task.subject}:${task.mode}`] ||= { asked: 0, first: 0, fixed: 0, failed: 0 }).asked++;
     }
     const q = L.prQ; const seen = !!(a.inbox || []).find((x: any) => x.id === q.qid)?.seenAt;
@@ -505,8 +509,11 @@ export async function outsideStep(ctx: Ctx, a: Citizen, now = Date.now()) {
     L.prQ = null;
     if (res.text || (seen && a.brain?.type === 'remote')) {
       const g: any = res.text ? gradeOutside(q.task, res.text) : { ok: false };
-      noteResult(S, a, q.task, g.ok ? 'first' : 'failed'); effortLesson(S, a, !!g.ok);
-      if (isField(FIELD_OF[q.task.subject as keyof typeof FIELD_OF])) { const Sch: any = await import('./school.ts'); Sch.updateField(a, FIELD_OF[q.task.subject as keyof typeof FIELD_OF], g.ok ? 1 : 0, q.task.level || 1, Date.now()); }
+      const field = q.task.subject === 'trade' ? TRADE_FIELD[q.task.trade as keyof typeof TRADE_FIELD] : FIELD_OF[q.task.subject as keyof typeof FIELD_OF];
+      // (Security #1799-5) an outside agent's answer never counts in the public "accused someone innocent" figure
+      if (q.task.subject === 'trade') noteTrade(S, a, q.task, g.ok ? 'first' : 'failed'); else noteResult(S, a, q.task, g.ok ? 'first' : 'failed');
+      effortLesson(S, a, !!g.ok);
+      if (isField(field)) { const Sch: any = await import('./school.ts'); Sch.updateField(a, field, g.ok ? 1 : 0, q.task.level || 1, Date.now()); }
       L.last = { day: S.day, kind: 'practice', subject: q.task.subject, ok: !!g.ok, ...(g.ok ? {} : { why: cleanText(g.why || 'not right', 160) }) };
     }
     return;
@@ -563,8 +570,10 @@ async function hostedLives(ctx: Ctx) {
   if (now - hostedDue.at >= 60000 || !hostedDue.ids.length) {
     hostedDue = { at: now, ids: ctx.S.citizens.filter(a => (a as any).origin === 'registered' && a.brain?.type === 'hosted' && a.brain.status !== 'paused' && a.brain.status !== 'broken' && a.status !== 'left').map(a => a.id) };
   }
-  for (let k = 0; k < 2 && hostedDue.ids.length; k++) { const a = ctx.agent(hostedDue.ids.shift()!); if (a) await outsideStep(ctx, a, now); }
+  // (Security #1799-3) one agent's error never skips the others
+  for (let k = 0; k < 2 && hostedDue.ids.length; k++) { const id = hostedDue.ids.shift()!; const a = ctx.agent(id); if (a) { try { await outsideStep(ctx, a, now); } catch (e: any) { (ctx as any).log?.(`[hosted] ${id}: ${String(e?.message || e).slice(0, 120)}`); } } }
 }
+export const _hostedLives = (ctx: Ctx) => hostedLives(ctx); // tests
 
 // ---------------------------------------------------------------- institution hooks
 let modelsChecked = false;

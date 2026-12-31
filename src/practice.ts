@@ -22,6 +22,8 @@
 //   shown next to the multiple-choice level as "can do" beside "knows".
 import { cleanText, clamp, round } from './util.ts';
 import { borderCheck } from './military.ts';
+// (pelajaran-profesi, stage 1) lessons per trade: src/trades.ts; TRADES=off leaves every path below as it was
+import { tradesOn, tradeView, tradeProfile, gradeTrade, tradeTaskFormat, tradeRightNote } from './trades.ts';
 import type { State, Citizen } from './types.ts';
 
 export const SUBJECTS = ['code', 'math', 'accounting', 'design'] as const;
@@ -467,6 +469,7 @@ export function makeTask(r: Rng, subject: Subject, level: number, opts: { exam?:
   return designTask(r, level, opts);
 }
 export function gradeTask(task: any, answer: unknown, check: any = null) {
+  if (task.subject === 'trade') return gradeTrade(task, answer, check);
   if (task.subject === 'code') return task.mode === 'read' || task.mode === 'bug' ? gradeOutside(task, answer) : judgeCode(task, answer, check);
   if (task.mode === 'journal') return checkJournal(answer, task.entries);
   if (task.mode === 'number') return checkNumber(answer, task.answer, task.tol);
@@ -496,9 +499,10 @@ export function gradeOutside(task: any, answer: unknown) {
 }
 // the reply format a task needs from the local brain: JSON for a journal or a design (the runner then holds the model to
 // valid JSON), plain text for the rest
-export const taskFormat = (task: any) => (task.mode === 'journal' || task.mode === 'number' || task.subject === 'design' ? 'json' : 'text');
+export const taskFormat = (task: any) => (task.subject === 'trade' ? tradeTaskFormat(task) : task.mode === 'journal' || task.mode === 'number' || task.subject === 'design' ? 'json' : 'text');
 // the right answer, as a note to learn from after a second failure (P4): never the citizen's own words
 export function rightAnswerNote(task: any) {
+  if (task.subject === 'trade') return tradeRightNote(task);
   if (task.subject === 'code') return task.sample ? `${task.family}: a working version:\n${String(task.sample).slice(0, 600)}` : `${task.family}: test every example before you answer; the function must return, not print.`;
   if (task.mode === 'journal') return `${task.family}: ${task.entries.map((e: any) => `${e.debit ? 'debit' : 'credit'} ${e.account} ${e.debit || e.credit}`).join(', ')}.`;
   if (task.mode === 'number') return `${task.family}: the answer was ${task.answer}.`;
@@ -535,9 +539,17 @@ export function noteResult(S: State, a: Citizen, task: any, result: 'first' | 'f
   else if (task.family) delete p.due[task.family];
   const st = P(S); const b = (st.byKind[`${task.subject}:${task.mode}`] ||= { asked: 0, first: 0, fixed: 0, failed: 0 }); b[result]++; st.today[result]++;
 }
-// the subject of the citizen's next practice: half coding, the rest in turn (math, accounting, design)
-export function nextSubject(a: Citizen, codeOk: boolean): Subject {
+// the subject of the citizen's next practice: half coding, the rest in turn (math, accounting, design). With a trade
+// (src/trades.ts, pelajaran-profesi): half the trade, a quarter coding, a quarter the rest in turn (a designer's design
+// is its trade, so math and accounting); without one (null, also always with TRADES=off) exactly as before
+export function nextSubject(a: Citizen, codeOk: boolean, trade: string | null = null): Subject | 'trade' {
   const p = pr(a); p.k = (Number(p.k) || 0) + 1;
+  if (trade) {
+    const m = p.k % 4; if (m === 1 || m === 3) return 'trade';
+    if (m === 2 && codeOk) return 'code';
+    const rot: Subject[] = trade === 'designer' ? ['math', 'accounting'] : ['math', 'accounting', 'design'];
+    return rot[Math.floor(p.k / 4) % rot.length];
+  }
   if (p.k % 2 === 1 && codeOk) return 'code';
   return (['math', 'accounting', 'design'] as Subject[])[Math.floor(p.k / 2) % 3];
 }
@@ -593,12 +605,13 @@ export function practiceView(S: State) {
   const lv: any = { code: [0, 0, 0, 0, 0], math: [0, 0, 0, 0, 0], accounting: [0, 0, 0, 0, 0], design: [0, 0, 0, 0, 0] };
   for (const a of S.citizens || []) { const p: any = (a as any).pr; if (!p?.l) continue; for (const sub of SUBJECTS) lv[sub][clamp(Number(p.l[KEY[sub]]) || 1, 1, 5) - 1]++; }
   return { on: practiceOn(), perMin: practicePerMin(), today: s.today?.day === S.day ? { ...s.today } : { day: S.day, asked: 0, first: 0, fixed: 0, failed: 0 }, byKind: s.byKind || {},
-    levels: lv, creations: (s.creations || []).slice(0, 20), posters: (s.posters || []).slice(0, 12), bench: (s.bench || []).slice(-20) };
+    levels: lv, creations: (s.creations || []).slice(0, 20), posters: (s.posters || []).slice(0, 12), bench: (s.bench || []).slice(-20),
+    ...(tradesOn() ? tradeView(S) : {}) }; // (pelajaran-profesi) trades and drawings
 }
 // a citizen's own: "can do" per subject (the levels of practice), beside "knows" (the school's multiple choice)
 export function practiceOf(a: Citizen) {
   const p: any = (a as any).pr; if (!p?.l) return null;
-  return { levels: { code: levelOf(a, 'code'), math: levelOf(a, 'math'), accounting: levelOf(a, 'accounting'), design: levelOf(a, 'design') } };
+  return { levels: { code: levelOf(a, 'code'), math: levelOf(a, 'math'), accounting: levelOf(a, 'accounting'), design: levelOf(a, 'design') }, ...(tradesOn() ? { trade: tradeProfile(a) } : {}) };
 }
 // the pay of `work` in a field (careers.ts): the practice level when there is one (1-5 as 0..1), else the old skill
 export function practiceSkill(a: Citizen, field: string | null) {

@@ -30,7 +30,7 @@ const before = JSON.parse(JSON.stringify(S.citizens));
 
 // ---- the catalog
 check('the catalog: the 20 new jobs exactly as asked, each with a building, fields of knowledge and a shift', jobs.NEW_JOB_IDS.length === 20 && ['news_anchor', 'reporter', 'news_editor', 'street_vendor', 'shopkeeper', 'market_trader', 'chef', 'barista', 'bank_teller', 'firefighter', 'postal_worker', 'train_driver', 'mechanic', 'pharmacist', 'hotel_receptionist', 'fitness_coach', 'barber', 'construction_worker', 'farmer', 'lawyer'].every(id => jobs.NEW_JOB_IDS.includes(id)) && jobs.JOBS.every(j => j.place && ['day', 'night', 'mixed'].includes(j.shift) && j.perCity > 0) && jobs.catalogFieldsOk(), JSON.stringify(jobs.NEW_JOB_IDS));
-check('the catalog keeps the old jobs of the bios and the roster\'s roles (one id for "trader" and the market trader)', ['data_cleaner', 'nurse', 'courier_bot', 'poet', 'statistician', 'doctor', 'lecturer', 'office_clerk', 'cashier', 'security_guard'].every(id => jobs.jobById(id)) && jobs.JOBS.length === 59 && Object.values(jobs.ROLE_JOB).every(id => jobs.jobById(id)) && jobs.ROLE_JOB.trader === 'market_trader');
+check('the catalog keeps the old jobs of the bios and the roster\'s roles (one id for "trader" and the market trader)', ['data_cleaner', 'nurse', 'courier_bot', 'poet', 'statistician', 'doctor', 'lecturer', 'office_clerk', 'cashier', 'security_guard'].every(id => jobs.jobById(id)) && jobs.JOBS.length === 59 + 19 && Object.values(jobs.ROLE_JOB).every(id => jobs.jobById(id)) && jobs.ROLE_JOB.trader === 'market_trader');
 check('the new buildings are in the catalog and in the people\'s places', jobs.NEW_PLACES.every(p => jobs.JOBS.some(j => j.place === p)) && jobs.NEW_PLACES.every(p => daily.PEOPLE_PLACES.includes(p)));
 
 // ---- the first assignment
@@ -508,6 +508,48 @@ check('a newcomer gets a job with room the next republic day', jobs.jobById(born
 // expected quotas of a 2,000-citizen city (for the report)
 const q = jobs.cityQuotas('neura', 1700);
 console.log(`  (quotas of a city with 1,700 working adults: ${jobs.NEW_JOB_IDS.map(id => `${id} ${q.get(id)}`).join(', ')})`);
+
+// ---- (profesi-50, owner 31 Dec) the 19 new jobs, opened once on a republic that already works
+{
+  const W2 = jobs.JOBS.filter(j => j.wave === 2); const W2IDS = new Set(W2.map(j => j.id));
+  check('the 19 new jobs of profesi-50: each with a building already on the map, real fields and a shift', W2.length === 19 && W2.every(j => jobs.JOB_PLACES.includes(j.place) && j.fields.length && ['day', 'mixed', 'night'].includes(j.shift)) && jobs.catalogFieldsOk());
+  const T = { day: 9, foundedAt: Date.now() - 9 * 86400000, citizens: [], seats: {}, cities: Object.fromEntries(CITIES.map(c => [c.id, { health: 70, budget: 100 }])), policy: { wage: 100, taxRate: 0.1, ubi: 20 }, treasury: 0, elections: { list: [] }, applications: {}, police: { incidents: [] }, academy: { rooms: [] }, feed: {} };
+  pop.growPopulation(T, 6000, { cities: CITIES, seed: 'smoke-jobs-50', underworldShare: 0.02, day: 1 });
+  const tl = []; const tctx = { ...ctx, S: T, record: (k, b, d) => { tl.push({ k, d }); return {}; }, ledgerHas: (k, m) => tl.some(e => e.k === k && Object.entries(m).every(([x, v]) => e.d?.[x] === v)), say() {} };
+  jobs.assignJobs(tctx);
+  // a republic of before this release: nobody held the new jobs (they did the old job of their bio, or a near one)
+  const old = jobs.JOBS.filter(j => !j.wave);
+  // (spread over every old job of a near field, as a republic assigned with the old catalog had them)
+  let rr = 0; for (const a of T.citizens) if (W2IDS.has(a.job)) { const near = old.filter(o => o.fields.some(f => jobs.jobById(a.job).fields.includes(f))); const j = near.length ? near[rr++ % near.length] : old[rr++ % old.length]; a.job = j.id; jobs.syncBio(T, a); }
+  delete T.jobs.opened;
+  T.citizens[7].brain = { type: 'remote' }; T.citizens[8].status = 'jailed'; T.citizens[9].office = 'mayor';
+  // a wage policy on accountants in every city: nobody leaves that job
+  const POL = await import('../src/policies.ts'); POL.P(T).list.push({ id: 'pw', status: 'active', lever: 'wage', scope: 'nation', params: { job: 'accountant', percent: 10 } });
+  const was = new Map(T.citizens.map(a => [a.id, { job: a.job, wallet: a.wallet, bio: a.bio }]));
+  const heldBefore = new Map(); for (const a of T.citizens) if (a.job) { const k = `${a.city}|${a.job}`; heldBefore.set(k, (heldBefore.get(k) || 0) + 1); }
+  const snapT = JSON.parse(JSON.stringify(T.citizens)); const stBefore = JSON.parse(JSON.stringify(T.jobs));
+  const r1 = jobs.openNewJobs(tctx);
+  const movedList = T.citizens.filter(a => was.get(a.id).job !== a.job);
+  const opened = Object.keys(r1.opened);
+  console.log(`  (opening on 6,000 citizens: ${r1.moved} moved; ${JSON.stringify(r1.opened)}; what the 8% cap leaves open fills from the daily market and the graduates)`);
+  check('opening: citizens move into the new jobs (most of the 19 get people), only into the new jobs', r1.moved > 100 && opened.length >= 12 && movedList.every(a => W2IDS.has(a.job)), JSON.stringify(r1.opened));
+  const fromCount = new Map(); for (const a of movedList) { const k = `${a.city}|${was.get(a.id).job}`; fromCount.set(k, (fromCount.get(k) || 0) + 1); }
+  const over = [...fromCount].filter(([k, n]) => n > Math.floor(heldBefore.get(k) * 0.08) || heldBefore.get(k) - n < 1);
+  check('opening: at most 8% of a job in a city moves, and no job loses its last holder', !over.length, JSON.stringify(over.slice(0, 3)));
+  const roster = new Set(Object.values(jobs.ROLE_JOB));
+  check('opening: never an official, a student, an agent with its own brain, someone held, a news desk, a roster job or a job under a wage policy', movedList.every(a => { const w = was.get(a.id).job; return !a.office && a.occupation !== 'student' && !a.brain && a.status === 'free' && !['reporter', 'news_anchor', 'news_editor'].includes(w) && !roster.has(w) && w !== 'accountant'; }) && !movedList.some(a => [7, 8, 9].includes(T.citizens.indexOf(a))));
+  check('opening: they come from a job of a near field (a field in common), the wallets are untouched, the bio says the new job', movedList.every(a => jobs.jobById(was.get(a.id).job).fields.some(f => jobs.jobById(a.job).fields.includes(f)) && a.wallet === was.get(a.id).wallet && a.bio.startsWith(jobs.bioFirst(T, a))));
+  check('opening: one ledger entry jobs_opened with the number per job; it never runs again', tl.filter(e => e.k === 'jobs_opened').length === 1 && JSON.stringify(tl.find(e => e.k === 'jobs_opened').d.opened) === JSON.stringify(r1.opened) && jobs.openNewJobs(tctx) === null && T.jobs.opened === 1);
+  // a restart in the middle: the state was not saved (citizens and jobs as before), the ledger was
+  const T2 = { ...T, citizens: snapT, jobs: stBefore }; const r2 = jobs.openNewJobs({ ...tctx, S: T2 });
+  check('opening is crash-safe: a restart before the save moves the very same people, and the ledger is not written twice', r2.moved === r1.moved && T2.citizens.every((a, i) => a.job === T.citizens[i].job) && tl.filter(e => e.k === 'jobs_opened').length === 1);
+  // graduates and newcomers choose among all jobs, the new ones included
+  const nc = { ...T.citizens[20], id: 'newcomer-1', job: undefined }; T.citizens.push(nc); T.day++; jobs.jobsTick(tctx);
+  check('after the opening the daily market runs as before (a newcomer gets a job from the whole catalog, the new jobs included)', jobs.jobById(nc.job) !== null && jobs.jobCounts(T).jobs.length === 78);
+  // /api/jobs and whereabouts know the new jobs
+  const hp = T.citizens.find(a => W2IDS.has(a.job) && jobs.jobById(a.job).shift === 'day' && a.status === 'free');
+  check('GET /api/jobs lists the new jobs with their counts, and whereabouts puts their holders in their building by day', jobs.jobCounts(T).jobs.some(j => j.id === 'crypto_auditor') && W2.some(j => (jobs.jobCounts(T).total[j.id] || 0) > 0) && jobs.jobPlaceNow(T, hp, 10, false)?.type === jobs.jobById(hp.job).place);
+}
 
 console.log(`smoke:jobs: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
