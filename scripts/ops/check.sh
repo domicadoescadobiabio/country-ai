@@ -46,6 +46,7 @@ suite "smoke: citizens' aspirations (Node)" scripts/smoke-aspirations.mjs
 suite "smoke: makers and their ideas (Node)" scripts/smoke-makers.mjs
 suite "smoke: effort and reward (Node)" scripts/smoke-effort.mjs
 suite "smoke: hands-on lessons (Node)" scripts/smoke-practice.mjs
+suite "smoke: lessons by profession (Node)" scripts/smoke-trades.mjs
 
 if (( ${#failed[@]} )); then die "failed: ${failed[*]}"; fi
 ok "all checks passed"

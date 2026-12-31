@@ -142,10 +142,22 @@ benchmark (`db/bench.jsonl`, never a paid API) so you can see whether it improve
 | `PRACTICE` | on | hands-on lessons (coding, math, accounting, graphic design); `off` is the old school |
 | `PRACTICE_PER_MIN` | `8` | at most this many hands-on lessons a minute; lower it when the local brain is busy, `0` stops them |
 | `PRACTICE_COST` | `4` | how many quiz questions one hands-on lesson takes the place of (1–12) |
+| `PRACTICE_IN_FLIGHT` | `4` | hands-on lessons out to the local brain at once, in places of their own next to the quiz lessons' (1–12) |
+| `TRADES` | on | hands-on lessons by profession (54 trades); `off` = no lessons by profession, the hands-on lessons work as before |
+| `TRADES_LEADER_USD_PER_DAY` | `0.5` | dollars a day the President and Vice President may spend on their own leader brain for trade practice, at most one paid practice each a day (0–20; `0` = the local brain) |
+| `TRADE_BENCH_DAYS` | `7` | days between two exams of the same trade (1–60) |
+| `TRADE_BENCH_PER_DAY` | `8` | trade exams started a republic day at most, one trade at a time (1–54) |
+| `TRADE_BENCH_FILE` | `db/trade-bench.jsonl` | optional path to another trade exam file |
 | `PRACTICE_BENCH_DAYS` | `7` | days between two hands-on exams (40 fixed tasks that are never taught) |
 | `PRACTICE_BENCH_PER_MIN` | `2` | exam tasks handed out a minute (at most 2) |
+| `PRACTICE_BENCH_FILE` | `db/practice-bench.jsonl` | optional path to another hands-on exam file |
 | `LOCAL_CHECK_TOKENS` | `1200` | room kept in the local brain's context for an answer that holds code |
 | `LOCAL_REPLY_TOKENS` | `400` | tokens kept free for the local brain's reply when checking a prompt against `LOCAL_CTX` (0–32768; the runner's num_predict) |
+
+The school's whole hands-on view (levels, today's lessons by kind, the gallery of tools and posters citizens made)
+is `GET /api/practice`, which also lists the 54 professions (people, levels and exam results per trade and group);
+`/api/state.school.practice` carries only the newest 4 creations and 4 posters plus the
+gallery's totals (`gallery: { creations, posters }`).
 
 ## The local brain
 
