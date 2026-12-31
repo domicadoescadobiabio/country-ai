@@ -331,6 +331,40 @@ export function beforeOffice(ctx, a) {
   if (!fn) return;
   try { const r = fn(ctx, a); if (r && typeof r.catch === 'function') r.catch(() => {}); } catch { /* silent by design */ }
 }
+// ---------------------------------------------------------------- the people's profession level (owner, 31 Dec)
+// src/trades.ts (the People box) exports tradeLevel(a): the level 1-5 of the citizen's profession practice. Loaded
+// lazily (absent = no change anywhere); one more fact next to skill on the files the Merit Board and the appointing
+// authorities read, and a small lean in fitness for the office's own profession only. It decides nothing alone.
+let TRADES = null; // null: not loaded yet; false: no module
+export async function loadTrades() {
+  if (TRADES === null) { try { const m = await import('./trades.ts'); TRADES = typeof m.tradeLevel === 'function' ? m : false; } catch { TRADES = false; } }
+  return !!TRADES;
+}
+export function setTradesSource(mod) { TRADES = mod || false; } // tests: a stand-in ({ tradeLevel(a) }), or none
+export function resetTrades() { TRADES = null; }
+export const TRADE_OF_OFFICE = { president: 'president', vice_president: 'president', police: 'police', police_chief: 'police', military: 'military', military_chief: 'military' };
+// (Security #1799 / #2011) nothing when the professions are switched off (TRADES=off: trades.ts tradesOn() false) or the
+// citizen has no profession of their own yet (no pr.t.id): no "profession level" in a paid prompt, no fitness from an
+// old record
+export function tradeLevelOf(a) {
+  if (!TRADES || !a) return null;
+  try { if (typeof TRADES.tradesOn === 'function' && !TRADES.tradesOn()) return null; } catch { return null; }
+  if (!a.pr?.t?.id) return null;
+  try { const v = TRADES.tradeLevel(a); const n = v && typeof v === 'object' ? Number(v.level ?? v.l) : Number(v); return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null; } catch { return null; }
+}
+// "profession police level 3/5" (the profession id from the citizen's own record, letters only), or '' when unknown
+export function tradeText(a) {
+  const n = tradeLevelOf(a); if (n == null) return '';
+  const id = String(a?.pr?.t?.id ?? '').replace(/[^a-z_]/g, '').slice(0, 20);
+  return `profession ${id ? `${id} ` : ''}level ${n}/5`;
+}
+// the small lean in fitness: up to +0.05 (as the gifted badge), only for the office's own profession
+export function tradeLean(a, roleId) {
+  const want = TRADE_OF_OFFICE[roleId]; const n = tradeLevelOf(a);
+  if (!want || n == null) return 0;
+  const id = a?.pr?.t?.id; if (id && id !== want) return 0;
+  return Math.round(((n - 1) / 4) * 0.05 * 1000) / 1000;
+}
 export function setExpertiseSource(mod) { EXPERTISE = mod || false; } // tests: a stand-in, or none
 export function resetExpertise() { EXPERTISE = null; } // tests: load the real modules again on the next loadExpertise()
 // an Academy question from a field's bank (src/school.ts BANKS): a calculation (fresh numbers) at about level L,

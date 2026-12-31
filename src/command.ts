@@ -10,7 +10,7 @@
 //   Promotions: every 10 days per force, the Merit Board ranks members with enough time in rank;
 //     quota 1, fixed before it sits. Ranks: Recruit -> Officer -> Senior Officer.
 // Every step: decision log (#decisions) + national ledger.
-import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise, loadPartners, partnerAmong, noteRecusal, beforeOffice } from './roles.mjs';
+import { ROLES, OFFICE_FIELDS, PORTFOLIO_FIELDS, fieldsText, topFieldsText, giftedText, giftedFor, fieldLevelOf, civilPostOf, loadExpertise, loadPartners, partnerAmong, noteRecusal, beforeOffice, loadTrades, tradeText, tradeLean } from './roles.mjs';
 import { think } from './brains.ts';
 import { qualifiedPool } from './academy.ts';
 import { constitutionText, NATION } from './constitution.mjs';
@@ -55,12 +55,14 @@ export function fitness(S: State, a: Citizen, roleId: string) {
   // the talent programme's badge in a field this office works in (law for a judge, security for the forces):
   // the offline rules lean a little towards the gifted; a mind with a model sees the badge and judges it itself
   const gifted = giftedFor(S, a, OFFICE_FIELDS[roleId]) ? 0.05 : 0;
-  return round(exam * 0.35 + skill * 0.25 + review * 0.2 + practice * 0.1 + conduct * 0.1 + gifted, 3);
+  // the people's profession level for this office's own profession (src/trades.ts, when present): at most +0.05
+  return round(exam * 0.35 + skill * 0.25 + review * 0.2 + practice * 0.1 + conduct * 0.1 + gifted + tradeLean(a, roleId), 3);
 }
 function fileOf(S: State, a: Citizen, roleId: string) {
   const q = a.quals?.[roleId];
   const r = a.reviews?.[a.reviews.length - 1];
-  return `${a.id}: ${a.name}, ${RANK_TITLES[ROLES[roleId].force]?.[a.rank] || 'citizen'}, exam ${q ? `${q.score}/${q.total}` : '-'}, skill ${Math.round((a.skill?.[roleId] ?? a.skill?.[ROLES[roleId].force] ?? 0.5) * 100)}, last review ${r ? r.grade : '-'}, record ${(a.record || []).length} entries, fitness ${fitness(S, a, roleId)}${expertise(S, a, roleId)}`;
+  const tr = tradeText(a); // (one more fact next to skill, when the People box's trades.ts is there)
+  return `${a.id}: ${a.name}, ${RANK_TITLES[ROLES[roleId].force]?.[a.rank] || 'citizen'}, exam ${q ? `${q.score}/${q.total}` : '-'}, skill ${Math.round((a.skill?.[roleId] ?? a.skill?.[ROLES[roleId].force] ?? 0.5) * 100)}${tr ? `, ${tr}` : ''}, last review ${r ? r.grade : '-'}, record ${(a.record || []).length} entries, fitness ${fitness(S, a, roleId)}${expertise(S, a, roleId)}`;
 }
 // the fields of knowledge on a file: the office's own fields and the citizen's strongest ones (nothing if unknown)
 function expertise(S: State, a: Citizen, roleId: string) {
@@ -147,10 +149,10 @@ async function presidentAppoints(ctx: Ctx, f: any, proc: any) {
     choice = list[0]; how = 'silence'; reason = `The President stepped aside (recused: partner or close family of the person concerned): under Art. 10 the first name on the Council's list is appointed.`;
   } else if (pres && free(pres)) {
     // the President's own lessons (reflections on report cards), as data; loaded at call time (president.ts imports this module)
-    const { ownLessons } = await import('./president.ts');
+    const { ownLessons, officeLessons } = await import('./president.ts');
     const res = await think(ctx, pres, `appoint:${proc.id}:${proc.rejected ? 2 : 1}`, {
       kind: 'decision', format: 'json', options,
-      system: `You are ${pres.name}, President of ${NATION}.\nConstitution:\n${constitutionText('president')}\nCharter: ${ROLES.president.charter}\n${ownLessons(pres)}`,
+      system: `You are ${pres.name}, President of ${NATION}.\nConstitution:\n${constitutionText('president')}\nCharter: ${ROLES.president.charter}\n${officeLessons(pres, ['president'])}\n${ownLessons(pres)}`,
       user: `Appoint the ${role.title} from the Council's shortlist (in the Council's order):\n${list.map((id, i) => `${i + 1}. ${fileOf(S, ctx.agent(id), f.chief)}`).join('\n')}\n${proc.rejected ? 'You already rejected one list: you must choose.' : 'You may reject the whole list once.'}\nReply with JSON only: {"choice":"<id>${proc.rejected ? '' : ' or reject'}","reason":"<max 30 words>"}`,
     });
     if (res.pending && S.day <= proc.deadline) return;
@@ -294,9 +296,11 @@ async function appointOfficers(ctx: Ctx, f: any) {
       return;
     }
   }
+  // the head's (or the President's) own office lessons, as data (owner, 31 Dec: what they learnt matters here)
+  const { officeLessons } = await import('./president.ts');
   const res = await think(ctx, authority, `officer:${pickProc.id}:${authority.id}`, {
     kind: 'decision', format: 'json', options: list,
-    system: `You are ${authority.name}, ${authority.office === 'president' ? 'President' : ROLES[f.chief].title} of ${NATION}.\nConstitution:\n${constitutionText(authority.office)}\nCharter: ${ROLES[authority.office].charter}`,
+    system: `You are ${authority.name}, ${authority.office === 'president' ? 'President' : ROLES[f.chief].title} of ${NATION}.\nConstitution:\n${constitutionText(authority.office)}\nCharter: ${ROLES[authority.office].charter}\n${officeLessons(authority, [authority.office === 'president' ? 'president' : f.chief])}`,
     user: `Appoint one new ${ROLES[f.force].title} officer from the Merit Board's top three (Art. 10):\n${list.map((id, i) => `${i + 1}. ${fileOf(S, ctx.agent(id), f.force)}`).join('\n')}\nReply with JSON only: {"choice":"<id>","reason":"<max 30 words>"}`,
   });
   if (res.pending && S.day <= pickProc.deadline) return;
@@ -618,7 +622,7 @@ export const institution = {
     await loadPartners();
     for (const f of FORCES) { await headChain(ctx, f); await appointOfficers(ctx, f); }
     postOfficials(ctx.S);
-    await loadExpertise(); fillDuty(ctx);
+    await loadExpertise(); await loadTrades(); fillDuty(ctx);
   },
   day(ctx) { for (const f of FORCES) promotions(ctx, f); },
   publicState: S => {

@@ -4,7 +4,8 @@
 //   answers slowly raise the trait they test; wrong answers become written lessons.
 // - Performance review every REVIEW_EVERY days: activity, clean constitutional checks, and an
 //   office-specific measure, graded A-D and published.
-// - Accountability: two failed drills in a row, or grade D with low skill, means recall:
+// - Accountability: two failed drills in a row with under half the answers right over the last six drills, or grade D
+//   with low skill, means recall:
 //   the seat goes vacant and the Academy trains a replacement.
 import { ROLES, ruleQuestions } from './roles.mjs';
 import { answer, buildItem, vacate, LETTERS, ROOMS } from './academy.ts';
@@ -15,6 +16,20 @@ import type { Ctx, State, Citizen } from './types.ts';
 const DRILL_EVERY = 2;
 const REVIEW_EVERY = 4;
 const DRILL_PASS = 2; // of 3
+// (owner, 31 Dec) the case studies are hard now (cases.mjs: near misses; target pass 65-85%), so one bad drill, or two,
+// is ordinary bad luck. Failing in-service training (Art. 15) is now two failed drills in a row WITH fewer than
+// RECALL_AVG of the answers right over the last RECALL_WINDOW drills: sustained, not a streak of chance. Measured in
+// scripts/smoke-institutions.mjs drillSimChecks (30 days, 100 officials and 4 weak ones).
+export const RECALL_WINDOW = 6, RECALL_AVG = 0.45;
+// (Security #1799) only the drills of the office held now count: drills from an earlier office (a soldier who became
+// Commander, a Minister who became Vice President) never make up the window
+export function failsTraining(a: Citizen) {
+  if ((a.drillFails || 0) < 2 || !a.office) return false;
+  const recent = (a.drills || []).filter((d: any) => d && d.roleId === a.office).slice(-RECALL_WINDOW);
+  if (recent.length < RECALL_WINDOW) return false;
+  const right = recent.reduce((n, d) => n + (d.score || 0), 0), asked = recent.reduce((n, d) => n + (d.total || 0), 0);
+  return asked > 0 && right / asked < RECALL_AVG;
+}
 
 const T = S => (S.training ||= { current: null, drills: 0, passed: 0, recalls: 0, reviews: 0 });
 const officials = S => S.citizens.filter(a => a.office && a.status === 'free');
@@ -66,7 +81,7 @@ function finish(ctx: Ctx, cur: any) {
   a.drills = [...(a.drills || []), { day: S.day, roleId: role.id, score, total, passed, skillBefore: before, skill: after, items: cur.answers }].slice(-10);
   T(S).drills++; if (passed) T(S).passed++;
   ctx.say('academy', a.id, `Drill result: ${score}/${total} ${passed ? 'passed' : 'FAILED'}. Skill ${Math.round(before * 100)} -> ${Math.round(after * 100)}.${missed.length ? ` New lessons: ${missed.join(' ')}` : ''}`, { kind: passed ? 'pass' : 'fail', roleId: role.id, drill: true });
-  if (a.drillFails >= 2) recall(ctx, a, `failed in-service training twice in a row (skill ${Math.round(after * 100)})`);
+  if (failsTraining(a)) recall(ctx, a, `failed in-service training twice in a row, under ${Math.round(RECALL_AVG * 100)}% right over the last ${RECALL_WINDOW} drills (skill ${Math.round(after * 100)})`);
 }
 
 function recall(ctx: Ctx, a: Citizen, why: string) {

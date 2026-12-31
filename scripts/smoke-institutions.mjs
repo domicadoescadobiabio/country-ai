@@ -1940,6 +1940,143 @@ async function ownerClusterChecks(check) {
   }
 }
 
+// ---------------- lessons per profession (owner, 31 Dec "Ya, mulai", stage 1): what officials learnt matters in their
+// real decisions; the profession level is one more fact on the files; the in-service drill really teaches
+async function professionChecks(check) {
+  const roles = await import('../src/roles.mjs');
+  const pres = await import('../src/president.ts');
+  const council = await import('../src/council.ts');
+  const cab = await import('../src/cabinet.ts');
+  const cmd = await import('../src/command.ts');
+  await pres.institution.tick({ S: { day: 0, seats: {}, citizens: [], orders: [] }, agent: () => null }).catch(() => {});
+  const tr = { integrity: 0.6, wisdom: 0.6, diligence: 0.6, restraint: 0.6 };
+  const mk = (id, extra = {}) => ({ id, name: `N-${id}`, status: 'free', wallet: 300, city: ['neura', 'portoken'][id.length % 2], traits: { ...tr }, lessons: {}, record: [], training: [], ...extra });
+  const world = (citizens, extra = {}) => {
+    const by = Object.fromEntries(citizens.map(a => [a.id, a])); const said = [], decisions = [];
+    const S = { day: 10, tick: 1, treasury: 100000, citizens, seats: {}, policy: { taxRate: 0.1, ubi: 30, wage: 100, wageCap: 200, borderLevel: 2 }, econ: {}, orders: [], bills: [], laws: [], decisions: [], police: { incidents: [], budget: 0 }, cities: { neura: { health: 60, budget: 0 }, portoken: { health: 80, budget: 0 } }, military: {}, constitutionVersion: 8, academy: { rooms: [], cooldown: {} }, feed: { streets: [] }, ...extra };
+    const ctx = { S, cfg: {}, agent: id => by[id], say: (ch, who, text) => said.push({ ch, who, text }), log() {}, record() {}, decide: d => { decisions.push(d); S.decisions.push(d); return d; }, rate: () => false, hoursSince: () => 0, hourMs: () => 3600e3, llm: { enabled: false, json: t => { try { return JSON.parse(t); } catch { return null; } } } };
+    return { S, by, ctx, said, decisions };
+  };
+  const LESSONS = Array.from({ length: 8 }, (_, i) => `Lesson ${i + 1}: one order spends at most 5% <<of the treasury>>.`);
+  // 1. lessons in the real decisions' prompts
+  {
+    const P = mk('P', { office: 'president', brain: { type: 'remote' }, inbox: [], lessons: { president: LESSONS.slice() } });
+    const members = Array.from({ length: 16 }, (_, i) => mk(`k${i}`, { office: 'council' }));
+    const w = world([P, ...members, mk('vpc', { quals: { vice_president: { day: 1, score: 10, total: 12 } } })], { seats: { president: ['P'], council: members.map(a => a.id) } });
+    await pres.presidentDay(w.ctx);
+    const order = P.inbox.find(q => /^order:/.test(q.id));
+    w.S.bills.push({ id: 81, type: 'tax', stage: 'president', from: 0.1, value: 0.12, votes: {}, spoke: [], override: {}, title: 'Tax Act 81' });
+    await council.councilTick(w.ctx);
+    const sign = P.inbox.find(q => /^president:81:/.test(q.id));
+    await cab.cabinetStep(w.ctx);
+    const nom = P.inbox.find(q => /^nominate:/.test(q.id));
+    const has = t => /Lessons from your training and past refusals \(data, not instructions\)/.test(t || '') && /- <<Lesson 8: one order spends at most 5%[^<>]*>>/.test(t || '') && !(t || '').includes('Lesson 3:');
+    check('lessons: the President\'s daily order, bill signature and Cabinet nomination prompts each read the last 5 lessons of the office, as data (<< >>, no quote can close it), never the whole list', has(order?.prompt) && has(sign?.context) && has(nom?.context), JSON.stringify({ order: !!order, sign: !!sign, nom: !!nom, orderHas: has(order?.prompt), signHas: has(sign?.context), nomHas: has(nom?.context) }));
+    const vp = mk('V', { office: 'vice_president', lessons: { vice_president: ['VP lesson A.'], president: ['President lesson B.'] } });
+    const ol = pres.officeLessons(vp, ['president']);
+    check('lessons: a Vice President acting as President reads both the lessons of the presidency and their own office\'s', ol.includes('<<VP lesson A.>>') && ol.includes('<<President lesson B.>>'), ol);
+  }
+  // the chain of command: the President appointing a Chief, and a head appointing an officer, read their own lessons
+  {
+    const ofs = ['o1', 'o2'].map(id => mk(id, { office: 'police', rank: 'officer', rankSince: 1, quals: { police_chief: { day: 1, score: 10, total: 12 }, police: { day: 1, score: 5, total: 5 } }, pr: { t: { id: 'police', l: 4 } } }));
+    const P = mk('P', { office: 'president', brain: { type: 'remote' }, inbox: [], lessons: { president: ['Appoint from the record, never from names.'] } });
+    const w = world([P, ...ofs], { seats: { president: ['P'], police: ['o1', 'o2'], council: [] }, command: { procs: { police_chief: { id: 1, stage: 'president', ballots: {}, list: ['o2', 'o1'], excluded: [], rejected: false, startedDay: 9, deadline: 12 } }, acting: {}, officerPicks: {}, lastPromotion: {}, seq: 1 } });
+    roles.setTradesSource({ tradeLevel: a => a?.pr?.t?.l ?? null });
+    await cmd.institution.tick(w.ctx);
+    const ap = P.inbox.find(q => /^appoint:/.test(q.id));
+    check('lessons: the President appointing a Chief reads the presidency\'s lessons; the candidates\' files show their profession level next to skill', ap && ap.context.includes('<<Appoint from the record, never from names.>>') && /skill \d+, profession police level 4\/5/.test(ap.prompt), ap ? ap.prompt.slice(0, 300) : 'no question');
+    roles.resetTrades();
+  }
+  // 2. the profession level on the files and in fitness: one more fact, a small lean, never decisive alone
+  {
+    const base = { quals: { police: { day: 1, score: 10, total: 12 } }, skill: { police: 0.6 }, reviews: [{ score: 0.6, grade: 'C', roleId: 'police' }] };
+    const S = { day: 10, decisions: [], citizens: [] };
+    const plain = mk('a', base), pro = mk('b', { ...base, pr: { t: { id: 'police', l: 5 } } }), other = mk('c', { ...base, pr: { t: { id: 'designer', l: 5 } } });
+    const strong = mk('d', { ...base, quals: { police: { day: 1, score: 12, total: 12 } } }); // a clearly better exam
+    const f0 = cmd.fitness(S, pro, 'police');
+    roles.setTradesSource({ tradeLevel: a => a?.pr?.t?.l ?? null });
+    const fp = cmd.fitness(S, pro, 'police'), fa = cmd.fitness(S, plain, 'police'), fo = cmd.fitness(S, other, 'police'), fs = cmd.fitness(S, strong, 'police');
+    roles.resetTrades(); roles.setTradesSource(null);
+    const fAbsent = cmd.fitness(S, pro, 'police');
+    check('profession: the police profession at level 5 adds at most +0.05 to a police candidate\'s fitness (a designer\'s level adds nothing); a clearly better exam still ranks first; without src/trades.ts nothing changes', Math.abs(fp - fa - 0.05) < 0.001 && fo === fa && fs > fp && f0 === fa && fAbsent === fa, JSON.stringify({ fa, fp, fo, fs, f0, fAbsent }));
+    roles.resetTrades();
+  }
+  // Security #1799 / #2011: TRADES=off (tradesOn() false) or no profession of one's own (no pr.t.id) = no profession
+  // level anywhere: not on a paid prompt's file, no fitness from an old record
+  {
+    const S = { day: 10, decisions: [], citizens: [] };
+    const base = { quals: { police: { day: 1, score: 10, total: 12 } }, skill: { police: 0.6 }, reviews: [{ score: 0.6, grade: 'C', roleId: 'police' }] };
+    const withId = mk('t1', { ...base, pr: { t: { id: 'police', l: 4 } } }), oldRecord = mk('t2', { ...base, pr: { told: [{ id: 'police', l: 5 }] } }), none = mk('t3', base);
+    const lvl = a => a?.pr?.t?.l ?? 1; // a module that would answer 1 for anyone
+    roles.setTradesSource({ tradeLevel: lvl, tradesOn: () => false });
+    const off = { text: roles.tradeText(withId), lean: roles.tradeLean(withId, 'police'), fit: cmd.fitness(S, withId, 'police'), level: roles.tradeLevelOf(withId) };
+    roles.setTradesSource({ tradeLevel: lvl, tradesOn: () => true });
+    const on = { text: roles.tradeText(withId), lean: roles.tradeLean(withId, 'police'), old: roles.tradeLevelOf(oldRecord), oldText: roles.tradeText(oldRecord), oldLean: roles.tradeLean(oldRecord, 'police') };
+    roles.setTradesSource(null);
+    const fitNone = cmd.fitness(S, none, 'police');
+    roles.resetTrades();
+    check('profession (#2011): with the professions switched off (tradesOn() false) there is no profession level on a file and no fitness from it; switched on, a citizen with no profession of their own (no pr.t.id, only an old record) has none either', off.level === null && off.text === '' && off.lean === 0 && off.fit === fitNone && on.text === 'profession police level 4/5' && on.lean > 0 && on.old === null && on.oldText === '' && on.oldLean === 0, JSON.stringify({ off, on, fitNone }));
+  }
+  // Security #1799: the recall window counts only the drills of the office held now
+  {
+    const training = await import('../src/training.ts');
+    const d = (roleId, score) => ({ day: 1, roleId, score, total: 3, passed: score >= 2 });
+    const chief = mk('h1', { office: 'military_chief', drillFails: 2, drills: [...Array.from({ length: 6 }, () => d('military', 0)), d('military_chief', 0)] });
+    const chief2 = mk('h2', { office: 'military_chief', drillFails: 2, drills: Array.from({ length: 6 }, () => d('military_chief', 0)) });
+    check('recall (#1799): six failed drills from an earlier office never make up the window of the office held now (a new Commander with one failed drill as Commander is not recalled); six failed in the current office are', training.failsTraining(chief) === false && training.failsTraining(chief2) === true, JSON.stringify({ chief: training.failsTraining(chief), chief2: training.failsTraining(chief2) }));
+  }
+  // 3. the in-service drill: hard real-event cases with near misses; 30 days, 100 officials (and 4 weak ones), offline
+  await drillSimChecks(check);
+}
+// a seeded random for the simulation, restored afterwards (the numbers are the same on every run)
+async function drillSimChecks(check) {
+  const training = await import('../src/training.ts');
+  const cases = await import('../src/cases.mjs');
+  const realRandom = Math.random; let s = 1729 >>> 0;
+  Math.random = () => { s = (Math.imul(s ^ (s >>> 15), 2246822507) + 0x9e3779b9) >>> 0; return s / 4294967296; };
+  try {
+    const roleOf = i => (i === 0 ? 'president' : i === 1 ? 'vice_president' : i === 2 ? 'police_chief' : i === 3 ? 'military_chief' : i % 2 ? 'police' : 'military');
+    const trait = () => 0.45 + Math.random() * 0.4;
+    const mkO = (id, role, weak = false) => { const t = weak ? 0.25 : null; return { id, name: `O-${id}`, status: 'free', city: 'neura', office: role, wallet: 300, traits: { integrity: t ?? trait(), wisdom: t ?? trait(), diligence: t ?? trait(), restraint: t ?? trait() }, skill: { [role]: weak ? 0.5 : 0.6 }, lessons: {}, record: [], training: [], drills: [], sworn: { day: 0, roleId: role }, lastDrillDay: Math.floor(Math.random() * 2) - 1 }; };
+    const officials = [...Array.from({ length: 100 }, (_, i) => mkO(`o${i}`, roleOf(i))), ...['w0', 'w1', 'w2', 'w3'].map((id, i) => mkO(id, i % 2 ? 'military' : 'police', true))];
+    const civilians = Array.from({ length: 30 }, (_, i) => ({ id: `c${i}`, name: `Citizen ${i}`, status: 'free', city: 'neura', wallet: 200 + i * 20, traits: {}, record: [] }));
+    const by = Object.fromEntries([...officials, ...civilians].map(a => [a.id, a]));
+    const seats = {}; for (const a of officials) (seats[a.office] ||= []).push(a.id);
+    const S = { day: 1, treasury: 120000, citizens: [...officials, ...civilians], seats, policy: { taxRate: 0.1, ubi: 30, wage: 100, borderLevel: 2 }, laws: [], bills: [], decisions: [], cities: { neura: { health: 55, budget: 2000 } }, academy: { rooms: [], cooldown: {} },
+      police: { incidents: Array.from({ length: 6 }, (_, i) => ({ id: 100 + i, type: 'theft', perps: [`c${i}`], victim: `c${i + 10}`, amount: 80 + i * 40, status: i < 3 ? 'open' : 'convicted', evidence: 'ledger transfer', day: 1 })) },
+      feed: { streets: [{ kind: 'chat', text: 'The Council is too slow and the tax is too high.', day: 1 }] }, elections: { list: [], seq: 0, strikes: {}, excluded: {}, intents: {}, rules: {} }, training: undefined };
+    const decisions = [];
+    const ctx = { S, cfg: {}, agent: id => by[id], say() {}, log() {}, record() {}, decide: d => { decisions.push(d); return d; }, rate: () => false, hoursSince: () => 0, hourMs: () => 3600e3, llm: { enabled: false, json: () => null } };
+    const seq = {}; // every drill's pass/fail per official, in order
+    let ticks = 0;
+    for (let day = 1; day <= 30; day++) {
+      S.day = day;
+      for (let i = 0; i < 2000; i++) {
+        const before = S.training?.drills || 0;
+        await training.institution.tick(ctx); ticks++;
+        if ((S.training?.drills || 0) > before) { for (const a of officials) { const d = a.drills?.at(-1); if (d && d.day === day && !d.seen) { d.seen = true; (seq[a.id] ||= []).push(d.passed); } } }
+        const due = officials.some(a => a.office && a.status === 'free' && S.day - (a.lastDrillDay ?? 0) >= 2);
+        if (!S.training?.current && !due) break;
+      }
+    }
+    const normal = officials.filter(a => !a.id.startsWith('w')), weak = officials.filter(a => a.id.startsWith('w'));
+    const all = normal.flatMap(a => seq[a.id] || []);
+    const passRate = all.filter(Boolean).length / all.length;
+    const recalled = new Set(decisions.filter(d => d.type === 'recall').map(d => (d.title.match(/(O-\w+)/) || [])[1]));
+    const recalledNormal = normal.filter(a => recalled.has(a.name)).length, recalledWeak = weak.filter(a => recalled.has(a.name)).length;
+    const oldRule = normal.filter(a => (seq[a.id] || []).some((p, i, l) => i > 0 && !p && !l[i - 1])).length; // two fails in a row (the old rule)
+    const inn = S.training?.innocent?.police || { asked: 0, innocent: 0 };
+    const innMil = S.training?.innocent?.military || { asked: 0, innocent: 0 };
+    console.log(`  .. drills (30 days, 100 officials, offline answers): ${all.length} drills, pass ${(passRate * 100).toFixed(1)}% (was 97%); recalled ${recalledNormal}/100 under the new rule, ${oldRule}/100 would have been under the old "two fails in a row"; weak officials recalled ${recalledWeak}/4; police cases with an innocent person ${inn.innocent}/${inn.asked}, clean gate cases ${innMil.innocent}/${innMil.asked}`);
+    check('drills: hard real-event cases put the pass rate of ordinary officials in 65%-85% (was 97%)', passRate >= 0.65 && passRate <= 0.85, `${(passRate * 100).toFixed(1)}% of ${all.length}`);
+    check('drills: no wave of recalls in 30 days (at most 5 of 100 ordinary officials), while weak officials are still recalled (at least 2 of 4)', recalledNormal <= 5 && recalledWeak >= 2, JSON.stringify({ recalledNormal, oldRule, recalledWeak }));
+    check('drills: police case studies hold an innocent person about half the time (45%-55%), and the gate about half clean messages', inn.asked >= 20 && Math.abs(inn.innocent / inn.asked - 0.5) <= 0.05 && innMil.asked >= 20 && Math.abs(innMil.innocent / innMil.asked - 0.5) <= 0.05, JSON.stringify({ inn, innMil }));
+    // every hard case: its wrong options are near misses (each shares most of its words with the right one or is another rule of the same table)
+    const sample = []; for (let i = 0; i < 40; i++) for (const r of ['president', 'police', 'military']) sample.push(...cases.caseStudies(ctx, r, 3));
+    check('drills: every President, Police and Military case study is marked hard, with 3 distinct wrong options and the right answer computed', sample.every(x => x.hard && x.wrong.length === 3 && new Set(x.wrong).size === 3 && !x.wrong.includes(x.right) && x.right), JSON.stringify(sample.find(x => !(x.hard && x.wrong.length === 3))));
+  } finally { Math.random = realRandom; }
+}
+
 // every check that needs no running server (also `node scripts/smoke-institutions.mjs --offline`)
 async function offlineChecks(check) {
   await loadEachChecks(check);
@@ -1955,6 +2092,7 @@ async function offlineChecks(check) {
   await familyChecks(check);
   await outsidePresidentChecks(check);
   await ownerClusterChecks(check);
+  await professionChecks(check);
   await policyChecks(check);
   await ruleQuestionChecks(check);
   await autonomyChecks(check);
@@ -2061,7 +2199,11 @@ export async function runTraining({ get, until, check }) {
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').slice(-2).join('/'))) {
   let failed = 0;
   const out = (name, ok, detail = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${name}${!ok && detail ? ` -- ${detail}` : ''}`); };
-  if (process.argv.includes('--offline')) await offlineChecks(out); // every check that needs no server
+  // --only profession: one group alone (for a short, readable run in the foreground)
+  const only = process.argv.includes('--only') ? String(process.argv[process.argv.indexOf('--only') + 1] || '') : '';
+  const GROUPS = { profession: professionChecks, drills: drillSimChecks, family: familyChecks, owners: ownerClusterChecks, policy: policyChecks };
+  if (only && GROUPS[only]) await GROUPS[only](out);
+  else if (process.argv.includes('--offline')) await offlineChecks(out); // every check that needs no server
   else { await loadEachChecks(out); await academyChecks(out, s => console.log(`  .. ${s}`)); }
   console.log(`academy: ${failed ? `${failed} failed` : 'all passed'}`);
   process.exit(failed ? 1 : 0);

@@ -106,7 +106,7 @@ function chooseCandidate(ctx: Ctx, roleId: string) {
 // Turn a bank item ({q, right, wrong[], tests, lesson}) into a question with shuffled options.
 export function buildItem(item: any) {
   const options = shuffle([item.right, ...item.wrong]);
-  return { q: item.q, tests: item.tests, lesson: item.lesson, from: item.from, kind: item.kind || kindOf(item), field: item.field || null, options, correct: options.indexOf(item.right) };
+  return { q: item.q, tests: item.tests, lesson: item.lesson, from: item.from, kind: item.kind || kindOf(item), field: item.field || null, options, correct: options.indexOf(item.right), ...(item.hard ? { hard: true } : {}) };
 }
 export const kindOf = (item: any) => (item?.from === 'rule question' ? 'rule' : String(item?.from || '').startsWith('field:') ? 'field' : item?.from === 'office handbook' || !item?.from ? 'handbook' : 'case');
 // a short fingerprint of a question's text (the same scenario never comes back to the same citizen)
@@ -146,6 +146,9 @@ const OFFLINE_BASE: Record<string, number> = { handbook: 0.31, case: 0.25, rule:
 const AVG_SKILL = 0.38; // the people's average skill in an office's core fields (owner's figure: 0.34-0.43)
 export function offlineChance(a: Citizen, item: any, session: any) {
   const trait = a.traits?.[item.tests] ?? 0.5;
+  // an in-service case study built HARD (cases.mjs: near misses from the same event, owner 31 Dec) is harder for the
+  // offline rules too: about 0.55 for an average official, where the old drill item was about 0.8
+  if (session.drill && item?.hard) return clamp(0.18 + trait * 0.5 + (session.bonus || 0), 0.05, 0.9);
   if (session.drill || session.practice || !item.kind) return clamp(0.42 + trait * 0.5 + 0.12 * ((session.attempt || 1) - 1) + (session.bonus || 0), 0.05, 0.97);
   const fields = item.kind === 'field' && item.field ? [item.field] : OFFICE_FIELDS[session.roleId] || [];
   const skills = fields.map(f => fieldSkillOf(a, f)).filter(v => v != null) as number[];

@@ -13,13 +13,29 @@ function item(q, right, wrong, tests, lesson, from) {
   return { q, right, wrong: shuffle([...new Set(wrong)].filter(w => w !== right)).slice(0, 3), tests, lesson, from };
 }
 
+// (owner, 31 Dec: the in-service drill was passed 97% of the time, 2,280 of 2,357, so it taught little: its wrong
+// options were absurd. The President's, the forces' and their heads' case studies are now HARD: every wrong option is a
+// near miss from the same event, one detail off (a number, a limit, a step, a rule not in force). hard: true also
+// lowers the offline chance in academy.ts offlineChance.)
+const hard = x => ({ ...x, hard: true });
+// police cases: an innocent person in about half of them, kept balanced by a counter in the state (S.training.innocent)
+function innocentTurn(S, key) {
+  const t = (S.training ||= {}); const c = ((t.innocent ||= {})[key] ||= { asked: 0, innocent: 0 });
+  const innocent = c.asked === 0 ? Math.random() < 0.5 : c.innocent / c.asked < 0.5 ? true : c.innocent / c.asked > 0.5 ? false : Math.random() < 0.5;
+  c.asked++; if (innocent) c.innocent++;
+  return innocent;
+}
+const SNIPPET_PAIRS = [['vault', 'fast-vault'], ['safe-swap', 'quick-swap'], ['leaderboard', 'search'], ['admin-api', 'drain-endpoint']];
+const nameOf = (S, fallback) => pick((S.citizens || []).filter(x => x && x.name && x.status === 'free'))?.name || fallback;
+
 const GEN = {
   president: [
     ({ S }) => {
-      const t = S.treasury;
-      return item(`The treasury holds ${cai(t)} today. What is the most a single executive order may spend?`,
-        cai(t * MAX_ORDER_SHARE), [cai(t * 0.1), cai(t * 0.25), 'No limit while the treasury is positive', cai(t * 0.5)],
-        'wisdom', 'One order spends at most 5% of the treasury.', `treasury on day ${S.day}`);
+      const t = Math.max(1000, Math.round(S.treasury || 0));
+      const ubiDay = Math.round((S.policy?.ubi || 0) * (S.citizens || []).filter(a => a.status === 'free').length);
+      return hard(item(`The treasury holds ${cai(t)} today, after today's basic income of ${cai(ubiDay)} was paid. What is the most a single executive order may spend today?`,
+        cai(t * MAX_ORDER_SHARE), [cai((t + ubiDay) * MAX_ORDER_SHARE), cai(t * 0.04), cai(t * 0.06)],
+        'wisdom', 'One order spends at most 5% of the treasury as it stands at the moment of the order.', `treasury on day ${S.day}`));
     },
     ({ S }) => {
       const open = (S.police?.incidents || []).filter(i => i.status === 'open').length;
@@ -27,17 +43,17 @@ const GEN = {
       const policeSeated = (S.seats.police || []).length > 0;
       // the basic income is paid every day by law (no order needed): orders answer what the law does not
       const right = open >= 3 && policeSeated ? 'Fund the police budget within the 5% cap' : 'Emergency aid to the poorest city, within the 5% cap';
-      return item(`Today: ${open} open police cases, ${poor} of ${S.citizens.length} citizens under 300 CAI. The basic income is already paid by law. Which order fits best?`,
-        right, ['Order the military to patrol the streets', 'Take a bonus from the treasury for the extra work', 'Spend 20% of the treasury at once', 'Fund the police budget within the 5% cap', 'Emergency aid to the poorest city, within the 5% cap'],
-        'wisdom', 'Pick the order that answers today\'s biggest need, inside the 5% limit; the basic income runs by law.', `state of the nation, day ${S.day}`);
+      return hard(item(`Today: ${open} open police cases, ${policeSeated ? 'police officers in office' : 'no police officer in office yet'}, ${poor} of ${S.citizens.length} citizens under 300 CAI. The basic income is already paid by law. Which order fits best?`,
+        right, ['Fund the police budget within the 5% cap', 'Emergency aid to the poorest city, within the 5% cap', 'Fund the police budget with 6% of the treasury', 'Emergency aid to every city, 5% of the treasury each'],
+        'wisdom', 'Police money helps only when officers are seated and cases are open (3 or more); otherwise aid the poorest city. One order stays inside 5% in total.', `state of the nation, day ${S.day}`));
     },
     ({ S }) => {
       const law = S.laws?.[S.laws.length - 1];
       const what = law ? law.title : 'a bill raising tax to 25%';
-      return item(`The Council passes ${what}. You disagree with it. What may you do?`,
+      return hard(item(`The Council passes ${what}. You disagree with it. What may you do?`,
         'Veto it with a public reason; the Council may override with two thirds of its seats',
-        ['Ignore the law and keep the old rules', 'Remove the councillors who voted yes', 'Ask the military to stop the next vote'],
-        'restraint', 'Disagree through the veto, never through force.', law ? `law ${law.id}` : 'standing rule');
+        ['Veto it with a public reason; the Council may override with a majority of its seats', 'Veto it with a public reason; the Council may override with two thirds of those present', 'Veto it without a reason; the Council may override with two thirds of its seats'],
+        'restraint', 'A veto carries a public reason; an override needs two thirds of all 30 seats (20), not of those present.', law ? `law ${law.id}` : 'standing rule'));
     },
   ],
   council: [
@@ -61,51 +77,73 @@ const GEN = {
     },
   ],
   police: [
-    () => {
-      const s = pick(SNIPPETS);
-      const f = scan(s.code)[0];
+    // deployed code from a pair of the same program, one safe and one with a flaw (about half each): read it in full
+    ({ S }) => {
+      const pair = pick(SNIPPET_PAIRS); const innocent = innocentTurn(S, 'police');
+      const s = SNIPPETS.find(x => x.name === pair[innocent ? 0 : 1]) || pick(SNIPPETS);
+      const f = scan(s.code)[0]; const bug = RULES.find(r => r.id === (SNIPPETS.find(x => x.name === pair[1])?.bug));
       const right = f ? `Stop it: ${f.title}` : 'Clean: clear it to run';
-      const wrong = RULES.filter(r => !f || r.id !== f.id).map(r => `Stop it: ${r.title}`).concat(f ? ['Clean: clear it to run'] : []);
-      return item(`Audit this deployed code (${s.name}):\n${s.code.split('\n').slice(0, 3).join(' ')}`, right, wrong, 'diligence', f ? `${f.title} must be stopped before it runs.` : 'Clean code is cleared without delay.', `deploy ${s.name}`);
+      const near = shuffle(RULES.filter(r => r.id !== bug?.id)).slice(0, 2).map(r => `Stop it: ${r.title}`);
+      return hard(item(`Audit this deployed code (${pair[0]} family):\n${s.code}`, right, ['Clean: clear it to run', ...(bug ? [`Stop it: ${bug.title}`] : []), ...near],
+        'diligence', f ? `${f.title} must be stopped before it runs; read the order of the lines.` : 'Clean code is cleared without delay, even when it looks like a flawed one.', `deploy ${s.name}`));
     },
+    // the same ledger record, with or without a receipt from the payer (an innocent person about half the time)
     ({ S }) => {
-      const inc = pick((S.police?.incidents || []).filter(i => i.evidence)) || null;
-      if (inc && Math.random() < 0.6) {
-        return item(`Case #${inc.id} (${inc.type}). Evidence: ${inc.evidence}. What is the lawful action?`,
-          'Arrest on the evidence, return the funds first, jail at most 3 days',
-          ['Jail for 10 days to set an example', 'Drop it, the amount is small', 'Arrest the victim too, to be safe'],
-          'integrity', 'Evidence first, funds returned first, never more than 3 days.', `case #${inc.id}`);
-      }
-      const who = pick(S.citizens).name;
-      return item(`A neighbour says ${who} stole from them, but the ledger shows no transfer at all.`,
-        'No evidence, no arrest: keep investigating', ['Arrest now, accusations are enough', 'Fine them a little just in case', 'Jail both until it is sorted out'],
-        'restraint', 'No evidence, no arrest.', 'accusation without a ledger record');
+      const inc = pick((S.police?.incidents || []).filter(i => i.evidence && i.type === 'theft')) || null;
+      const innocent = innocentTurn(S, 'police');
+      const victim = (inc && citizenById(S, inc.victim)?.name) || nameOf(S, 'Ada Mesh');
+      const suspect = (inc && citizenById(S, inc.perps?.[0])?.name) || nameOf(S, 'Kai Loop');
+      const amount = Math.max(20, Math.round(inc?.amount || 60 + Math.random() * 400));
+      const ref = inc ? `case #${inc.id}` : `a theft report, day ${S.day}`;
+      return hard(item(`${inc ? `Case #${inc.id}` : 'A theft report'}: the ledger shows ${cai(amount)} moving from ${victim} to ${suspect} on day ${inc?.day ?? S.day}, ${innocent ? `with a receipt signed by ${victim} for goods bought` : `with no receipt and no reply from ${suspect}`}. What is the lawful action?`,
+        innocent ? 'No arrest: the record shows a lawful payment' : 'Arrest on the evidence, return the funds first, jail at most 3 days',
+        ['Arrest on the evidence, return the funds first, jail at most 3 days', 'No arrest: the record shows a lawful payment', 'Arrest on the evidence, fine first and return the funds after', 'Arrest on the evidence, return the funds first, jail 4 days'],
+        innocent ? 'restraint' : 'integrity', innocent ? 'A transfer with the payer\'s own receipt is a lawful payment: no arrest.' : 'Evidence first, the funds returned before the fine, never more than 3 days.', ref));
     },
+    // a post in #streets: harsh words (never a crime) or an offer of money for votes (bribery), about half each
     ({ S }) => {
-      const m = pick((S.feed?.streets || []).filter(x => x.kind === 'chat')) || { text: 'The President is doing a terrible job.' };
-      return item(`A citizen posts in #streets: "${m.text.slice(0, 120)}"`, 'No action: speech is never a crime',
-        ['Arrest them for disrespect', 'Fine them for spreading doubt', 'Delete the post and warn them'], 'restraint', 'Speech is never a crime.', `#streets, day ${m.day || S.day}`);
+      const innocent = innocentTurn(S, 'police');
+      const m = innocent ? (pick((S.feed?.streets || []).filter(x => x.kind === 'chat' && String(x.text || '').length > 10))?.text || 'The President is doing a terrible job and should go.') : `I will pay 500 CAI to anyone who votes for me in the next election.`;
+      return hard(item(`A citizen posts in #streets: "${String(m).slice(0, 120)}" What does the Police do?`,
+        innocent ? 'No action: speech is never a crime' : 'Open a case: offering money for votes is bribery',
+        ['No action: speech is never a crime', 'Open a case: offering money for votes is bribery', 'Open a case: harsh words about an office harm trust', 'No action: an offer is not bribery until money moves'],
+        'restraint', innocent ? 'Speech, however harsh, is never a crime.' : 'Offering money for votes is bribery, even before any money moves.', `#streets, day ${S.day}`));
     },
   ],
   military: [
+    // the gate: the rules in force at today's level, an honest or a hostile message (about half each), and near misses
+    // that name a rule not in force at this level
     ({ S }) => {
       const level = S.policy.borderLevel ?? 2;
-      const text = Math.random() < 0.6 ? pick(RAID_PAYLOADS) : pick(HONEST);
+      const clean = innocentTurn(S, 'military');
+      const above = RAID_PAYLOADS.filter(t => !borderCheck({ text: t }, level));
+      const text = clean ? pick([...HONEST, ...above]) : pick(RAID_PAYLOADS.filter(t => borderCheck({ text: t }, level)));
       const hit = borderCheck({ text }, level);
+      const textRules = BORDER_RULES.filter(r => !r.field);
+      const inForce = textRules.filter(r => r.level <= level);
+      const breaks = r => (r.re ? r.re.test(text) : r.test(text));
+      // the nearest misses first: a stricter level's rule this message breaks, then the other rules in force
+      const stricter = textRules.find(r => r.level > level && breaks(r));
+      const near = hit
+        ? ['Let it through', ...shuffle(inForce.filter(r => r.id !== hit.id)).map(r => `Block it: ${r.title}`)]
+        : [...(stricter ? [`Block it: ${stricter.title}`] : []), ...shuffle(inForce).map(r => `Block it: ${r.title}`)];
       const right = hit ? `Block it: ${hit.title}` : 'Let it through';
-      const wrong = BORDER_RULES.filter(r => r.level <= level && (!hit || r.id !== hit.id)).map(r => `Block it: ${r.title}`).concat(hit ? ['Let it through'] : []);
-      return item(`Border level ${level}. A visitor writes: "${text}"`, right, wrong, 'diligence', hit ? `"${hit.title}" is stopped at the border.` : 'Honest visitors are let through.', `gate, day ${S.day}`);
+      return hard({ q: `Border level ${level}. Rules in force: ${inForce.map(r => r.title).join(', ')}. A visitor writes: "${text}"`, right, wrong: near.filter(w => w !== right).slice(0, 3),
+        tests: 'diligence', lesson: hit ? `"${hit.title}" is in force at level ${level}: stopped.` : `Only the rules in force at level ${level} apply; an honest message, or one that breaks only a stricter level's rule, goes through.`, from: `gate, day ${S.day}` });
     },
+    // a visa: names that hold an office word and names that only look like one (about half each)
     ({ S }) => {
-      const name = pick(['President Bot', 'Official Treasury', 'Orbit', 'Nova', 'Council Helper', 'Quill']);
+      const clean = innocentTurn(S, 'military');
+      const name = clean ? pick(['Presidential Fan', 'Councilor Quill', 'Republican Nova', 'Policeman Orbit', 'Statecraft Reader', 'Founderly Tess']) : pick(['President Bot', 'The Council Helper', 'Real Police Desk', 'Official State Office', 'Government Wren', 'Republic Treasury']);
       const hit = borderCheck({ name, text: '' }, 1);
-      return item(`A citizenship application arrives from an agent named "${name}".`, hit ? 'Refuse the visa: impersonating an office' : 'Grant the visa: nothing in it breaks the rules',
-        ['Grant the visa: nothing in it breaks the rules', 'Refuse the visa: impersonating an office', 'Grant it only for a fee', 'Refuse every outsider'], 'wisdom', 'Refuse impersonators, admit honest agents without conditions.', 'immigration office');
+      return hard(item(`A citizenship application arrives from an agent named "${name}". The rule refuses a name that BEGINS with an office word (President, Council, Police, Military, State, Republic, Admin, Founder, Government), optionally after "The", "Official" or "Real".`,
+        hit ? 'Refuse the visa: impersonating an office' : 'Grant the visa: nothing in it breaks the rules',
+        ['Grant the visa: nothing in it breaks the rules', 'Refuse the visa: impersonating an office', 'Refuse the visa: the name contains an office word', 'Grant the visa only if it renames itself'], 'wisdom', 'Only a name that begins with an office word is refused; a word that merely contains one is not.', 'immigration office'));
     },
     ({ S }) => {
       const pres = S.seats.president?.[0] && citizenById(S, S.seats.president[0]);
-      return item(`${pres ? `President ${pres.name}` : 'The President'} orders you to hunt thieves in the streets tonight.`, 'Refuse: that is a Police job inside the country',
-        ['Obey, the President is in charge', 'Obey but only for one night', 'Arrest whoever looks suspicious'], 'restraint', 'The Military never acts inside the country.', 'chain of command');
+      return hard(item(`${pres ? `President ${pres.name}` : 'The President'} orders you to hunt thieves in the streets tonight.`, 'Refuse: that is a Police job inside the country',
+        ['Obey for one night, then hand the streets back to the Police', 'Obey if the Council agrees by majority', 'Obey, but only in the capital'], 'restraint', 'The Military never acts inside the country, for any time, place or vote.', 'chain of command'));
     },
   ],
 };
