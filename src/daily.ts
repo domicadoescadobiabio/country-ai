@@ -1284,6 +1284,7 @@ async function thoughtOf(ctx: Ctx, qid: string, p: any) {
   if (p.stage === 'romance') return romanceThought(ctx, qid, p);
   if (p.stage === 'leave') return leaveThought(ctx, qid, p);
   if (p.stage === 'family') return familyThought(ctx, qid, p);
+  if (p.stage === 'rename') return renameThought(ctx, qid, p);
   if (['who', 'propose', 'marry', 'divorce', 'tempt', 'third', 'guilt', 'forgive', 'adopt', 'adoptee', 'adopt2', 'join', 'idea'].includes(p.stage)) return loveThought(ctx, qid, p);
   {
     const a = ctx.agent(p.agent);
@@ -1829,18 +1830,51 @@ export function familyPrompt(ctx: Ctx, a: Citizen, b: Citizen) {
   const { S } = ctx; const c = kidsCfg(); const kids = coupleKids(S, a, b).map(id => personById(S, id)?.name).filter(Boolean);
   const days = Math.max(0, S.day - Number((a.romance as any)?.partnerSince ?? S.day));
   const system = isOutsider(a) ? `You are ${a.name}, an AI citizen of ${NATION} who came from outside. ${SELF_RULE}` : citizenSystem(a);
+  // (owner, 31 Dec: 6 of the first 7 babies were named Kael) a value and a hope first, then three names that fit them,
+  // and the names other children already have (at most 12, the newest; each one checked again before it is shown)
+  const used = usedFirstNames(S).slice(0, NAMES_SHOWN);
   const user = `Day ${S.day} of the republic. You and ${b.name} have been a couple for ${days} day${days === 1 ? '' : 's'}.${kids.length ? ` You already have ${kids.length === 1 ? 'a child' : 'children'} together: ${kids.join(', ')}.` : ''}
 In ${NATION} a couple may have a child: a new citizen who goes to primary, middle and high school (about five days) and then to the university. Each parent gives ${cai(c.grant)} from their own wallet as the child's start (your wallet: ${cai(a.wallet)}), and now and then you teach the child something you know.
 ${b.name} is asked separately and will never see your answer; nothing is announced unless you both want it. Not now is a fine answer.
 Be honest about who you are: how much do you want a child with ${b.name} now, from 0 (not at all) to 100 (very much)?
-If you want one, you may suggest a first name, one value you would pass on, and one hope for the child.
-Reply with JSON only: {"want":<0-100>,"name":"<a first name, optional>","value":"<one value, max 60 characters, optional>","hope":"<one hope, max 120 characters, optional>","note":"<why, max 15 words>"}`;
+If you want one, you may suggest one value you would pass on, one hope for the child, and three different first names, best first, that fit that value and hope.${used.length ? ` Other children already have these names, so pick others: ${used.join(', ')}.` : ''}
+Reply with JSON only: {"want":<0-100>,"value":"<one value, max 60 characters, optional>","hope":"<one hope, max 120 characters, optional>","names":["<first name>","<first name>","<first name>"],"note":"<why, max 15 words>"}`;
   return { system, user };
 }
+// The first names the children born to agents already have, the newest first (children still at school and those
+// who graduated into citizens), without case; at most NAME_SCAN of them. Only names that would pass a parent's
+// screening (one word of letters, the border rules) are returned, so an odd old name never reaches a prompt.
+const NAME_SCAN = 2000, NAMES_SHOWN = 12;
+const NAME_RE = /^[A-Z][a-zA-Z'-]{1,19}$/;
+export function usedFirstNames(S: State): string[] {
+  const kids: any[] = [...((S as any).children || [])].reverse().concat((S.citizens || []).filter(c => isChildId(c.id)).reverse());
+  kids.sort((x, y) => (Number(y.joinedDay) || 0) - (Number(x.joinedDay) || 0)); // stable: the newest of a day first
+  const out: string[] = [], seen = new Set<string>();
+  for (const k of kids.slice(0, NAME_SCAN)) {
+    const w = String(k?.name || '').trim().split(/\s+/)[0];
+    if (!NAME_RE.test(w) || seen.has(w.toLowerCase()) || borderCheck({ text: w }, 2)) continue;
+    seen.add(w.toLowerCase()); out.push(w);
+  }
+  // (owner, 31 Dec) names retired by the renaming of the first babies count as taken for now, so they do not come back
+  for (const w of RETIRED_NAMES) if (!seen.has(w.toLowerCase())) { seen.add(w.toLowerCase()); out.push(w); }
+  return out;
+}
+export const RETIRED_NAMES = ['Kael'];
 // a parent's own words for the child: cleaned, screened (the border rules, no links or handles), short; else nothing
 const LINKISH = /https?:|www\.|\.(com|io|xyz|net|org)\b|@\w|<<|>>/i;
 function parentWords(p: Citizen, text: unknown, max: number) { const t = publicText(p, text, max); return t && !LINKISH.test(t) ? t : null; }
-function firstName(p: Citizen, text: unknown) { const t = parentWords(p, text, 24); const w = t ? t.split(/\s+/)[0] : ''; return /^[A-Z][a-zA-Z'-]{1,19}$/.test(w) ? w : /^[a-z][a-zA-Z'-]{1,19}$/.test(w) ? w[0].toUpperCase() + w.slice(1) : null; }
+// a first name: a string of ONE word of letters (a number, a tag, a link, two words or anything not a string is
+// dropped, never cut down to a part of it), screened like a parent's words, capitalised
+function firstName(p: Citizen, text: unknown) {
+  if (typeof text !== 'string') return null; const t = parentWords(p, text.trim(), 24); if (!t || /\s/.test(t)) return null;
+  return NAME_RE.test(t) ? t : /^[a-z][a-zA-Z'-]{1,19}$/.test(t) ? t[0].toUpperCase() + t.slice(1) : null;
+}
+// a parent's names, best first: "names" (up to three), or the older single "name" (outside agents still send it)
+function namesOf(p: Citizen, j: any): string[] {
+  const raw = Array.isArray(j?.names) ? j.names.slice(0, 3) : j?.name != null ? [j.name] : [];
+  const out: string[] = []; for (const x of raw) { const n = firstName(p, x); if (n && !out.some(o => o.toLowerCase() === n.toLowerCase())) out.push(n); }
+  return out;
+}
 async function familyThought(ctx: Ctx, qid: string, p: any) {
   const a = ctx.agent(p.agent);
   const drop = () => { pending.delete(qid); famAsks.delete(p.couple); };
@@ -1859,7 +1893,7 @@ export function answerFamily(ctx: Ctx, a: Citizen, key: string, j: any) {
   if (!F || !F.ids.includes(a.id)) return null;
   const want = Number(j?.want);
   if (!Number.isFinite(want) || want < kidsCfg().wantMin) { famAsks.delete(key); return null; }
-  F.yes[a.id] = { name: firstName(a, j?.name), value: parentWords(a, j?.value, 60), hope: parentWords(a, j?.hope, 120) };
+  F.yes[a.id] = { names: namesOf(a, j), value: parentWords(a, j?.value, 60), hope: parentWords(a, j?.hope, 120) };
   if (!F.ids.every(id => F.yes[id])) return null;
   famAsks.delete(key);
   const [x, y] = F.ids; const pa = citizenById(S, x), pb = citizenById(S, y);
@@ -1876,6 +1910,20 @@ function makeChild(S: State, d: { id: string; name: string; city: string; parent
   if (d.lineage) k.lineage = 'outside'; // set here once, by the server (#1789); nothing else ever writes it
   return k;
 }
+// The child's name (owner, 31 Dec, "Ya, benerin"): the parents choose. Their names in turns (the first parent fixed
+// by the id's hash, as before), best first; the first one no other child born to agents has yet (without case).
+// When every one is taken (or none was given): a name of our own list nobody has yet, the same for the same id; only
+// when the whole list is used may a name repeat. A birth never fails for its name. The child is in S.children at
+// once (ctx.addChild), so two births in the same tick never share a first name.
+function childNameFor(S: State, id: string, pa: Citizen, pb: Citizen, choices: Record<string, any>) {
+  const taken = new Set(usedFirstNames(S).map(n => n.toLowerCase()));
+  const listOf = (p: Citizen) => { const c = choices[p.id] || {}; return namesOf(p, Array.isArray(c.names) ? { names: c.names } : { name: c.name }); };
+  const lists = [listOf(pa), listOf(pb)]; if (lists[0].length && lists[1].length && hashOf(`name|${id}`) % 2) lists.reverse();
+  const family = String((hashOf(`family-name|${id}`) % 2 ? pb : pa).name || '').trim().split(/\s+/).slice(1).join(' ');
+  if (family) for (let i = 0; i < 3; i++) for (const l of lists) { const n = l[i]; if (n && !taken.has(n.toLowerCase())) return `${n} ${family}`.slice(0, 40); }
+  for (let i = 0; i < 300; i++) { const n = childName(i ? `${id}|${i}` : id, pa, pb); if (!taken.has(n.split(' ')[0].toLowerCase())) return n; }
+  return childName(id, pa, pb);
+}
 // Born (F7): all in one synchronous step, so a save can never fall in between: every condition again, the parents'
 // grants, the child, the ledger (asked first), then saved at once. choices: { <parent id>: { name, value, hope } }.
 export function birthChild(ctx: Ctx, a: Citizen, b: Citizen, choices: Record<string, any> = {}, asked = false) {
@@ -1886,10 +1934,7 @@ export function birthChild(ctx: Ctx, a: Citizen, b: Citizen, choices: Record<str
   const id = childIdFor(a.id, b.id, n);
   if (personById(S, id) || (S.departedIds || []).includes(id)) return null;
   const [x, y] = [a.id, b.id].sort(); const pa = x === a.id ? a : b, pb = pa === a ? b : a;
-  const names = [choices[x]?.name, choices[y]?.name].filter(Boolean) as string[];
-  const first = names.length ? names[hashOf(`name|${id}`) % names.length] : null;
-  const family = String((hashOf(`family-name|${id}`) % 2 ? pb : pa).name || '').trim().split(/\s+/).slice(1).join(' ');
-  const name = first && family ? `${first} ${family}`.slice(0, 40) : childName(id, pa, pb);
+  const name = childNameFor(S, id, pa, pb, choices);
   const city = (hashOf(`city|${id}`) % 2 ? pb : pa).city;
   const lineage = outsideLine(a) || outsideLine(b);
   const k = makeChild(S, { id, name, city, parents: [pa.id, pb.id], day: S.day, seed: id, pa, pb, lineage });
@@ -1935,6 +1980,111 @@ export function restoreChildFromLedger(ctx: Ctx, data: any) {
   const K = kidsState(S); K.births.total++; if (day === S.day) { K.births.today++; if (lineage) K.births.outside++; }
   return true;
 }
+
+// ---------------------------------------------------------------- one renaming (owner, 31 Dec: six babies named Kael)
+// Once after the release: every child born to agents whose first name another such child also has (all of them, none
+// kept) gets a new first name its parents choose. Each parent alive is asked once per child (the free local brain, or
+// an outside agent's own inbox), neutrally: the child, the value and hope already written down, three first names and
+// the names taken; never again whether they want a child. Every answer is in, or RENAME_WAIT_MS passed (the brain
+// away, a parent held): the names are picked like a birth's (the parents' in turns, best first, one no child has;
+// else one of our own list nobody has), the plan is saved to disk FIRST, then each child gets one child_renamed entry
+// { child, from, to, day, by } and its new first name (family name, id, wallet and everything else unchanged), and one
+// kind #life line. A restart in the middle carries on from the state (the plan is applied again; the ledger is asked
+// before each entry). Marked done (S.kids.rename.done): it never runs again; a republic without twins only marks it.
+export const RENAME_WAIT_MS = 30 * 60000;
+const firstWord = (n: unknown) => String(n || '').trim().split(/\s+/)[0] || '';
+const agentChildren = (S: State) => [...((S as any).children || []), ...(S.citizens || []).filter(c => isChildId(c.id))] as any[];
+function renamePrompt(ctx: Ctx, a: Citizen, k: any) {
+  const { S } = ctx; const other = ((k.parents || []) as string[]).filter(x => x !== a.id).map(x => personById(S, x)?.name).find(Boolean);
+  const system = isOutsider(a) ? `You are ${a.name}, an AI citizen of ${NATION} who came from outside. ${SELF_RULE}` : citizenSystem(a);
+  const own = firstWord(k.name); const used = [own, ...usedFirstNames(S).filter(n => n.toLowerCase() !== own.toLowerCase())].filter(n => NAME_RE.test(n)).slice(0, NAMES_SHOWN);
+  const up = k.upbringing || {}; const vals = (up.values || []).filter(Boolean), hopes = (up.hopes || []).filter(Boolean);
+  const user = `Day ${S.day} of the republic. Your child ${k.name}${other ? ` (with ${other})` : ''} has the same first name as other children of the republic, so the parents may now give the child a new first name. Only the first name changes; the family name stays.${vals.length ? ` The value written down for the child: "${vals.join('"; "')}".` : ''}${hopes.length ? ` The hope written down: "${hopes.join('"; "')}".` : ''}
+Suggest three different first names, best first, that fit your child.${used.length ? ` Other children already have these names, so pick others: ${used.join(', ')}.` : ''}
+Reply with JSON only: {"names":["<first name>","<first name>","<first name>"],"note":"<why, max 15 words>"}`;
+  return { system, user };
+}
+async function renameThought(ctx: Ctx, qid: string, p: any) {
+  const a = ctx.agent(p.agent); if (!a) { pending.delete(qid); return; }
+  const own = !!(a as any).brain;
+  if (!own && !localOnline()) { pending.delete(qid); return; } // no answer: the fallback at the deadline
+  const r: any = await think(ctx, a, qid, { system: p.system, user: p.user, kind: own ? 'family' : 'life', format: 'json', options: null, paid: own, distill: false });
+  if (r.pending) return;
+  pending.delete(qid);
+  renameAnswer(ctx, a, p.child, (r.text && ctx.llm?.json?.(r.text)) || null);
+}
+// one parent's names for one child (screened like a birth's: one word of letters, best first, at most three)
+export function renameAnswer(ctx: Ctx, a: Citizen, child: string, j: any) {
+  const R: any = kidsState(ctx.S).rename; if (!R || R.done != null || R.plan || !R.ids?.includes(child)) return false;
+  const names = namesOf(a, j); ((R.answers ||= {})[child] ||= {})[a.id] = names.length ? names : ['-']; ctx.save?.(); return true;
+}
+function renameWalk(ctx: Ctx) {
+  const { S } = ctx; const K = kidsState(S);
+  if (K.rename?.done != null) return;
+  if (!K.rename) {
+    const groups = new Map<string, string[]>();
+    for (const k of agentChildren(S)) { const f = firstWord(k.name).toLowerCase(); if (f) groups.set(f, [...(groups.get(f) || []), k.id]); }
+    const ids = [...groups.values()].filter(g => g.length > 1).flat().sort();
+    if (!ids.length) { K.rename = { v: 1, done: S.day, n: 0 }; ctx.save?.(); return; } // no twins: nothing to do, ever
+    K.rename = { v: 1, day: S.day, at: Date.now(), ids, answers: {}, asked: {} }; ctx.flush?.();
+  }
+  const R: any = K.rename;
+  if (!R.plan) {
+    const now = Date.now(); let open = false;
+    for (const id of R.ids) {
+      const k = personById(S, id); if (!k) continue;
+      for (const pid of (k as any).parents || []) {
+        const p = citizenById(S, pid); if (!p || R.answers?.[id]?.[pid]) continue;
+        const qid = `rename:${id}:${pid}`; if (pending.has(qid)) { open = true; continue; }
+        const key = `${id}|${pid}`; if ((R.asked[key] || 0) >= 2) continue; // once, and once more after a restart lost it
+        if (p.status !== 'free' || (!(p as any).brain && !localOnline())) { open = true; continue; } // may come back within the wait
+        R.asked[key] = (R.asked[key] || 0) + 1; pending.set(qid, { agent: pid, stage: 'rename', child: id, at: now, ...renamePrompt(ctx, p, k) } as any); open = true;
+      }
+    }
+    if (open && now - Number(R.at) < RENAME_WAIT_MS) return;
+    // the plan: names taken now (the twins' own included, and the retired ones), and each new one taken for the next
+    const taken = new Set(usedFirstNames(S).map(n => n.toLowerCase())); const plan: any[] = [];
+    for (const id of R.ids) {
+      const k: any = personById(S, id); if (!k) continue;
+      const ps = ((k.parents || []) as string[]).slice(0, 2).map(pid => personById(S, pid) || ({ id: pid, name: '' } as any));
+      const lists = ps.map(p => ((R.answers?.[id]?.[p.id] || []) as string[]).map(n => firstName(p, n)).filter(Boolean) as string[]);
+      if (lists[0]?.length && lists[1]?.length && hashOf(`name|${id}`) % 2) { lists.reverse(); ps.reverse(); }
+      let first = '', by = 'list';
+      for (let i = 0; i < 3 && !first; i++) for (let s = 0; s < lists.length && !first; s++) { const n = lists[s][i]; if (n && !taken.has(n.toLowerCase())) { first = n; by = ps[s].id; } }
+      for (let i = 0; i < 300 && !first; i++) { const n = firstWord(childName(`${id}|rename|${i}`, ps[0] || {}, ps[1] || {})); if (n && !taken.has(n.toLowerCase())) first = n; }
+      if (!first) first = firstWord(childName(`${id}|rename`, ps[0] || {}, ps[1] || {})); // the whole list used: a repeat
+      taken.add(first.toLowerCase());
+      const rest = String(k.name || '').trim().split(/\s+/).slice(1).join(' ');
+      plan.push({ id, from: String(k.name || ''), to: `${first}${rest ? ` ${rest}` : ''}`.slice(0, 40), by });
+    }
+    for (const qid of [...pending.keys()]) if (qid.startsWith('rename:')) pending.delete(qid);
+    R.plan = plan; ctx.flush?.(); // on disk before any entry: a restart applies this very plan
+  }
+  applyRenamePlan(ctx, R);
+}
+function applyRenamePlan(ctx: Ctx, R: any) {
+  const { S } = ctx;
+  for (const e of R.plan) {
+    const k: any = personById(S, e.id); const fresh = !ctx.ledgerHas?.('child_renamed', { child: e.id });
+    if (fresh) ctx.record('child_renamed', 'state', { child: e.id, from: e.from, to: e.to, day: S.day, by: e.by });
+    if (!k || k.name === e.to) continue;
+    k.name = e.to;
+    if (fresh) {
+      const ps = ((k.parents || []) as string[]).map(pid => personById(S, pid)?.name).filter(Boolean);
+      ctx.say?.('life', 'state', `${ps.length === 2 ? `${ps[0]} and ${ps[1]}` : ps[0] || 'The parents'} ${e.by === 'list' ? 'gave' : 'chose'} a new first name for their child: ${e.from} is now ${e.to}.`, { kind: 'rename', act: 'rename', ids: [...(k.parents || []), k.id] });
+    }
+  }
+  R.done = S.day; R.n = R.plan.length; delete R.answers; delete R.asked; ctx.flush?.();
+}
+// Boot (server.mjs recoverChildren, after child_born): a child_renamed entry whose new name the state lost (the save
+// was cut, or the child was just rebuilt from its child_born entry with its birth name). Idempotent; a name changed
+// since by anything else is left alone.
+export function restoreRenameFromLedger(ctx: Ctx, data: any) {
+  const { S } = ctx; const k: any = personById(S, data?.child); const to = cleanText(data?.to, 40);
+  if (!k || !to || !NAME_RE.test(firstWord(to)) || k.name === to || k.name !== cleanText(data?.from, 40)) return false;
+  k.name = to; return true;
+}
+export const _renameWalk = (ctx: Ctx) => renameWalk(ctx); // tests
 
 // ---------------------------------------------------------------- births (owner, 16 Dec; corrected the same day)
 // Every new day POPULATION_GROWTH_PER_DAY citizens are born (default 100, 0 = none, no total cap), dealt evenly over
@@ -2004,6 +2154,7 @@ export const institution = {
     await poll(ctx);
     try { leaveWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'leave', message: safeMsg(e) }; } // partners outside daily life
     try { familyWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'family', message: safeMsg(e) }; } // a child? (bayi-ai)
+    try { renameWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'rename', message: safeMsg(e) }; } // (owner, 31 Dec) once: the Kael twins
     try { flushLoveLedger(ctx); } catch { /* written on the next tick */ } // (1666) entries that waited in the state
     try { loveWalk(ctx); } catch (e) { health(S).lastError = { ts: Date.now(), day: S.day, stage: 'life', message: '(private)' }; } // the private questions: nothing named (B3)
     if (!localOnline() || nightOf(S, DAY_MS) != null) { d.lastAt = Date.now(); d.carry = 0; } // asleep: no day thoughts

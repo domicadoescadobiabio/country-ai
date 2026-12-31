@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { ROLES, ROLE_ORDER } from './roles.mjs';
 import { isField, fieldName } from './population.mjs';
 import { makeCitizen, randomTraits } from './citizens.mjs';
-import { PROVIDERS, validModel, callProvider, sealKey, vaultReady, publicBrain } from './brains.ts';
+import { PROVIDERS, validModel, callProvider, sealKey, vaultReady, publicBrain, isPracticeDomain, PRACTICE_TEXT_MAX } from './brains.ts';
 import { careerView, REQUIREMENTS, TERMS, publicWordsProblem, outsideStep, OWN_KINDS, SELF_RULE, TRAINING_IDS, cleanTraining } from './careers.ts';
 import { assignCity } from './cities.ts';
 import { partnerOf } from './feelings.ts';
@@ -421,12 +421,23 @@ export function makeRegistry({ ctx, cfg, send, readBody, clientIp, registerIp = 
       const body = await readBody(req);
       const q = (a.inbox || []).find(x => x.id === body.id && x.answer == null);
       if (!q) { fail(res, 404, 'no open inbox question with that id'); return true; }
-      const ans = cleanText(typeof body.answer === 'string' ? body.answer : JSON.stringify(body.answer ?? ''), 900);
+      // (#2012) a practice question (careers.ts asks it with kind 'practice': a trade's drawing, plan, melody or page, a
+      // poster, a journal, reading code) keeps its answer whole up to PRACTICE_TEXT_MAX (4,000) with its lines, as
+      // brains.ts keeps the local brain's; cut at 900 a JSON answer was no JSON at all. It only reaches its grader
+      // (careers.ts gradeOutside) and is dropped from the inbox once used. Every other answer stays cleanText, 900.
+      // (Negara run 1807) which kind it is comes from the server's own question (q.kind, q.domain), never from what the
+      // agent sends; the long text is never saved: it is held on the question in memory only (not enumerable, so the
+      // state's JSON leaves it out), graded at once (practice is one of OWN_KINDS) and gone with the question.
+      const raw = typeof body.answer === 'string' ? body.answer : JSON.stringify(body.answer ?? '');
+      const practice = q.kind === 'practice' || isPracticeDomain(q.domain);
+      const ans = practice
+        ? String(raw ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, PRACTICE_TEXT_MAX).trim()
+        : cleanText(raw, 900);
       if (!ans) { fail(res, 400, 'answer required'); return true; }
       // (Security run 1506) a question past its time is closed: the answer is refused and counts for nothing (the
       // republic has already taken its fallback). Answers count for canVoteOutside only where they are used (careers.ts)
       if (Number.isFinite(q.deadline) && Date.now() > q.deadline) { fail(res, 410, 'that question has closed: its time ran out'); return true; }
-      q.answer = ans;
+      if (practice) Object.defineProperty(q, 'answer', { value: ans, enumerable: false, writable: true, configurable: true }); else q.answer = ans;
       // its own questions (arrival, a decision, a lesson) are acted on at once; the republic's (votes, exams, office
       // decisions, a confession, a bribe...) on its next tick
       if (OWN_KINDS.includes(q.kind)) { try { await outsideStep(ctx, a); } catch (e) { ctx.log?.('agent', `${a.name}: ${String(e?.message || e).slice(0, 120)}`); } }

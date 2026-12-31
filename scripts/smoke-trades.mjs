@@ -245,6 +245,26 @@ if (process.argv.includes('--probe50')) { await probe50(); process.exit(0); }
   const f = TR.makeTradeTask(PR.seeded('d2'), 'designer', 3, { family: 'des_rocket' });
   const tiny = JSON.stringify({ steps: 'x', bg: f.key.bg, shapes: f.key.parts.map((n, i) => ({ s: 'rect', x: i, y: 0, w: 3, h: 3, c: ['#cc3333', '#3355cc', '#2f8f2f', '#7a3fb0'][i % 4], n })).concat([{ s: 'rect', x: 0, y: 0, w: 2, h: 2, c: '#000000' }, { s: 'rect', x: 0, y: 0, w: 2, h: 2, c: '#000000' }]) });
   check('drawing: the code checks the parts, the colours, how much of the canvas is used and the contrast with the background', TR.gradeTrade(f, right(f)).ok && /covers/.test(TR.gradeTrade(f, tiny).why) && /missing/.test(TR.gradeTrade(f, JSON.stringify({ steps: 'x', shapes: shapes(6) })).why));
+  { // (owner-assistant, 31 Dec) a part is seen against what is really under it, not the canvas background
+    const task = { subject: 'trade', trade: 'designer', family: 'des_x', mode: 'draw', key: { subject: 'robot', parts: ['head', 'body', 'arm', 'eye'], bg: '#ffffff', colors: 3 } };
+    const robot = (eyes, extra = []) => JSON.stringify({ steps: 'x', bg: '#ffffff', shapes: [{ s: 'rect', x: 100, y: 40, w: 200, h: 100, c: '#cc3333', n: 'head' }, { s: 'rect', x: 100, y: 140, w: 200, h: 120, c: '#3355cc', n: 'body' }, { s: 'rect', x: 40, y: 150, w: 60, h: 20, c: '#2f8f2f', n: 'arm' }, { s: 'rect', x: 300, y: 150, w: 60, h: 20, c: '#2f8f2f', n: 'arm' }, ...eyes, ...extra] });
+    const eye = (x, y, c) => ({ s: 'circle', x, y, r: 10, c, n: 'eye' }); const G = a => TR.gradeTrade(task, a);
+    const seen = { whiteOnRed: G(robot([eye(150, 80, '#ffffff'), eye(250, 80, '#ffffff')])), limeOnWhite: G(robot([eye(20, 20, '#00ff00'), eye(380, 20, '#00ff00')])) };
+    const unseen = { sameAsUnder: G(robot([eye(150, 80, '#cc3333'), eye(250, 80, '#cc3333')])), sameAsBg: G(robot([eye(20, 20, '#ffffff'), eye(380, 20, '#ffffff')])), nearBg: G(robot([eye(20, 20, '#fefefe'), eye(380, 20, '#fafafa')])),
+      coveredAll: G(robot([eye(150, 80, '#ffffff'), eye(250, 80, '#ffffff')], [{ s: 'rect', x: 120, y: 60, w: 160, h: 40, c: '#cc3333', n: 'head' }])) };
+    // two real answers of the citizens' brain to the exam (31 Dec): eyes on a head, plainly visible
+    const bench = TR.tradeBenchTasks(); const t31 = bench.find(t => t.id === 't31'), t34 = bench.find(t => t.id === 't34');
+    const a31 = '{"steps":"x","bg":"#ffffff","shapes":[{"s":"rect","x":100,"y":50,"w":100,"h":80,"c":"#ff9999","n":"head"},{"s":"rect","x":50,"y":150,"w":300,"h":100,"c":"#66ccff","n":"body"},{"s":"rect","x":100,"y":260,"w":80,"h":40,"c":"#ffcc66","n":"arm"},{"s":"circle","x":180,"y":100,"r":20,"c":"#66ffcc","n":"eye"},{"s":"line","x1":180,"y1":120,"x2":180,"y2":160,"w":3,"c":"#66ffcc","n":"eye"},{"s":"circle","x":220,"y":100,"r":20,"c":"#66ffcc","n":"eye"},{"s":"line","x1":220,"y1":120,"x2":220,"y2":160,"w":3,"c":"#66ffcc","n":"eye"}]}';
+    const a34 = '{"steps":"x","bg":"#ffffff","shapes":[{"s":"rect","x":100,"y":20,"w":100,"h":80,"c":"#ff0000","n":"head"},{"s":"rect","x":100,"y":100,"w":100,"h":100,"c":"#00ff00","n":"body"},{"s":"rect","x":60,"y":180,"w":80,"h":40,"c":"#0000ff","n":"arm"},{"s":"rect","x":220,"y":180,"w":80,"h":40,"c":"#00ffff","n":"arm"},{"s":"circle","x":160,"y":60,"r":20,"c":"#ff00ff","n":"eye"},{"s":"circle","x":200,"y":60,"r":20,"c":"#00ffff","n":"eye"},{"s":"tri","p":[120,100,160,120,120,140],"c":"#ff0000","n":"head"},{"s":"line","x1":100,"y1":100,"x2":100,"y2":140,"w":3,"c":"#0000ff","n":"arm"},{"s":"line","x1":220,"y1":100,"x2":220,"y2":140,"w":3,"c":"#00ffff","n":"arm"}]}';
+    const real = { t31: t31 && TR.gradeTrade(t31, a31), t34: t34 && TR.gradeTrade(t34, a34) };
+    check('drawing: a part is seen against what is really under it (an eye on a red head; lime #00ff00 on white, contrast 1.37 but clearly another colour), never only against the canvas; the same colour as under it, near the background or covered all over by a later shape is still not seen; two real answers of 31 Dec (eyes on a head) pass',
+      Object.values(seen).every(g => g.ok) && Object.values(unseen).every(g => !g.ok && /eye cannot be seen/.test(g.why)) && t31?.key?.parts?.includes('eye') && real.t31?.ok && real.t34?.ok,
+      JSON.stringify({ seen: Object.fromEntries(Object.entries(seen).map(([k, g]) => [k, g.why || 'ok'])), unseen: Object.fromEntries(Object.entries(unseen).map(([k, g]) => [k, g.why || 'ok'])), real: Object.fromEntries(Object.entries(real).map(([k, g]) => [k, g?.why || (g ? 'ok' : 'no task')])) }));
+    // the six real answers of 31 Dec, when the owner's scratchpad still holds them (only reported)
+    const dir = 'C:/Users/User/AppData/Local/Temp/claude/s/472670959694/scratchpad'; const rows = [];
+    for (let i = 31; i <= 36; i++) { const f = `${dir}/des-t${i}.json`; if (!fs.existsSync(f)) continue; const t = bench.find(x => x.id === `t${i}`); const g = t && TR.gradeTrade(t, fs.readFileSync(f, 'utf8')); rows.push(`t${i} ${g?.ok ? 'ok' : g?.why}`); }
+    if (rows.length) console.log(`  (31 Dec answers of the designer exam: ${rows.join(' | ')})`);
+  }
   const S = { day: 3, citizens: [] }; const kept = TR.keepDrawing(S, { id: 'a1', name: 'Ann Artist' }, t, g.drawing); const gt = TR.guessTask(PR.seeded('gs'), kept);
   check('the guess: another citizen sees the shapes only (no part names, no title) and picks one of 4 titles; stored drawings hold numbers and colours only', !/"n"|tower|wall|roof|door|window|grass/.test(gt.q.split('What does it show?')[0]) && gt.options.length === 4 && /^[A-D]$/.test(gt.answer) && kept.shapes.every(s => !('n' in s)) && TR.tradeView(S).drawings[0].guess.asked === 0, gt.q.slice(0, 160));
 }
@@ -313,6 +333,23 @@ if (process.argv.includes('--probe50')) { await probe50(); process.exit(0); }
   const subs = {}; for (const a of S.citizens) { subs[a.id] = []; for (let i = 0; i < 8; i++) { const L = SCH._startPractice(ctx, a); subs[a.id].push(L.task.subject === 'trade' ? `T:${L.task.trade}` : L.task.subject); } }
   const tShare = id => subs[id].filter(x => x.startsWith('T:')).length / 8;
   check('portions: with a trade half the practices are the trade, a quarter coding (when the runner tests code) or the rest in turn; without one the old rotation', tShare('cop') === 0.5 && tShare('des') === 0.5 && tShare('plain') === 0 && !subs.des.includes('design'), JSON.stringify(subs));
+  // (owner-assistant, 31 Dec) a trade never practised comes at the very next turn, without moving the round
+  { const seq = (a, trade, n, codeOk = true) => Array.from({ length: n }, () => PR.nextSubject(a, codeOk, trade));
+    const practised = { id: 'p1', pr: { k: 1, t: { id: 'police', l: 1, k: 3, w: 0 } } }, fresh = { id: 'p2', pr: { k: 1 } }, newborn = { id: 'p3', pr: {} }, practised0 = { id: 'p4', pr: { t: { id: 'police', l: 1, k: 2, w: 0 } } };
+    const old = seq(practised, 'police', 12), now = seq(fresh, 'police', 13), nb = seq(newborn, 'police', 12), old0 = seq(practised0, 'police', 12);
+    fresh.pr.t = { id: 'police', l: 1, k: 1, w: 0 }; const changed = seq(fresh, 'military', 2), changedK = fresh.pr.k; const back = seq(fresh, 'police', 1); // back to a trade it practised before: the usual round
+    const off = { id: 'p5', pr: { k: 1 } }, offExp = [2, 3, 4, 5, 6, 7].map(k => (k % 2 === 1 ? 'code' : ['math', 'accounting', 'design'][Math.floor(k / 2) % 3]));
+    const code = xs => xs.filter(x => x === 'code').length;
+    check('a trade never practised (k=1 already: coding would be next) comes at the very next turn; then the usual round, coding in its places, never lost or twice; a newcomer (k=0) gets exactly the usual round; a new job or office: its trade at the next turn; without a trade (TRADES=off) exactly as before',
+      now[0] === 'trade' && JSON.stringify(now.slice(1)) === JSON.stringify(old) && code(now) === code(old) && fresh.pr.k === 15 && JSON.stringify(nb) === JSON.stringify(old0) && changed.join() === 'trade,code' && changedK === 14 && back[0] === 'trade' && JSON.stringify(seq(off, null, 6)) === JSON.stringify(offExp),
+      JSON.stringify({ old, now, nb, old0, changed, changedK, back, off: seq({ id: 'p6', pr: { k: 1 } }, null, 6) })); }
+  // the school and the outside inbox follow it: a citizen whose trade is ready and never practised gets it next
+  { const C = await import('../src/careers.ts'); const cop2 = person('cop2', { office: 'police', pr: { k: 1, l: {}, w: {}, due: {} } }); S.citizens.push(cop2);
+    const L = SCH._startPractice(ctx, cop2); SCH._clearPending(); S.citizens.pop();
+    const ag = { id: 'out9', name: 'Out Nine', origin: 'registered', status: 'free', wallet: 100, city: 'neura', office: 'police', brain: { type: 'remote', answered: 9 }, ownLife: { arrived: true, alive: true, nextAt: Date.now() + 1e9, day: 30, decisions: 6 }, inbox: [], traits: { integrity: 0.5, wisdom: 0.5, diligence: 0.5, restraint: 0.5 }, bio: 'x', joinedDay: 0, practice: {}, quals: {}, pr: { l: { c: 4, m: 1, a: 1, d: 1 }, w: {}, due: {}, k: 1 } };
+    const S2 = { day: 30, citizens: [ag], policy: { wage: 100, taxRate: 0.1 }, cities: {}, seats: {}, elections: { list: [] }, applications: {}, feed: { streets: [] }, academy: { rooms: [] } };
+    await C.outsideStep({ S: S2, cfg: { dayMs: 86400000 }, agent: id => S2.citizens.find(a => a.id === id), say() {}, record() {}, log() {}, llm: { json: () => null } }, ag);
+    check('the school and an outside agent\'s inbox: a trade ready and never practised is the next practice (k=1 already)', L?.task?.subject === 'trade' && L.task.trade === 'police' && ag.ownLife.prQ?.task?.subject === 'trade', JSON.stringify({ school: L?.task?.subject, outside: ag.ownLife.prQ?.task?.subject })); }
   // officials: two a day
   SCH.schoolState(S); const q = S.practice; delete q.qDay; S.citizens.forEach(a => { a.pr.cr = 0; });
   SCH._practiceTick(ctx, Date.now()); const cr = Object.fromEntries(S.citizens.map(a => [a.id, a.pr.cr]));

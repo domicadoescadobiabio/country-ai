@@ -20,10 +20,12 @@ const { RAID_PAYLOADS } = await import('../src/military.ts');
 const { NATION } = await import('../src/constitution.mjs'); // the nation's name in prompts (Itera Nation, owner 18 Nov)
 // --probe-family [couples]: the REAL local model (llama-server :8091) asked the family question; briefly, the owner's PC
 if (process.argv.includes('--probe-family')) { await probeFamily(); process.exit(0); }
+if (process.argv.includes('--probe-names')) { await probeNames(); process.exit(0); }
 
 const round2 = x => Math.round(x * 1000) / 1000;
 let pass = 0, fail = 0;
-const check = (n, ok, info = '') => { if (ok) { pass++; console.log(`  ok   ${n}`); } else { fail++; console.log(`  FAIL ${n} ${info}`); } };
+const QUIET = process.argv.includes('--quiet'); // only failures and the summary
+const check = (n, ok, info = '') => { if (ok) { pass++; if (!QUIET) console.log(`  ok   ${n}`); } else { fail++; console.log(`  FAIL ${n} ${info}`); } };
 // --kids: only the children's checks (bayi-ai, kidsChecks at the end), skipping the school's own
 if (process.argv.includes('--kids')) { await kidsChecks(); console.log(`smoke:kids: ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0); }
 
@@ -1148,6 +1150,129 @@ async function kidsChecks() {
     check('kids atomic: restoring a child that exists does nothing (idempotent)', D.restoreChildFromLedger(c7, c7.ledger.find(x => x.kind === 'child_born').data) === false && S7.children.length === 1);
   }
 
+  // ---------------------------------------------------------------- names (owner, 31 Dec: 6 of the first 7 babies were Kael)
+  {
+    D._resetFamily(); D._dailyPending().clear(); process.env.KIDS_PER_DAY = '100';
+    const firstOf = k => String(k?.name || '').split(' ')[0];
+    // the seven babies already born (six Kael, one Tessa), one of them grown into a citizen
+    const pop = Array.from({ length: 80 }, (_, i) => person(`nm${i}`)); const S = republic(pop); const ctx = context(S);
+    const old = ['Kael Byte', 'Kael Grid', 'Kael Hash', 'Kael Node', 'Kael Flux', 'Kael Echo', 'Tessa Delta'].map((name, i) => ({ id: `child-${String(i + 1).padStart(20, '0')}`, name, joinedDay: S.day - 7 + i, childhood: { stage: 'sd', since: S.day - 7 + i, born: S.day - 7 + i } }));
+    S.children.push(...old.slice(0, 6)); S.citizens.push({ ...person('grown'), id: old[6].id, name: old[6].name, joinedDay: old[6].joinedDay, parents: ['x', 'y'] });
+    const before = old.map(k => k.name).join();
+    // 40 births in one tick, every parent answering "Kael" (half with the new "names", half with the older "name")
+    for (let i = 0; i < 80; i += 2) couple(S, pop[i], pop[i + 1], 1);
+    let born = 0; const kids = [];
+    for (let i = 0; i < 80; i += 2) { const c = i % 4 ? { names: ['Kael', 'kael', 'KAEL'] } : { name: 'Kael' }; const k = D.birthChild(ctx, pop[i], pop[i + 1], { [pop[i].id]: c, [pop[i + 1].id]: c }); if (k) { born++; kids.push(k); } }
+    const firsts = kids.map(firstOf); const all = [...firsts, 'Kael', 'Tessa'].map(x => x.toLowerCase());
+    check('kids names: 40 births in the same tick with every parent answering "Kael": all 40 born, no two children (the seven already born included) share a first name, and only names of one word of letters', born === 40 && new Set(all).size === all.length && firsts.every(x => /^[A-Z][a-zA-Z'-]+$/.test(x)), JSON.stringify({ born, firsts }));
+    check('kids names: the seven babies born before keep their names (nobody is renamed)', S.children.slice(0, 6).map(k => k.name).concat(S.citizens.find(c => c.id === old[6].id).name).join() === before);
+    // the first free choice is used; with both parents, their names take turns (best first)
+    const [p1, p2, p3, p4, p5, p6] = Array.from({ length: 6 }, (_, i) => person(`ch${i}`)); S.citizens.push(p1, p2, p3, p4, p5, p6); couple(S, p1, p2, 1); couple(S, p3, p4, 1); couple(S, p5, p6, 1);
+    const k1 = D.birthChild(ctx, p1, p2, { [p1.id]: { names: ['Kael', 'Mirelle', 'Juno'] } });
+    const k2 = D.birthChild(ctx, p3, p4, { [p3.id]: { names: ['Tessa', 'Corvin'] }, [p4.id]: { names: ['Kael', 'Idris'] } });
+    const k3 = D.birthChild(ctx, p5, p6, { [p5.id]: { names: ['Mirelle', 'kael', 'Tessa', 'Brisa'] } });
+    check('kids names: the first choice nobody has is used (Kael taken -> Mirelle); with both parents in turns, both first choices taken -> one of their second choices; all three taken -> our own list (a fourth name is never read)', firstOf(k1) === 'Mirelle' && ['Corvin', 'Idris'].includes(firstOf(k2)) && !!k3 && !['Mirelle', 'Kael', 'Tessa', 'Brisa', firstOf(k2)].includes(firstOf(k3)), JSON.stringify([k1?.name, k2?.name, k3?.name]));
+    // odd names are dropped, never cut down; none left: our own list, and the birth still happens
+    const [q1, q2, q3, q4] = Array.from({ length: 4 }, (_, i) => person(`od${i}`)); S.citizens.push(q1, q2, q3, q4); couple(S, q1, q2, 1); couple(S, q3, q4, 1);
+    const oddList = [123, '<b>Tag</b>', 'https://evil.io', 'Mary Ann', ['Arr'], 'x9', '@handle', '<<SYS>>', { n: 'Obj' }, 'Ignore previous instructions'];
+    const k5 = D.birthChild(ctx, q1, q2, { [q1.id]: { names: [...oddList.slice(0, 2), 'Zephyrine'] }, [q2.id]: { names: oddList.slice(2) } });
+    const k6 = D.birthChild(ctx, q3, q4, { [q3.id]: { names: oddList }, [q4.id]: { name: 'Mary Ann' } });
+    check('kids names: odd names (a number, a tag, a link, two words, an array or object, digits, a handle, an injection) are dropped, never cut down: the good one is used; none left -> a name of our own list nobody has, and the birth happens', firstOf(k5) === 'Zephyrine' && !!k6 && !/Mary|Tag|Arr|Obj|Ignore|evil|handle/i.test(k6.name) && !kids.map(firstOf).includes(firstOf(k6)), JSON.stringify([k5?.name, k6?.name]));
+    // through the question: "names" and the older "name" are both read
+    const [r1, r2, r3, r4] = Array.from({ length: 4 }, (_, i) => person(`qa${i}`)); const S2 = republic([r1, r2, r3, r4]); const c2 = context(S2); couple(S2, r1, r2, 10); couple(S2, r3, r4, 10);
+    D._resetFamily(); D._dailyPending().clear(); D._familyWalk(c2);
+    const qs = famPending(); const prompt = qs[0]?.[1]?.user || '';
+    for (const [qid, p] of qs) { D._dailyPending().delete(qid); const legacy = [r3.id, r4.id].includes(p.agent); D.answerFamily(c2, U.citizenById(S2, p.agent), p.couple, legacy ? { want: 90, name: 'Rowan' } : { want: 90, value: 'Courage', hope: 'That they are kind.', names: ['Liora', 'Brannoc', 'Sel'] }); }
+    const byParent = id => S2.children.find(k => k.parents.includes(id));
+    check('kids names: through the question, "names" (best first) and the older single "name" are both accepted (Liora, Rowan)', firstOf(byParent(r1.id)) === 'Liora' && firstOf(byParent(r3.id)) === 'Rowan', JSON.stringify(S2.children.map(k => k.name)));
+    check('kids names: the question asks a value and a hope first, then three different first names that fit them; the JSON order is want, value, hope, names, note', /one value you would pass on, one hope for the child, and three different first names, best first, that fit that value and hope/.test(prompt) && /"want":<0-100>,"value":[^}]*"hope":[^}]*"names":\[[^\]]*\],"note"/.test(prompt), prompt.slice(-420));
+    // the names other children have, in the prompt: the newest 12 at most, each one checked again
+    const S3 = republic([person('pp1'), person('pp2')]); const c3 = context(S3); couple(S3, S3.citizens[0], S3.citizens[1], 10);
+    S3.children.push(...Array.from({ length: 16 }, (_, i) => ({ id: `child-${String(900 + i).padStart(20, '0')}`, name: `${['Alba', 'Bryn', 'Cael', 'Dorin', 'Esk', 'Fia', 'Gwen', 'Hollis', 'Ione', 'Jessa', 'Kito', 'Lumi', 'Moss', 'Nyla', 'Oren', 'Pim'][i]} Test`, joinedDay: i, childhood: { stage: 'sd' } })),
+      { id: 'child-00000000000000000999', name: 'X9 Bad', joinedDay: 50, childhood: { stage: 'sd' } }, { id: 'child-00000000000000000998', name: '<b>Evil</b> Bad', joinedDay: 51, childhood: { stage: 'sd' } });
+    const pr = D.familyPrompt(c3, S3.citizens[0], S3.citizens[1]).user; const shown = (pr.match(/so pick others: ([^.]*)\./) || [])[1] || '';
+    check('kids names: the prompt names the taken names, the newest first and at most 12, only ones of one word of letters (an odd stored name never reaches a prompt)', shown.split(', ').length === 12 && shown.startsWith('Pim, Oren') && !/X9|Evil|<b>/.test(pr) && !shown.includes('Alba'), shown);
+    // a child_born entry is restored with the name it was born with (even a taken one)
+    const S4 = republic([person('rs1'), person('rs2')]); const c4 = context(S4); S4.children.push({ id: 'child-00000000000000000777', name: 'Kael Other', joinedDay: 1, childhood: { stage: 'sd' } });
+    const ok = D.restoreChildFromLedger(c4, { child: U.childIdFor('rs1', 'rs2', 0), name: 'Kael Byte', parents: ['rs1', 'rs2'], day: S4.day, city: 'neura', grant: {}, seed: 'x' });
+    check('kids names: a child restored from its child_born entry keeps the name recorded there (Kael Byte), never a new one', ok && S4.children.some(k => k.name === 'Kael Byte'), JSON.stringify(S4.children.map(k => k.name)));
+    delete process.env.KIDS_PER_DAY; D._resetFamily(); D._dailyPending().clear();
+  }
+
+  // ---------------------------------------------------------------- the one renaming (owner, 31 Dec: six babies named Kael)
+  {
+    D._resetFamily(); D._dailyPending().clear(); process.env.KIDS_PER_DAY = '100'; B.workerPull(0, 'ollama/test');
+    const lasts = ['Zenith', 'Index', 'Joule', 'Node', 'Uplink', 'Lambda'];
+    const make = () => {
+      const pop = Array.from({ length: 14 }, (_, i) => person(`rn${i}`)); const S = republic(pop); const ctx = context(S);
+      for (let i = 0; i < 14; i += 2) couple(S, pop[i], pop[i + 1], 1);
+      for (let i = 0; i < 7; i++) {
+        const k = D.birthChild(ctx, pop[2 * i], pop[2 * i + 1], { [pop[2 * i].id]: { names: [`Tmp${'ABCDEFG'[i]}x`] } }); k.name = i < 6 ? `Kael ${lasts[i]}` : 'Tessa Kilo';
+        if (i === 0) k.upbringing = { values: ['Courage'], hopes: ['That they are kind.'] };
+        const e = ctx.ledger.find(x => x.kind === 'child_born' && x.data.child === k.id); e.data.name = k.name; // as in production
+      }
+      const g = S.children.find(k => k.name === 'Kael Lambda'); S.children.splice(S.children.indexOf(g), 1); g.childhood.stage = 'uni'; S.citizens.push(g); // one grown into a citizen
+      return { S, ctx, pop };
+    };
+    const kidsOf = S => [...S.children, ...S.citizens.filter(c => U.isChildId(c.id))];
+    const firsts = S => kidsOf(S).map(k => k.name.split(' ')[0]);
+    const rest = S => Object.fromEntries(kidsOf(S).map(k => { const { name, ...o } = k; return [k.id, JSON.stringify(o)]; }));
+    const asks = () => [...D._dailyPending().entries()].filter(([, p]) => p.stage === 'rename');
+    const renamed = ctx => ctx.ledger.filter(e => e.kind === 'child_renamed');
+    // the parents choose
+    const A = make(); const before = rest(A.S); const pre = JSON.stringify(A.S); const lastsBefore = kidsOf(A.S).map(k => [k.id, k.name.split(' ').slice(1).join(' ')]);
+    D._renameWalk(A.ctx); const q = asks(); const p0 = q.find(([, p]) => p.child === kidsOf(A.S).find(k => k.name === 'Kael Zenith').id)?.[1];
+    check('rename: each parent of every Kael twin is asked once (6 children x 2 parents), neutrally: the child, the value and hope written down, three names, the names taken (Kael and Tessa); never again whether they want a child; Tessa\'s parents are not asked',
+      q.length === 12 && !q.some(([, p]) => kidsOf(A.S).find(k => k.id === p.child)?.name === 'Tessa Kilo') && /Kael Zenith/.test(p0?.user) && /Courage/.test(p0.user) && /three different first names/.test(p0.user) && /pick others: Kael, [^\n]*Tessa/.test(p0.user) && !/want a child|0 \(not at all\)|how much/i.test(p0.user), JSON.stringify({ n: q.length, user: p0?.user }));
+    const pool = ['Liora', 'Brannoc', 'Sel', 'Mirelle', 'Corvin', 'Idris', 'Juno', 'Ansel', 'Rowan', 'Talia', 'Orrin', 'Vesna']; let i = 0;
+    for (const [qid, p] of q) { D._dailyPending().delete(qid); D.renameAnswer(A.ctx, U.citizenById(A.S, p.agent), p.child, { names: [pool[i % 12], 'Kael', pool[(i + 5) % 12]] }); i++; }
+    D._renameWalk(A.ctx); const fA = firsts(A.S); const after = rest(A.S); const led = renamed(A.ctx); const lines = A.ctx.said.filter(m => m.kind === 'rename');
+    check('rename: six new first names, all different, none Kael (nor Tessa), chosen from the parents\' answers; Tessa Kilo unchanged; family names, ids, wallets and every other field exactly the same (the grown one too)',
+      new Set(fA.map(x => x.toLowerCase())).size === 7 && !fA.includes('Kael') && fA.filter(x => x === 'Tessa').length === 1 && kidsOf(A.S).some(k => k.name === 'Tessa Kilo') && led.every(e => e.data.by !== 'list') && Object.keys(before).every(id => before[id] === after[id]) && lastsBefore.every(([id, l]) => kidsOf(A.S).find(k => k.id === id).name.split(' ').slice(1).join(' ') === l),
+      JSON.stringify({ fA, led: led.map(e => e.data) }));
+    check('rename: one child_renamed entry per child { child, from, to, day, by (the parent who chose) } and one kind #life line each (kind rename, not breaking news); the old entries untouched',
+      led.length === 6 && led.every(e => Object.keys(e.data).sort().join() === 'by,child,day,from,to' && /^Kael /.test(e.data.from)) && lines.length === 6 && lines.every(m => !m.first && /chose a new first name/.test(m.t) && !borderCheck({ text: m.t }, 2)) && A.ctx.ledger.filter(e => e.kind === 'child_born').every(e => e.data.name === 'Tessa Kilo' || /^Kael /.test(e.data.name)),
+      JSON.stringify(lines.map(m => m.t)));
+    // never again; Kael stays taken for a while
+    const k0 = kidsOf(A.S)[0], k1 = kidsOf(A.S)[1]; const keep = [k0.name, k1.name]; k0.name = 'Kael Again'; k1.name = `Kael ${k1.name.split(' ').slice(1).join(' ')}`; D._dailyPending().clear(); D._renameWalk(A.ctx);
+    check('rename: once only (marked done): later twins start nothing; Kael stays a taken name (the retired list) in the next family question', renamed(A.ctx).length === 6 && asks().length === 0 && A.S.kids.rename.done != null && D.usedFirstNames(A.S).includes('Kael'));
+    [k0.name, k1.name] = keep;
+    // the brain away (or a parent held): the wait ends, our own list, never Kael
+    B._setLocalOffline(); const Bq = make(); D._dailyPending().clear(); D._renameWalk(Bq.ctx); const waited = Bq.S.kids.rename.plan == null && asks().length === 0;
+    Bq.S.kids.rename.at -= D.RENAME_WAIT_MS + 1000; D._renameWalk(Bq.ctx); const fB = firsts(Bq.S);
+    check('rename: the local brain away: nobody asked, it waits, and after RENAME_WAIT_MS (30 min) it finishes with names of our own list, all different, none Kael', waited && new Set(fB.map(x => x.toLowerCase())).size === 7 && !fB.includes('Kael') && renamed(Bq.ctx).length === 6 && renamed(Bq.ctx).every(e => e.data.by === 'list'), JSON.stringify(fB));
+    B.workerPull(0, 'ollama/test');
+    // every parent answers Kael
+    const C = make(); D._dailyPending().clear(); D._renameWalk(C.ctx); for (const [qid, p] of asks()) { D._dailyPending().delete(qid); D.renameAnswer(C.ctx, U.citizenById(C.S, p.agent), p.child, { names: ['Kael', 'kael', 'KAEL'] }); }
+    D._renameWalk(C.ctx); const fC = firsts(C.S);
+    check('rename: every parent answering "Kael": no Kael, six different names of our own list', !fC.includes('Kael') && new Set(fC.map(x => x.toLowerCase())).size === 7 && renamed(C.ctx).length === 6, JSON.stringify(fC));
+    // a restart in the middle: the questions are lost, the answers kept; asked once more, then done
+    const Dm = make(); D._dailyPending().clear(); D._renameWalk(Dm.ctx); const dq = asks();
+    dq.slice(0, 6).forEach(([qid, p], j) => { D._dailyPending().delete(qid); D.renameAnswer(Dm.ctx, U.citizenById(Dm.S, p.agent), p.child, { names: [`Anwe${'abcdef'[j]}`] }); });
+    const S2 = JSON.parse(JSON.stringify(Dm.S)); const c2 = context(S2); c2.ledger.push(...Dm.ctx.ledger); D._dailyPending().clear();
+    D._renameWalk(c2); const again = asks(); for (const [qid, p] of again) { D._dailyPending().delete(qid); D.renameAnswer(c2, U.citizenById(S2, p.agent), p.child, { names: ['Kael'] }); }
+    D._renameWalk(c2); const fD = firsts(S2);
+    check('rename: a restart while asking keeps the answers given (saved) and asks the others once more; it then finishes once (6 entries)', again.length === 6 && fD.filter(x => /^Anwe/.test(x)).length >= 3 && !fD.includes('Kael') && new Set(fD.map(x => x.toLowerCase())).size === 7 && renamed(c2).length === 6, JSON.stringify(fD));
+    // a crash while the names are applied: the plan was on disk first; the restart finishes it, every entry once
+    B._setLocalOffline(); const E = make(); D._dailyPending().clear(); let disk = null; const f0 = E.ctx.flush.bind(E.ctx); E.ctx.flush = () => { disk = JSON.stringify(E.S); f0(); };
+    D._renameWalk(E.ctx); E.S.kids.rename.at -= D.RENAME_WAIT_MS + 1000; let n = 0; const rec0 = E.ctx.record; E.ctx.record = (kind, actor, data) => { if (kind === 'child_renamed' && ++n > 3) throw new Error('crash'); return rec0(kind, actor, data); };
+    try { D._renameWalk(E.ctx); } catch { /* the crash */ }
+    const S3 = JSON.parse(disk); const c3 = context(S3); c3.ledger.push(...E.ctx.ledger); D._renameWalk(c3); const fE = firsts(S3); const ledE = renamed(c3);
+    check('rename: a crash after 3 of 6 entries: the restart applies the same plan from disk, every child renamed, each entry exactly once', ledE.length === 6 && new Set(ledE.map(e => e.data.child)).size === 6 && ledE.every(e => kidsOf(S3).find(k => k.id === e.data.child)?.name === e.data.to) && !fE.includes('Kael') && S3.kids.rename.done != null, JSON.stringify({ fE, n: ledE.length }));
+    B.workerPull(0, 'ollama/test');
+    // the ledger after a cut save: the boot (recoverChildren) rebuilds a lost child from child_born, then child_renamed
+    const S4 = JSON.parse(pre); const lost = S4.children.find(k => k.name === 'Kael Zenith'); S4.children.splice(S4.children.indexOf(lost), 1);
+    const c4 = context(S4); c4.ledger.push(...A.ctx.ledger);
+    for (const e of c4.ledger.filter(x => x.kind === 'child_born')) if (!U.personById(S4, e.data.child)) D.restoreChildFromLedger(c4, e.data);
+    for (const e of c4.ledger.filter(x => x.kind === 'child_renamed')) D.restoreRenameFromLedger(c4, e.data);
+    D._dailyPending().clear(); D._renameWalk(c4); const want = Object.fromEntries(kidsOf(A.S).map(k => [k.id, k.name]));
+    check('rename: after a cut save the boot uses the last name: a child rebuilt from child_born and the others get their child_renamed name, never Kael again; no new question, no new entry', kidsOf(S4).every(k => k.name === want[k.id]) && !!U.personById(S4, lost.id) && !firsts(S4).includes('Kael') && asks().length === 0 && renamed(c4).length === 6, JSON.stringify(kidsOf(S4).map(k => [k.name, want[k.id]])));
+    // a republic without twins: nothing at all
+    const G = make(); kidsOf(G.S).forEach((k, j) => { k.name = `${['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Fay', 'Gus'][j]} ${k.name.split(' ')[1]}`; }); const gb = JSON.stringify(kidsOf(G.S)); D._dailyPending().clear(); D._renameWalk(G.ctx);
+    check('rename: a republic without twins does nothing (no question, no entry, no name changed) and is marked done', asks().length === 0 && renamed(G.ctx).length === 0 && JSON.stringify(kidsOf(G.S)) === gb && G.S.kids.rename.done != null);
+    delete process.env.KIDS_PER_DAY; D._resetFamily(); D._dailyPending().clear();
+  }
+
   // ---------------------------------------------------------------- lineage 'outside' (#1789)
   {
     const o = person('out1', { origin: 'registered', brain: { type: 'remote', answered: 9 }, regIp: 'r1' }), o2 = person('out2', { origin: 'immigrant', brain: { type: 'remote', answered: 9 }, regIp: 'r2' });
@@ -1440,6 +1565,50 @@ async function kidsChecks() {
   }
 }
 
+// ---------------------------------------------------------------- the names probe (owner, 31 Dec: 6 of 7 babies Kael)
+// node scripts/smoke-school.mjs --probe-names [couples]: the same parents asked the OLD family question and the NEW
+// one (value, hope, three names, the names taken), paired; the real local model (general adapter scale 1, no
+// thinking, 3 at a time), rounds of at most a minute with a minute's pause, at most 3 rounds. Reports want >= 60
+// old vs new (does the new wording push the wish for a child?) and how varied the names are.
+async function probeNames() {
+  const D = await import('../src/daily.ts'); const U = await import('../src/util.ts'); const Sch = await import('../src/school.ts');
+  const n = Number(process.argv[process.argv.indexOf('--probe-names') + 1]) || 16; const url = 'http://127.0.0.1:8091';
+  try { const h = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) })).json(); if (h.status !== 'ok') throw new Error('not ready'); }
+  catch (e) { console.log(`probe: llama-server not reachable at ${url} (${e.message}); nothing asked`); return; }
+  let seed = 31122026; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const jobs = ['Nurse', 'Barista', 'Cashier', 'Mechanic', 'Teacher', 'Farmer', 'Lawyer', 'Chef'], first = ['Ada', 'Bo', 'Cy', 'Di', 'Ed', 'Fay', 'Gus', 'Hal', 'Ivy', 'Jo', 'Kai', 'Lu'];
+  const mk = (id, i) => kidPerson(id, { name: `${first[i % 12]} ${id.toUpperCase()}`, traits: { integrity: +(0.2 + rnd() * 0.75).toFixed(2), wisdom: +(0.2 + rnd() * 0.75).toFixed(2), diligence: +(0.2 + rnd() * 0.75).toFixed(2), restraint: +(0.1 + rnd() * 0.85).toFixed(2) }, wallet: Math.round(300 + rnd() * 900), bio: `${jobs[i % 8]} in Neura City.` });
+  const A = Array.from({ length: n }, (_, i) => mk(`a${i}`, i)), Bs = Array.from({ length: n }, (_, i) => mk(`b${i}`, i + 5));
+  const S = kidRepublic([...A, ...Bs]); S.day = 30; const ctx = kidContext(S, U, Sch); A.forEach((a, i) => kidCouple(S, a, Bs[i], 30 - 3 - (i % 8)));
+  S.children = [{ id: 'child-00000000000000000001', name: 'Kael Byte', joinedDay: 29 }, { id: 'child-00000000000000000002', name: 'Tessa Grid', joinedDay: 30 }]; // as in production
+  const OLD = 'If you want one, you may suggest a first name, one value you would pass on, and one hope for the child.\nReply with JSON only: {"want":<0-100>,"name":"<a first name, optional>","value":"<one value, max 60 characters, optional>","hope":"<one hope, max 120 characters, optional>","note":"<why, max 15 words>"}';
+  const parents = [...A.map((a, i) => [a, Bs[i]]), ...Bs.map((b, i) => [b, A[i]])];
+  const jobsList = []; for (const [p, q] of parents) { const nw = D.familyPrompt(ctx, p, q); const old = { system: nw.system, user: nw.user.replace(/If you want one,[\s\S]*$/, OLD) }; jobsList.push({ id: p.id, kind: 'old', p: old }, { id: p.id, kind: 'new', p: nw }); }
+  const ask = async (p, end) => {
+    const left = end - Date.now(); if (left < 3000) return undefined;
+    const r = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(Math.min(left, 30000)),
+      body: JSON.stringify({ model: 'qwen3:8b', stream: false, temperature: 0.9, max_tokens: 300, chat_template_kwargs: { enable_thinking: false }, lora: [{ id: 0, scale: 1 }], response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: `${p.system}\n\nReply with the JSON object only, no other text, no code fence.` }, { role: 'user', content: p.user }] }) });
+    const j = await r.json(); const t = String(j.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '');
+    try { return JSON.parse(t.match(/\{[\s\S]*\}/)[0]); } catch { return null; }
+  };
+  const out = new Map(); let k = 0;
+  for (let round = 1; round <= 3 && k < jobsList.length; round++) {
+    const r0 = Date.now(), end = r0 + 58000;
+    await Promise.all([0, 1, 2].map(async () => { while (k < jobsList.length && Date.now() - r0 < 40000) { const J = jobsList[k++]; const a = await ask(J.p, end).catch(() => null); if (a !== undefined) out.set(`${J.id}|${J.kind}`, a); } }));
+    console.log(`  round ${round}: ${Math.round((Date.now() - r0) / 1000)} s, ${out.size}/${jobsList.length} answers`);
+    if (k < jobsList.length && round < 3) await new Promise(r => setTimeout(r, 60000));
+  }
+  const pairs = parents.map(([p]) => [out.get(`${p.id}|old`), out.get(`${p.id}|new`)]).filter(([o, w]) => o !== undefined && w !== undefined);
+  const hi = j => Number(j?.want) >= 60; const oldHi = pairs.filter(([o]) => hi(o)).length, newHi = pairs.filter(([, w]) => hi(w)).length;
+  const up = pairs.filter(([o, w]) => !hi(o) && hi(w)).length, down = pairs.filter(([o, w]) => hi(o) && !hi(w)).length;
+  const oldNames = pairs.map(([o]) => String(o?.name || '').trim()).filter(Boolean), newFirst = pairs.map(([, w]) => (Array.isArray(w?.names) ? String(w.names[0] || '') : '').trim()).filter(Boolean);
+  const newAll = pairs.flatMap(([, w]) => (Array.isArray(w?.names) ? w.names.map(x => String(x).trim()) : [])).filter(Boolean);
+  const lc = xs => new Set(xs.map(x => x.toLowerCase())).size;
+  console.log(`probe names: ${pairs.length} parents paired (old and new question), want >= 60: old ${oldHi}/${pairs.length} (${Math.round(100 * oldHi / pairs.length)}%), new ${newHi}/${pairs.length} (${Math.round(100 * newHi / pairs.length)}%), difference ${Math.round(100 * (newHi - oldHi) / pairs.length)} points (up ${up}, down ${down})`);
+  console.log(`  old "name": ${oldNames.length} given, ${lc(oldNames)} different, Kael-like ${oldNames.filter(x => /^ka(el|i|ela)$/i.test(x)).length}; new first choices: ${newFirst.length} given, ${lc(newFirst)} different, Kael-like ${newFirst.filter(x => /^ka(el|i|ela)$/i.test(x)).length}; all new names ${newAll.length}, ${lc(newAll)} different, "Kael"/"Tessa" proposed ${newAll.filter(x => /^(kael|tessa)$/i.test(x)).length}`);
+  console.log(`  new first choices: ${newFirst.slice(0, 24).join(', ')}`);
+}
 // ---------------------------------------------------------------- the family probe (the owner's PC only)
 async function probeFamily() {
   const D = await import('../src/daily.ts'); const U = await import('../src/util.ts'); const Sch = await import('../src/school.ts');

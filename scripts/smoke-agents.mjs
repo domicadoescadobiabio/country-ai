@@ -195,6 +195,36 @@ export async function outsideAgentsUnit(check) {
   wlA.inbox.push({ id: 'vote:late', kind: 'vote', format: 'json', prompt: 'x', options: ['yes', 'no'], deadline: Date.now() - 1000 }, { id: 'vote:open', kind: 'vote', format: 'json', prompt: 'x', options: ['yes', 'no'], deadline: Date.now() + 60000 });
   const late = await via4('/api/v1/inbox/answer', { key: k === kw ? kw : k, body: { id: 'vote:late', answer: 'yes' } });
   check('inbox: an answer past its deadline is refused (410) and does not count; an answer is counted only where it is used', late.code === 410 && (Number(wlA.brain.answered) || 0) === answered0, JSON.stringify([late.code, wlA.brain.answered, answered0]));
+  // (#2012) a practice question's answer (a drawing, a plan, a melody as JSON) is kept whole up to 4,000 characters with
+  // its lines (cut at 900 it was no JSON at all); every other answer stays one line of at most 900
+  { const big = `{"steps":"first line\\nsecond line",\n"bg":"#ffffff","shapes":[${Array.from({ length: 50 }, (_, i) => `{"s":"rect","x":${i},"y":2,"w":30,"h":40,"c":"#112233","n":"part"}`).join(',\n')}]}`;
+    const huge = big + ' '.repeat(10) + 'x'.repeat(5000);
+    wlA.inbox.push({ id: 'practice:wl:big', kind: 'practice', format: 'text', prompt: 'x', deadline: Date.now() + 60000 }, { id: 'practice:wl:huge', kind: 'practice', format: 'text', prompt: 'x', deadline: Date.now() + 60000 });
+    const key = k === kw ? kw : k; const r1 = await via4('/api/v1/inbox/answer', { key, body: { id: 'practice:wl:big', answer: big } }), r2 = await via4('/api/v1/inbox/answer', { key, body: { id: 'practice:wl:huge', answer: huge } }), r3 = await via4('/api/v1/inbox/answer', { key, body: { id: 'vote:open', answer: big } });
+    const got = id => wlA.inbox.find(q => q.id === id)?.answer; const g1 = got('practice:wl:big'), g2 = got('practice:wl:huge'), g3 = got('vote:open');
+    let json = false; try { json = JSON.parse(g1).shapes.length === 50; } catch {}
+    check('#2012: an outside agent\'s practice answer is kept whole (2,900 characters of JSON, its lines kept, still JSON) up to 4,000; any other answer stays one line of at most 900', big.length > 2000 && g1 === big && json && g2?.length === 4000 && !/\n/.test(g3 || '\n') && g3.length <= 900 && [r1, r2, r3].every(r => r.code === 200),
+      JSON.stringify({ big: big.length, g1: g1?.length, json, g2: g2?.length, g3: g3?.length, codes: [r1.code, r2.code, r3.code] }));
+    // (Negara run 1807) the kind is the server's own; the long text never reaches the saved state
+    wlA.inbox.push({ id: 'vote:claim', kind: 'vote', format: 'json', prompt: 'x', options: ['yes', 'no'], deadline: Date.now() + 60000 }, { id: 'lifestyle:plain', kind: 'lifestyle', format: 'json', prompt: 'x', deadline: Date.now() + 60000 });
+    const r4 = await via4('/api/v1/inbox/answer', { key, body: { id: 'vote:claim', answer: big, kind: 'practice', domain: 'practice_designer', format: 'text' } });
+    const r5 = await via4('/api/v1/inbox/answer', { key, body: { id: 'lifestyle:plain', answer: 'y'.repeat(2000) } });
+    const g4 = got('vote:claim'), g5 = wlA.inbox.find(q => q.id === 'lifestyle:plain')?.answer ?? 'consumed';
+    const saved = JSON.stringify(wlA); const kept = JSON.parse(saved).inbox?.find(q => q.id === 'practice:wl:big');
+    check('Negara 1807: an agent that claims a practice kind in its answer (kind, domain) gets no longer limit (900, one line); an ordinary answer of 2,000 stays 900; a practice answer\'s long text is never in the saved state (the question\'s JSON has no answer)',
+      r4.code === 200 && g4.length <= 900 && !/\n/.test(g4) && wlA.inbox.find(q => q.id === 'vote:claim').kind === 'vote' && r5.code === 200 && (g5 === 'consumed' || g5.length <= 900) && !saved.includes(big.slice(-60)) && !!kept && kept.answer == null && g1 === big,
+      JSON.stringify({ r4: r4.code, g4: g4?.length, r5: r5.code, g5: g5?.length ?? g5, inSaved: saved.includes(big.slice(-60)), kept })); }
+  // (Negara run 1807) a drawing of 2,000+ characters from an agent from outside is graded whole, end to end
+  { const TR = await import('../src/trades.ts'); const PRm = await import('../src/practice.ts');
+    const dr = await via4('/api/v1/agents/register', { body: { name: 'Draw Pupil', brain: { type: 'remote' } }, rip: '198.51.100.31' }); const kd = dr.body.data.api_key; const ag = S.citizens.find(a => a.name === 'Draw Pupil');
+    const t = TR.makeTradeTask(PRm.seeded('draw-outside'), 'designer', 3, { family: 'des_car' }); const qid = `practice:${ag.id}:${S.day}`;
+    Object.assign(ag, { brain: { ...ag.brain, answered: 9 } }); ag.ownLife = { ...(ag.ownLife || {}), arrived: true, alive: true, nextAt: Date.now() + 1e9, day: S.day, decisions: 6, prDay: S.day, prQ: { qid, task: t } };
+    ag.inbox = [{ id: qid, kind: 'practice', format: 'text', prompt: t.q, context: 's', askedAt: Date.now(), deadline: Date.now() + 600000 }];
+    const shapes = [{ s: 'rect', x: 0, y: 240, w: 400, h: 60, c: '#555555', n: 'road' }, { s: 'rect', x: 60, y: 120, w: 280, h: 90, c: '#cc3333', n: 'body' }, { s: 'rect', x: 100, y: 130, w: 60, h: 30, c: '#9fd3ff', n: 'window' }, { s: 'rect', x: 240, y: 130, w: 60, h: 30, c: '#9fd3ff', n: 'window' }, { s: 'circle', x: 120, y: 215, r: 25, c: '#222222', n: 'wheel' }, { s: 'circle', x: 280, y: 215, r: 25, c: '#222222', n: 'wheel' }];
+    const answer = JSON.stringify({ steps: `A red car on a grey road.\n${'I placed the body first, then the windows on it, then the wheels at the bottom edge. '.repeat(18)}`, bg: t.key.bg, shapes }, null, 1);
+    const ra = await via4('/api/v1/inbox/answer', { key: kd, body: { id: qid, answer } });
+    check('Negara 1807: a drawing of over 2,000 characters (with its lines) sent by an agent from outside to its practice question is graded whole (right), and its text is not in the saved state', answer.length > 2000 && ra.code === 200 && ag.ownLife.last?.kind === 'practice' && ag.ownLife.last.ok === true && !JSON.stringify(ag).includes('I placed the body first'),
+      JSON.stringify({ len: answer.length, code: ra.code, last: ag.ownLife.last })); }
   // 2d. no leaving while held or a suspect in an open case
   S.police = { incidents: [] };
   const lv = await via4('/api/v1/agents/register', { body: { name: 'Leaver', brain: { type: 'remote' } }, rip: '198.51.100.22' }); const kl = lv.body.data.api_key;

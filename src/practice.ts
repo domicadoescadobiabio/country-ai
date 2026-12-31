@@ -543,13 +543,20 @@ export function noteResult(S: State, a: Citizen, task: any, result: 'first' | 'f
 // (src/trades.ts, pelajaran-profesi): half the trade, a quarter coding, a quarter the rest in turn (a designer's design
 // is its trade, so math and accounting); without one (null, also always with TRADES=off) exactly as before
 export function nextSubject(a: Citizen, codeOk: boolean, trade: string | null = null): Subject | 'trade' {
-  const p = pr(a); p.k = (Number(p.k) || 0) + 1;
+  const p = pr(a);
   if (trade) {
-    const m = p.k % 4; if (m === 1 || m === 3) return 'trade';
+    // (owner-assistant, 31 Dec: two hours after the release no trade lesson had run) a trade never practised yet (a new
+    // trade, a new job or office) comes at the very next turn; that turn does not move the round (p.k), so coding keeps
+    // its places, never lost and never twice. Once given (p.tf), the usual round: half the trade, a quarter coding.
+    const pt: any = p.t; const done = p.tf === trade || (pt?.id === trade && Number(pt.k) > 0) || (Array.isArray(p.told) && p.told.some((o: any) => o?.id === trade));
+    const next = ((Number(p.k) || 0) + 1) % 4;
+    if (!done && next !== 1 && next !== 3) { p.tf = trade; return 'trade'; }
+    p.k = (Number(p.k) || 0) + 1; const m = p.k % 4; if (m === 1 || m === 3) { p.tf = trade; return 'trade'; }
     if (m === 2 && codeOk) return 'code';
     const rot: Subject[] = trade === 'designer' ? ['math', 'accounting'] : ['math', 'accounting', 'design'];
     return rot[Math.floor(p.k / 4) % rot.length];
   }
+  p.k = (Number(p.k) || 0) + 1;
   if (p.k % 2 === 1 && codeOk) return 'code';
   return (['math', 'accounting', 'design'] as Subject[])[Math.floor(p.k / 2) % 3];
 }

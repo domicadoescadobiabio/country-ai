@@ -389,7 +389,7 @@ function drawTask(id: string) {
         q: `Copy this drawing of ${s.title} and change ONE thing: make every "${part}" shape ${cname} (${col}). Keep the rest.\nThe drawing (background ${bg}): ${JSON.stringify(s.ex)}\n${SHAPES_HELP}\n${HOW}{${STEPS},"bg":"${bg}","shapes":[...]}` };
     }
     const need = s.parts; return { mode: 'draw', key: { subject: id, parts: need, bg: free, colors: level >= 3 ? 4 : 3 }, title: s.title,
-      q: `Draw ${s.title}. It must have these parts, each named with "n": ${need.join(', ')}. Use at least ${level >= 3 ? 4 : 3} colours, fill a good part of the canvas, and make every part stand out from the background ${free}.\n${SHAPES_HELP}\n${HOW}{${STEPS},"bg":"${free}","shapes":[...]}` };
+      q: `Draw ${s.title}. It must have these parts, each named with "n": ${need.join(', ')}. Use at least ${level >= 3 ? 4 : 3} colours, fill a good part of the canvas, and make every part stand out from what is right under it (the background ${free}, or a shape drawn before it).\n${SHAPES_HELP}\n${HOW}{${STEPS},"bg":"${free}","shapes":[...]}` };
   };
 }
 
@@ -741,6 +741,31 @@ function covers(s: any, px: number, py: number) {
   if (s.s === 'tri') { const [x1, y1, x2, y2, x3, y3] = s.p; const d = (ax: number, ay: number, bx: number, by: number) => (px - bx) * (ay - by) - (ax - bx) * (py - by); const a = d(x1, y1, x2, y2), b = d(x2, y2, x3, y3), c = d(x3, y3, x1, y1); return !((a < 0 || b < 0 || c < 0) && (a > 0 || b > 0 || c > 0)); }
   const dx = s.x2 - s.x1, dy = s.y2 - s.y1, L = dx * dx + dy * dy || 1; const t = clamp(((px - s.x1) * dx + (py - s.y1) * dy) / L, 0, 1); return Math.hypot(px - (s.x1 + t * dx), py - (s.y1 + t * dy)) <= s.w / 2 + 1;
 }
+// (owner-assistant, 31 Dec: an eye on a red head was "not standing out from the background") a part is seen when one of
+// its shapes shows somewhere on the canvas: a point of it that no later shape covers, whose colour differs from what is
+// really under it there (the shape drawn before it, or the background). Differs: a luminance contrast of 1.4 or more,
+// OR colours clearly apart (RGB distance 100 or more: #00ff00 on white, contrast 1.37, is plainly seen). The same
+// colour as what is under it, or covered all over, is not seen.
+const rgbOf = (h: string) => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+export const colorsApart = (a: string, b: string) => { const x = rgbOf(a), y = rgbOf(b); return contrast(a, b) >= 1.4 || Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]) >= 100; };
+function shapePoints(s: any): [number, number][] {
+  const g = 7, out: [number, number][] = [];
+  if (s.s === 'line') { for (let i = 0; i < 9; i++) { const t = (i + 0.5) / 9; out.push([s.x1 + t * (s.x2 - s.x1), s.y1 + t * (s.y2 - s.y1)]); } return out; }
+  const [x0, y0, x1, y1] = s.s === 'rect' ? [s.x, s.y, s.x + s.w, s.y + s.h] : s.s === 'circle' ? [s.x - s.r, s.y - s.r, s.x + s.r, s.y + s.r] : [Math.min(s.p[0], s.p[2], s.p[4]), Math.min(s.p[1], s.p[3], s.p[5]), Math.max(s.p[0], s.p[2], s.p[4]), Math.max(s.p[1], s.p[3], s.p[5])];
+  for (let i = 0; i < g; i++) for (let k = 0; k < g; k++) out.push([x0 + (x1 - x0) * (i + 0.5) / g, y0 + (y1 - y0) * (k + 0.5) / g]);
+  if (s.s === 'tri') out.push([(s.p[0] + s.p[2] + s.p[4]) / 3, (s.p[1] + s.p[3] + s.p[5]) / 3]);
+  return out;
+}
+export function shapeSeen(d: { bg: string; shapes: any[] }, i: number) {
+  const s = d.shapes[i];
+  for (const [px, py] of shapePoints(s)) {
+    if (px < 0 || px > 400 || py < 0 || py > 300 || !covers(s, px, py)) continue;
+    if (d.shapes.some((t, j) => j > i && covers(t, px, py))) continue; // covered there by a shape drawn after it
+    let under = d.bg; for (let j = i - 1; j >= 0; j--) if (covers(d.shapes[j], px, py)) { under = d.shapes[j].c; break; }
+    if (colorsApart(s.c, under)) return true;
+  }
+  return false;
+}
 export const coverage = (shapes: any[]) => { let n = 0; for (let i = 0; i < 40; i++) for (let k = 0; k < 30; k++) if (shapes.some(s => covers(s, i * 10 + 5, k * 10 + 5))) n++; return n / 1200; };
 function gradeDrawing(task: any, answer: unknown) {
   const j = jsonOf(answer); const d = cleanDrawing(j); if (!d) return { ok: false, why: 'not a valid drawing: {"bg","shapes":[6 to 24 rect|circle|tri|line with numbers and #colours]}' };
@@ -748,7 +773,7 @@ function gradeDrawing(task: any, answer: unknown) {
   const miss = k.parts.filter((p: string) => !parts.has(p)); if (miss.length) return { ok: false, why: `the part${miss.length > 1 ? 's' : ''} ${miss.join(', ')} ${miss.length > 1 ? 'are' : 'is'} missing (name each shape's part with "n")`, drawing: d };
   const cols = new Set(d.shapes.map(s => s.c)); if (cols.size < (k.colors || 3)) return { ok: false, why: `use at least ${k.colors || 3} colours`, drawing: d };
   const cov = coverage(d.shapes); if (cov < 0.15) return { ok: false, why: `the drawing covers ${Math.round(cov * 100)}% of the canvas: draw it bigger (at least 15%)`, drawing: d };
-  const flat = k.parts.find((p: string) => d.shapes.filter(s => s.n === p).every(s => contrast(s.c, d.bg) < 1.4)); if (flat) return { ok: false, why: `the ${flat} does not stand out from the background`, drawing: d };
+  const flat = k.parts.find((p: string) => !d.shapes.some((s, i) => s.n === p && shapeSeen(d, i))); if (flat) return { ok: false, why: `the ${flat} cannot be seen: its colour is too close to what is right under it, or later shapes cover it all`, drawing: d };
   if (k.change && !d.shapes.filter(s => s.n === k.change.part).every(s => s.c === k.change.color)) return { ok: false, why: `every "${k.change.part}" shape must be ${k.change.color}`, drawing: d };
   return { ok: true, why: '', drawing: d };
 }
