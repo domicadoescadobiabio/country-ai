@@ -240,6 +240,7 @@ check('without a question file the bench says so and does nothing', bench.benchV
     const st = bench.tradeBenchStatus(RS);
     const per = id => all.filter(t => t.trade === id); const cleanN = id => per(id).filter(t => t.clean).length;
     const ids = [...new Set(all.map(t => t.trade))];
+    console.log(`  .. (31 Dec) trades whose exam answers can be over 900 characters (corrected once when examined before the fix): ${bench.longTrades(all).join(', ')}`);
     // (profesi-50: 10 tasks for the first four, 6 for every other trade; only the 54 ids; whatever the People box has so far)
     check(`trade exam with the real src/trades.ts: all ${all.length} tasks of its ${ids.length} trades accepted (10 for president, military, police, designer, 6 for the others, only the 54 ids; at least 4 clean for military and police), the first trade's exam starts`,
       st.tasks === all.length && ids.every(id => bench.TRADE_IDS.includes(id)) && ids.every(id => per(id).length === (TRADES.includes(id) ? 10 : 6))
@@ -299,6 +300,124 @@ check('without a question file the bench says so and does nothing', bench.benchV
   check('profesi-50: a trade\'s title is the trades module\'s own, else its id in words', bench.tradeTitle('crypto_auditor') === 'Crypto auditor' && bench.tradeTitle('air_traffic_controller') === 'Air Traffic Controller' && bench.tradeTitle('gpu_mechanic') === 'GPU Mechanic');
   check('profesi-50: the status in numbers only (trades 54, per day 8, started today, examined), never a task', (st => st.trades === 54 && st.perDay === 8 && st.examined === 54 && !JSON.stringify(st).includes('mkx'))(bench.tradeBenchStatus(S5)), JSON.stringify(bench.tradeBenchStatus(S5)).slice(0, 300));
   bench._setTradesModule(undefined); brains._resetLocal();
+}
+
+// --- (31 Dec) the answers of these exams were cut at 900 characters until the fix: the exams whose answers can be
+// longer are corrected ONCE (the trades with a drawing, an animation, a plan, a page, a melody, a journal or a report of
+// 400+ characters that were examined before; the design part of the last practice exam), restart-safe, never again
+{
+  const V11 = { version: 11, practice: 1 };
+  const qidTask = qid => qid.split(':')[2];
+  // a stand-in runner: a long task answered with 2,000 characters of JSON (as Qwen answers a drawing), the rest short
+  const obj = { steps: '', shapes: Array.from({ length: 20 }, (_, i) => ({ s: 'rect', x: i * 9, y: 20, w: 30, h: 20, c: '#3355cc' })) };
+  obj.steps = 'a'.repeat(2000 - JSON.stringify(obj, null, 1).length); const LONG = JSON.stringify(obj, null, 1);
+  const mk = (tr, n, extra = {}) => Array.from({ length: n }, (_, i) => ({ id: `${tr.replace(/_/g, '').slice(0, 10)}${i}`, trade: tr, q: `Fixed ${tr} exam task ${i}: mkx-fix-${tr}-${i}.`, format: 'json', ...extra }));
+  const tasks = [...mk('designer', 10, { mode: 'draw' }), ...mk('police', 10), ...mk('architect', 6, { engine: 'draw' }), ...mk('street_musician', 6, { engine: 'melody' }),
+    ...mk('poet', 6, { engine: 'write', key: { max: 400 } }), ...mk('translator', 6, { engine: 'write', key: { max: 240 } }), ...mk('accountant', 6, { engine: 'journal' }), ...mk('economist', 6, { engine: 'number' })];
+  const isLong = t => bench.longTask(t);
+  const graded = [];
+  // the grader: a long task passes only with its whole JSON (cut at 900 it is no JSON: as in production)
+  const fake = { tradeBenchTasks: () => tasks, gradeTrade: (t, text) => { graded.push({ id: t.id, len: text.length }); if (!isLong(t)) return { ok: text === `RIGHT ${t.id}` }; try { return { ok: JSON.parse(text).shapes.length === 20 }; } catch { return { ok: false }; } } };
+  const answerAll = () => { for (const j of brains.workerPull(16, 'qwen3:8b', V11)) { const t = tasks.find(x => x.id === qidTask(j.id)); if (t) brains.workerAnswer(j.id, isLong(t) ? LONG : `RIGHT ${t.id}`, 'qwen3:8b'); } };
+  // a republic as production left it: designer, police, architect, poet, translator, accountant and economist examined
+  // (cut answers: designer 0/10, architect 0/6); street_musician not yet (its first exam is whole anyway)
+  const examined = { designer: 52, police: 52, architect: 53, poet: 53, translator: 53, accountant: 54, economist: 54 };
+  const old = { designer: 0, police: 10, architect: 0, poet: 1, translator: 6, accountant: 2, economist: 6 };
+  const mkState = () => ({ day: 60, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] },
+    tradeBench: { run: null, last: { ...examined }, runs: 7, today: { day: 60, started: 0 } },
+    practice: { tr: { by: Object.fromEntries(Object.entries(examined).map(([id, d]) => [id, { bench: [{ day: d - 7, ok: 1, n: tasks.filter(t => t.trade === id).length, clean: { ok: 0, n: 0 } }, { day: d, ok: old[id], n: tasks.filter(t => t.trade === id).length, clean: { ok: 0, n: 0 }, ...(id === 'designer' ? { baseline: true } : {}) }] }])) } } });
+  const S7 = mkState();
+  const led = Object.entries(examined).map(([trade, day]) => ({ kind: 'trade_bench', by: 'state', data: { trade, day, ok: old[trade], n: 6 } })); // the old lines, never removed
+  const c7 = { S: S7, cfg: { dayMs: DAY }, llm: { enabled: false }, record: (kind, by, data) => led.push({ kind, by, data }) };
+  bench._setTradesModule(fake); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  let shift = 0; const realNow = Date.now; Date.now = () => realNow() + shift;
+  let restarted = null; const runsSeen = [];
+  try {
+    for (let i = 0; i < 400; i++) {
+      await bench.tradeBenchTick(c7); answerAll(); await bench.tradeBenchTick(c7);
+      if (S7.tradeBench.run) runsSeen.push(`${S7.tradeBench.run.trade}${S7.tradeBench.run.correction ? ':fix' : ''}`);
+      // a restart in the middle of a correction: the state saved and loaded, the local queue empty
+      if (!restarted && S7.tradeBench.run?.correction && (S7.tradeBench.fix?.done || []).length === 1 && Object.keys(S7.tradeBench.run.out).length >= 2) {
+        const saved = JSON.parse(JSON.stringify(S7)); for (const k of Object.keys(S7)) delete S7[k]; Object.assign(S7, saved); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+        restarted = { trade: S7.tradeBench.run.trade, answered: Object.keys(S7.tradeBench.run.out).length };
+      }
+      shift += 15000; brains.workerPull(0, 'qwen3:8b', V11);
+      if ((S7.tradeBench.fix?.done || []).length === (S7.tradeBench.fix?.todo || []).length && S7.tradeBench.run && !S7.tradeBench.run.correction) break;
+    }
+  } finally { Date.now = realNow; }
+  const fix = S7.tradeBench.fix || {}; const fixLines = led.filter(l => l.kind === 'trade_bench' && l.data.correction === true);
+  const want = ['designer', 'accountant', 'architect', 'poet']; // in the fixed order of TRADE_IDS
+  check('correction (31 Dec): the trades whose exam can answer over 900 characters and were examined before (designer, architect, poet, accountant) are corrected; not police, the economist, the translator (240-character report) or a trade never examined (street_musician)',
+    JSON.stringify(fix.todo) === JSON.stringify(want) && JSON.stringify(fix.done) === JSON.stringify(want) && bench.longTrades(tasks).includes('street_musician') && !bench.longTrades(tasks).includes('translator'),
+    JSON.stringify({ fix, longTrades: bench.longTrades(tasks) }));
+  const bD = S7.practice.tr.by.designer.bench, bP = S7.practice.tr.by.police.bench;
+  check('correction: the designer\'s answers (2,000 characters) reach the grader whole: 10/10 instead of 0/10; in the view the new result takes the old one\'s place (still the baseline, the old numbers beside it); the older results and the other trades\' stay',
+    graded.filter(g => isLong(tasks.find(t => t.id === g.id))).every(g => g.len === 2000) && bD.length === 2 && bD[1].ok === 10 && bD[1].n === 10 && bD[1].baseline === true && bD[1].day === 60 && bD[1].correction?.of === 52 && bD[1].correction?.was?.ok === 0
+      && bD[0].day === 45 && bP.length === 2 && bP[1].ok === 10 && !bP[1].correction && S7.tradeBench.last.designer === 60 && S7.tradeBench.last.police === 52,
+    JSON.stringify({ bD, graded: graded.slice(0, 3) }));
+  check('correction: the ledger keeps every old line and gets one new trade_bench line per corrected trade, marked correction: true, with the day it replaces and the reason',
+    led.slice(0, 7).every((l, i) => !l.data.correction && l.data.trade === Object.keys(examined)[i] && l.data.day === examined[l.data.trade])
+      && fixLines.length === 4 && JSON.stringify(fixLines.map(l => l.data.trade)) === JSON.stringify(want) && fixLines.every(l => l.data.replaces === examined[l.data.trade] && /900 characters/.test(l.data.reason) && l.data.day === 60)
+      && fixLines.find(l => l.data.trade === 'designer').data.ok === 10 && fixLines.find(l => l.data.trade === 'designer').data.baseline === true,
+    JSON.stringify(fixLines.map(l => l.data)));
+  check('correction: first, before any other exam, outside the day\'s count (8): after the four corrections only street_musician\'s first exam was started today; a restart in the middle of a correction goes on (the same trade, each corrected once)',
+    runsSeen.findIndex(r => !r.endsWith(':fix')) > runsSeen.lastIndexOf('poet:fix') && S7.tradeBench.today.started === 1 && S7.tradeBench.run?.trade === 'street_musician' && restarted && new Set(fixLines.map(l => l.data.trade)).size === fixLines.length,
+    JSON.stringify({ restarted, started: S7.tradeBench.today.started, run: S7.tradeBench.run?.trade, seen: [...new Set(runsSeen)] }));
+  // never again: the next days (and another restart) start no correction
+  try {
+    Date.now = () => realNow() + shift;
+    const saved = JSON.parse(JSON.stringify(S7)); for (const k of Object.keys(S7)) delete S7[k]; Object.assign(S7, saved); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+    for (let i = 0; i < 120; i++) { if (i === 60) { S7.day = 61; } await bench.tradeBenchTick(c7); answerAll(); await bench.tradeBenchTick(c7); if (S7.tradeBench.run?.correction) runsSeen.push('again'); shift += 15000; brains.workerPull(0, 'qwen3:8b', V11); }
+  } finally { Date.now = realNow; }
+  check('correction: done once: later ticks, another day and another restart start no correction again (still 4 correction lines)',
+    !runsSeen.includes('again') && led.filter(l => l.data?.correction === true).length === 4, JSON.stringify({ lines: led.filter(l => l.data?.correction === true).length }));
+  check('correction: the status shows it in numbers (the trades to correct and those done)', (st => JSON.stringify(st.fix) === JSON.stringify({ todo: want, done: want }) && !JSON.stringify(st).includes('mkx'))(bench.tradeBenchStatus(S7)), JSON.stringify(bench.tradeBenchStatus(S7).fix));
+  // TRADES=off: no correction of the trades (nothing made, nothing asked)
+  const S8 = mkState(); const led8 = []; const c8 = { S: S8, cfg: { dayMs: DAY }, llm: { enabled: false }, record: (kind, by, data) => led8.push({ kind, by, data }) };
+  process.env.TRADES = 'off'; brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  try { for (let i = 0; i < 5; i++) { await bench.tradeBenchTick(c8); answerAll(); } } finally { delete process.env.TRADES; }
+  check('correction: TRADES=off runs no correction of the trades (no fix record, no run, nothing on the ledger)', !S8.tradeBench.fix && !S8.tradeBench.run && led8.length === 0 && brains.localStatus().queued === 0, JSON.stringify({ fix: S8.tradeBench.fix, run: S8.tradeBench.run }));
+  // a fresh republic (nothing examined before): nothing to correct
+  const S8b = { day: 1, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] } };
+  brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11); await bench.tradeBenchTick({ S: S8b, cfg: { dayMs: DAY }, llm: { enabled: false }, record: () => {} });
+  check('correction: a fresh republic has nothing to correct (its first exams are whole)', JSON.stringify(S8b.tradeBench.fix?.todo) === '[]' && !S8b.tradeBench.run?.correction, JSON.stringify(S8b.tradeBench.fix));
+  bench._setTradesModule(undefined); brains._resetLocal();
+
+  // the practice exam: the design part (6 tasks) of the last exam is asked again once; code, math and accounting are not
+  bench._resetPracticeBench(path.join(ROOT, 'db', 'practice-bench.jsonl'));
+  const ptasks = fs.readFileSync(path.join(ROOT, 'db', 'practice-bench.jsonl'), 'utf8').split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+  const pById = Object.fromEntries(ptasks.map(t => [t.id, t]));
+  const PS9 = { day: 58, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] }, practiceBench: { run: null, lastDay: 55, runs: 1 },
+    practice: { bench: [{ day: 48, code: { ok: 2, n: 20 }, math: { ok: 3, n: 8 }, accounting: { ok: 1, n: 6 }, design: { ok: 0, n: 6 }, all: { ok: 6, n: 40 } },
+      { day: 55, code: { ok: 5, n: 20 }, math: { ok: 8, n: 8 }, accounting: { ok: 6, n: 6 }, design: { ok: 1, n: 6 }, all: { ok: 20, n: 40 }, baseline: true, model: 'm' }] } };
+  const pled = []; const pc9 = { S: PS9, cfg: { dayMs: DAY }, llm: { enabled: false }, record: (kind, by, data) => pled.push({ kind, by, data }), trainExample: () => { throw new Error('never the dataset'); } };
+  const handed9 = []; let prestart = null; shift = 0; Date.now = () => realNow() + shift;
+  brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  try {
+    for (let i = 0; i < 200 && !PS9.practiceBench.fix?.done; i++) {
+      await bench.practiceBenchTick(pc9);
+      for (const j of brains.workerPull(16, 'qwen3:8b', V11)) { const t = pById[qidTask(j.id)]; handed9.push({ id: j.id, sub: t?.subject }); brains.workerAnswer(j.id, '{"answer": -1}', 'qwen3:8b'); }
+      await bench.practiceBenchTick(pc9);
+      if (!prestart && PS9.practiceBench.run && Object.keys(PS9.practiceBench.run.out).length >= 2) {
+        const saved = JSON.parse(JSON.stringify(PS9)); for (const k of Object.keys(PS9)) delete PS9[k]; Object.assign(PS9, saved); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+        prestart = { answered: Object.keys(PS9.practiceBench.run.out).length };
+      }
+      shift += 15000; brains.workerPull(0, 'qwen3:8b', V11);
+    }
+    // later: no second correction (more ticks, another restart)
+    const saved = JSON.parse(JSON.stringify(PS9)); for (const k of Object.keys(PS9)) delete PS9[k]; Object.assign(PS9, saved);
+    for (let i = 0; i < 20; i++) { await bench.practiceBenchTick(pc9); for (const j of brains.workerPull(16, 'qwen3:8b', V11)) handed9.push({ id: j.id, again: true }); shift += 15000; brains.workerPull(0, 'qwen3:8b', V11); }
+  } finally { Date.now = realNow; }
+  const pe = PS9.practice.bench; const plines = pled.filter(l => l.kind === 'practice_bench');
+  check('correction: the practice exam asks its 6 design tasks again once (nothing of code, math or accounting), after a restart in the middle goes on; the result takes the design part\'s place in the last exam (the others as they were, the total again, the old numbers beside it; the weekly turn not moved)',
+    handed9.filter(h => !h.again).length >= 6 && handed9.filter(h => !h.again).every(h => h.sub === 'design' && /:fix$/.test(h.id)) && new Set(handed9.filter(h => !h.again).map(h => qidTask(h.id))).size === 6 && prestart
+      && pe.length === 2 && pe[1].design.n === 6 && Number.isInteger(pe[1].design.ok) && pe[1].corrected?.design?.was?.ok === 1 && pe[1].code.ok === 5 && pe[1].math.ok === 8 && pe[1].accounting.ok === 6
+      && pe[1].all.ok === 5 + 8 + 6 + pe[1].design.ok && pe[1].all.n === 40 && pe[1].baseline === true && pe[0].design.ok === 0 && !pe[0].corrected && PS9.practiceBench.lastDay === 55 && PS9.practiceBench.runs === 1,
+    JSON.stringify({ handed: handed9.length, prestart, last: pe[1] }));
+  check('correction: one new practice_bench line marked correction: true with the design result, the day it replaces and the reason; never again after (no task handed out later)',
+    plines.length === 1 && plines[0].data.correction === true && plines[0].data.replaces === 55 && plines[0].data.design?.n === 6 && /900 characters/.test(plines[0].data.reason) && !handed9.some(h => h.again) && PS9.practiceBench.fix?.done === true,
+    JSON.stringify({ plines: plines.map(l => l.data), again: handed9.filter(h => h.again).length }));
+  brains._resetLocal();
 }
 
 fs.rmSync(DIR, { recursive: true, force: true });

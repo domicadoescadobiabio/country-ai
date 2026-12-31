@@ -153,9 +153,15 @@ export function PB(S: State) {
 const PB_EXAMINEE: any = { id: 'pbench', name: 'Republic practice exam', office: null, status: 'free', brain: null, training: [], quals: {}, traits: {} };
 const PB_SYSTEM = 'You are taking a fixed practice test. Think for yourself and answer exactly in the format asked.';
 const runnerTestsCode = () => Number(localStatus().runner?.practice) >= 1;
+// (31 Dec) the correction of the design part, made once: todo when an exam ran (or was running) before the fix
+function practiceFix(S: State) {
+  const b = PB(S);
+  if (!b.fix || b.fix.v !== 1) b.fix = { v: 1, day: S.day, todo: b.lastDay != null || !!b.run, done: false };
+  return b.fix;
+}
 // ask one task (or collect its answer): 'pending', 'retry' (the brain gave up, or the code was not tested) or the outcome
-async function askPractice(ctx: Ctx, day: number, t: any) {
-  const r: any = await think(ctx, PB_EXAMINEE, `pbench:${day}:${t.id}`, { system: PB_SYSTEM, user: t.q, kind: 'bench', format: taskFormat(t), paid: false, domain: `practice_${t.subject}`, distill: false,
+async function askPractice(ctx: Ctx, day: number, t: any, fix = false) {
+  const r: any = await think(ctx, PB_EXAMINEE, `pbench:${day}:${t.id}${fix ? ':fix' : ''}`, { system: PB_SYSTEM, user: t.q, kind: 'bench', format: taskFormat(t), paid: false, domain: `practice_${t.subject}`, distill: false,
     ...(t.subject === 'code' && t.check ? { check: t.check } : {}) } as any);
   if (r?.pending) return 'pending';
   if (!r?.text) return 'retry';
@@ -168,6 +174,12 @@ export async function practiceBenchTick(ctx: Ctx) {
   if (!practiceOn()) { b.status = 'practice is off'; return null; }
   const T = practiceBenchTasks(); if (!T) { b.status = 'no practice exam file'; return null; }
   const now = Date.now();
+  // (31 Dec) the design part of the last exam before the fix is asked again ONCE (its answers were cut at 900
+  // characters); code (whole up to 4,000 with its check), math and accounting are not
+  const fix = practiceFix(S);
+  if (!b.run && fix.todo && !fix.done && b.lastDay != null && T.some(t => t.subject === 'design') && localOnline()) {
+    b.run = { day: S.day, startedAt: now, baseline: false, correction: 'design', next: 0, open: [], out: {}, tries: {}, lastAskAt: 0 };
+  }
   if (!b.run) {
     // the first run (the baseline) at once; then once every PRACTICE_BENCH_DAYS days, in the quiet hours
     const first = b.lastDay == null;
@@ -180,14 +192,16 @@ export async function practiceBenchTick(ctx: Ctx) {
   const run = b.run;
   if (!localOnline()) { b.status = 'paused: the local brain is offline'; return null; }
   b.status = 'running';
-  const byId = new Map(T.map(t => [t.id, t]));
+  const fixing = run.correction === 'design';
+  const TT = fixing ? T.filter(t => t.subject === 'design') : T;
+  const byId = new Map(TT.map(t => [t.id, t]));
   // a try the brain gave up on counts; a code task while the runner cannot test code does not (it waits for one)
   const gaveUp = (t: any) => { if (t.subject === 'code' && !runnerTestsCode()) return; run.tries[t.id] = (run.tries[t.id] || 0) + 1; if (run.tries[t.id] >= PB_TRIES) run.out[t.id] = 'fail'; };
   // collect what came back
   const still: string[] = [];
   for (const id of run.open) {
     const t = byId.get(id); if (!t) continue;
-    const o = await askPractice(ctx, run.day, t);
+    const o = await askPractice(ctx, run.day, t, fixing);
     if (o === 'pending') { still.push(id); continue; }
     if (o === 'retry') { gaveUp(t); continue; }
     run.out[id] = o;
@@ -195,17 +209,35 @@ export async function practiceBenchTick(ctx: Ctx) {
   run.open = still;
   // hand out the next one: at most PRACTICE_BENCH_PER_MIN a minute, PB_INFLIGHT at a time; code only to a runner that tests it
   if (mayAsk(S, now)) {
-    const waiting = T.filter(t => !(t.id in run.out) && !run.open.includes(t.id) && (t.subject !== 'code' || runnerTestsCode()));
+    const waiting = TT.filter(t => !(t.id in run.out) && !run.open.includes(t.id) && (t.subject !== 'code' || runnerTestsCode()));
     const t = waiting[0];
     if (t) {
       noteAsked(S, now);
-      const o = await askPractice(ctx, run.day, t);
+      const o = await askPractice(ctx, run.day, t, fixing);
       if (o === 'pending') run.open.push(t.id);
       else if (o === 'retry') gaveUp(t);
       else run.out[t.id] = o;
     }
   }
-  if (Object.keys(run.out).length < T.length) return { asked: Object.keys(run.out).length, total: T.length };
+  if (TT.some(t => !(t.id in run.out))) return { asked: TT.filter(t => t.id in run.out).length, total: TT.length };
+  if (fixing) {
+    // the correction is complete: its design result takes the old one's place in the last exam's entry (the other
+    // kinds as they were, the total again), the old numbers kept beside it; the ledger keeps the old line and gets a
+    // new practice_bench line marked as a correction, with the reason. The weekly turn is not moved
+    const design = { ok: TT.filter(t => run.out[t.id] === 'ok').length, n: TT.length };
+    const ps = practiceState(S); const oldDay = b.lastDay;
+    let i = -1; for (let k = ps.bench.length - 1; k >= 0; k--) if (ps.bench[k]?.day === oldDay) { i = k; break; }
+    let fixed: any = null;
+    if (i >= 0) {
+      const e: any = ps.bench[i]; const was = e.design ? { ok: Number(e.design.ok) || 0, n: Number(e.design.n) || 0 } : null;
+      e.design = design;
+      e.all = { ok: SUBJECTS.reduce((n, s) => n + (Number(e[s]?.ok) || 0), 0), n: SUBJECTS.reduce((n, s) => n + (Number(e[s]?.n) || 0), 0) };
+      e.corrected = { design: { day: run.day, was } }; fixed = e;
+    }
+    fix.done = true; fix.doneDay = run.day; b.run = null; b.status = 'done';
+    ctx.record?.('practice_bench', 'state', { day: run.day, design, correction: true, replaces: oldDay ?? null, reason: FIX_REASON, model: localStatus().model || null });
+    return { correction: 'design', design, entry: fixed };
+  }
   // the run is complete: right / asked per kind
   const kinds: any = {}; for (const s of SUBJECTS) kinds[s] = { ok: 0, n: 0 };
   for (const t of T) { const k = kinds[t.subject]; k.n++; if (run.out[t.id] === 'ok') k.ok++; }
@@ -282,9 +314,24 @@ export function TB(S: State) {
 export const tradeBenchReady = (S: State, id: string) => !tradesOn() || Number.isInteger(TB(S).last?.[id]);
 const TB_EXAMINEE: any = { id: 'tbench', name: 'Republic trade exam', office: null, status: 'free', brain: null, training: [], quals: {}, traits: {} };
 const TB_SYSTEM = 'You are taking a fixed exam of your trade. Think for yourself and answer exactly in the format asked.';
-async function askTrade(ctx: Ctx, m: any, day: number, t: any) {
+// (31 Dec) Until the fix of 31 Dec every answer of these exams was cut at 900 characters (brains.ts workerAnswer; a
+// practice_* answer is now kept whole up to PRACTICE_TEXT_MAX). A trade whose exam tasks can answer longer than that (a
+// drawing, an animation, a floor plan, a page, a melody, a journal, a report of 400+ characters) and that was examined
+// before the fix (or was being examined) is examined again ONCE: a correction, before any other exam, at any hour, not
+// counted in the day's TRADE_BENCH_PER_DAY. Its result takes the old one's place in the view; the ledger keeps the old
+// line and gets a new trade_bench line marked correction: true with the reason. Kept in S.tradeBench.fix (made once,
+// the trades to correct and those done): a restart goes on, a finished correction never runs again. TRADES=off: none.
+export const FIX_REASON = 'answers were cut at 900 characters before the fix of 31 Dec';
+export const longTask = (t: any) => t?.mode === 'draw' || ['draw', 'melody', 'journal'].includes(t?.engine) || (t?.engine === 'write' && (Number(t?.key?.max) || 400) >= 400);
+export const longTrades = (T: any[]) => TRADE_IDS.filter(id => T.some(t => t.trade === id && longTask(t)));
+function tradeFix(S: State, T: any[]) {
+  const b = TB(S);
+  if (!b.fix || b.fix.v !== 1) b.fix = { v: 1, day: S.day, todo: longTrades(T).filter(id => Number.isInteger(b.last[id]) || b.run?.trade === id), done: [] };
+  return b.fix;
+}
+async function askTrade(ctx: Ctx, m: any, day: number, t: any, fix = false) {
   const fmt = t.format === 'json' || t.format === 'text' ? t.format : (() => { try { return typeof m.taskFormat === 'function' ? m.taskFormat(t) : 'text'; } catch { return 'text'; } })();
-  const r: any = await think(ctx, TB_EXAMINEE, `tbench:${day}:${t.id}`, { system: TB_SYSTEM, user: t.q, kind: 'bench', format: fmt === 'json' ? 'json' : 'text', paid: false, domain: `practice_${t.trade}`, distill: false,
+  const r: any = await think(ctx, TB_EXAMINEE, `tbench:${day}:${t.id}${fix ? ':fix' : ''}`, { system: TB_SYSTEM, user: t.q, kind: 'bench', format: fmt === 'json' ? 'json' : 'text', paid: false, domain: `practice_${t.trade}`, distill: false,
     ...(t.check ? { check: t.check } : {}) } as any);
   if (r?.pending) return 'pending';
   if (!r?.text) return 'retry';
@@ -298,6 +345,14 @@ export async function tradeBenchTick(ctx: Ctx) {
   const m = await tradesModule(); if (!m) { b.status = 'waiting for the trades module'; return null; }
   const T = tradeTasks(m); if (!T) { b.status = 'no trade exam tasks'; return null; }
   const now = Date.now();
+  const fix = tradeFix(S, T);
+  if (!b.run) {
+    const has = (id: string) => T.some(t => t.trade === id);
+    const needsCode = (id: string) => T.some(t => t.trade === id && t.check);
+    // (31 Dec) first the corrections, once each, at any hour, outside the day's count of TRADE_BENCH_PER_DAY
+    const fixNext = fix.todo.find((id: string) => !fix.done.includes(id) && has(id) && Number.isInteger(b.last[id]) && (!needsCode(id) || runnerTestsCode()));
+    if (fixNext && localOnline()) { b.run = { trade: fixNext, day: S.day, startedAt: now, baseline: false, correction: true, open: [], out: {}, tries: {} }; }
+  }
   if (!b.run) {
     // the next trade due, in turn: a trade without a first exam (any hour, in the fixed order of TRADE_IDS), else the one
     // whose last exam is oldest and at least TRADE_BENCH_DAYS old (quiet hours); at most TRADE_BENCH_PER_DAY started a day
@@ -326,7 +381,7 @@ export async function tradeBenchTick(ctx: Ctx) {
   const still: string[] = [];
   for (const id of run.open) {
     const t = byId.get(id); if (!t) continue;
-    const o = await askTrade(ctx, m, run.day, t);
+    const o = await askTrade(ctx, m, run.day, t, !!run.correction);
     if (o === 'pending') { still.push(id); continue; }
     if (o === 'retry') { gaveUp(t); continue; }
     run.out[id] = o;
@@ -336,7 +391,7 @@ export async function tradeBenchTick(ctx: Ctx) {
     const t = mine.find(x => !(x.id in run.out) && !run.open.includes(x.id) && (!x.check || runnerTestsCode()));
     if (t) {
       noteAsked(S, now);
-      const o = await askTrade(ctx, m, run.day, t);
+      const o = await askTrade(ctx, m, run.day, t, !!run.correction);
       if (o === 'pending') run.open.push(t.id); else if (o === 'retry') gaveUp(t); else run.out[t.id] = o;
     }
   }
@@ -346,6 +401,23 @@ export async function tradeBenchTick(ctx: Ctx) {
   const clean = mine.filter(t => t.clean === true);
   const entry = { day: run.day, date: new Date().toISOString().slice(0, 10), ok, n: mine.length, clean: { ok: clean.filter(t => run.out[t.id] === 'ok').length, n: clean.length },
     ...(run.baseline ? { baseline: true } : {}), model: localStatus().model || null, minutes: Math.round((now - run.startedAt) / 6000) / 10 };
+  if (run.correction) {
+    // (31 Dec) a correction: its result takes the place of the exam it corrects in the view (a baseline stays the
+    // baseline); the ledger keeps the old line and gets a new one marked as a correction, with the reason
+    const oldDay = b.last[run.trade];
+    let list: any[] | null = null;
+    try { list = typeof m.TR === 'function' ? (m.TR(S).by[run.trade].bench ||= []) : null; } catch { list = null; }
+    if (!list) { const ps: any = practiceState(S); const tr = (ps.tr ||= {}); tr.by ||= {}; const by = (tr.by[run.trade] ||= {}); list = (by.bench ||= []); }
+    let i = -1; for (let k = list.length - 1; k >= 0; k--) if (list[k]?.day === oldDay) { i = k; break; }
+    const old = i >= 0 ? list[i] : null;
+    const fixed = { ...entry, ...(old?.baseline || run.baseline ? { baseline: true } : {}), correction: { of: oldDay ?? null, was: old ? { ok: Number(old.ok) || 0, n: Number(old.n) || 0 } : null } };
+    if (i >= 0) list[i] = fixed; else { list.push(fixed); if (list.length > 20) list.splice(0, list.length - 20); }
+    b.last[run.trade] = run.day; b.runs++;
+    if (!fix.done.includes(run.trade)) fix.done.push(run.trade);
+    ctx.record?.('trade_bench', 'state', { trade: run.trade, day: entry.day, ok, n: entry.n, clean: entry.clean, baseline: !!fixed.baseline, model: entry.model, correction: true, replaces: oldDay ?? null, reason: FIX_REASON });
+    const done = run.trade; b.run = null; b.status = 'done';
+    return { trade: done, ...fixed };
+  }
   // kept where the trades' view reads it (src/trades.ts TR(S).by[<trade>].bench = S.practice.tr.by...); without that
   // function, at the same place by hand
   // (the trades module's own noteTradeBench when it has one: one way in, its own bound of 20)
@@ -366,7 +438,8 @@ export async function tradeBenchTick(ctx: Ctx) {
 export function tradeBenchStatus(S: State) {
   const b = TB(S);
   return { status: b.status || 'idle', everyDays: TRADE_BENCH_DAYS, perDay: TRADE_BENCH_PER_DAY, startedToday: b.today?.day === S.day ? b.today.started : 0, trades: TRADE_IDS.length,
-    tasks: TTASKS ? TTASKS.length : 0, examined: Object.keys(b.last || {}).filter(id => TRADE_IDS.includes(id)).length, last: { ...b.last }, running: b.run ? { trade: b.run.trade, day: b.run.day, answered: Object.keys(b.run.out || {}).length, baseline: !!b.run.baseline } : null };
+    tasks: TTASKS ? TTASKS.length : 0, examined: Object.keys(b.last || {}).filter(id => TRADE_IDS.includes(id)).length, last: { ...b.last }, running: b.run ? { trade: b.run.trade, day: b.run.day, answered: Object.keys(b.run.out || {}).length, baseline: !!b.run.baseline, ...(b.run.correction ? { correction: true } : {}) } : null,
+    fix: b.fix ? { todo: (b.fix.todo || []).filter((id: string) => TRADE_IDS.includes(id)), done: (b.fix.done || []).filter((id: string) => TRADE_IDS.includes(id)) } : null };
 }
 
 // the run in numbers (its status and progress), for /api/bench: never a task

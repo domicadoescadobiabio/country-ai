@@ -1002,7 +1002,7 @@ function drawingsOut(list, n) {
 function tradesOut(list) {
   const nn = v => (Number.isInteger(v) && v >= 0 ? Math.min(v, 1e9) : 0);
   const stored = Object.fromEntries(TRADE_IDS.map(id => [id, S.practice?.tr?.by?.[id]?.bench]).filter(([, b]) => Array.isArray(b) && b.length));
-  const benchOut = b => (Array.isArray(b) ? b.slice(-20).map(e => ({ day: Number.isInteger(e?.day) ? e.day : null, ok: nn(e?.ok), n: nn(e?.n), clean: { ok: nn(e?.clean?.ok), n: nn(e?.clean?.n) }, ...(e?.baseline ? { baseline: true } : {}) })) : []);
+  const benchOut = b => (Array.isArray(b) ? b.slice(-20).map(e => ({ day: Number.isInteger(e?.day) ? e.day : null, ok: nn(e?.ok), n: nn(e?.n), clean: { ok: nn(e?.clean?.ok), n: nn(e?.clean?.n) }, ...(e?.baseline ? { baseline: true } : {}), ...(e?.correction ? { corrected: true } : {}) })) : []);
   const byId = new Map((Array.isArray(list) ? list : []).filter(t => t && TRADE_IDS.includes(t.id)).map(t => [t.id, t]));
   return TRADE_IDS.filter(id => byId.has(id) || Array.isArray(stored[id])).map(id => {
     const t = byId.get(id) || {};
@@ -1935,6 +1935,9 @@ function recoverChildren() {
       if (!restore || !replay('child', restore, e.data)) missing++;
     });
     if (missing) console.error(`[children] ${missing} child_born entr${missing === 1 ? 'y has' : 'ies have'} no child and could not be restored${restore ? '' : ' (no restoreChildFromLedger in src/daily.ts yet)'}`);
+    // (Rakyat run 1811) a child's later first name (child_renamed, in ledger order) over a child just rebuilt with its
+    // birth name or a name the save lost; a child already a citizen too (the hook looks it up with personById)
+    const rename = hook('restoreRenameFromLedger'); if (rename) each('child_renamed', e => { replay('child name', rename, e.data); });
     each('child_promoted', e => { const id = e?.data?.child; if (id && childById(S, id)) { promoteChild(id); changed++; } });
     // adoptions: { child, parents: [a, b], day, grant }
     const adopt = hook('restoreAdoptionFromLedger'); let adoptMissing = 0;

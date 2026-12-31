@@ -382,6 +382,14 @@ export function cleanCheckResult(c, job = null) {
 // a check job's answer keeps its lines (it holds code): control characters out except new lines and tabs, \r\n -> \n,
 // at most CHECK_TEXT_MAX characters (other answers stay cleanText, 900, one line)
 const keepLines = (t, max) => String(t ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max);
+// (31 Dec, a bug in production) a practice's answer (domain practice_<subject or trade>: a drawing, a melody, a plan, a
+// page, a poster's two concepts, a journal) is JSON the runner may make up to 900 TOKENS long; cut at 900 characters it
+// was no JSON at all (the designer's first exam 0/10). Such an answer is kept whole up to CHECK_TEXT_MAX (4,000)
+// characters, its lines kept; every other answer stays cleanText, 900. It is only handed to its grader: nothing of it
+// goes to the state, the feed or the ledger
+export const PRACTICE_DOMAIN_RE = /^practice_[a-z][a-z0-9_]{1,30}$/;
+export const isPracticeDomain = (d: any) => typeof d === 'string' && PRACTICE_DOMAIN_RE.test(d);
+export const PRACTICE_TEXT_MAX = CHECK_TEXT_MAX;
 
 // Jobs whose caller stopped asking are swept here, not only when the caller asks again (16 Dec: 400 answered jobs that
 // nobody collected, e.g. a thought dropped when its citizen was detained, filled LOCAL_QUEUE_MAX by day 29; from then
@@ -447,7 +455,8 @@ export function workerAnswer(id, text, model = null, check = undefined) {
     j.answer = keepLines(String(t ?? '').replace(/<think>[\s\S]*?<\/think>/gi, ''), CHECK_TEXT_MAX).trim();
     j.result = check == null ? null : cleanCheckResult(check, j.check);
     if (check != null && j.result == null) LOCAL.checkRefused = (LOCAL.checkRefused || 0) + 1;
-  } else j.answer = cleanText(t, 900);
+  } else if (isPracticeDomain(j.domain)) j.answer = keepLines(String(t ?? '').replace(/<think>[\s\S]*?<\/think>/gi, ''), PRACTICE_TEXT_MAX).trim();
+  else j.answer = cleanText(t, 900);
   j.model = model ? String(model).slice(0, 60) : LOCAL.model; LOCAL.answered++;
   if (j.reason) LOCAL.reasonAnswered++;
   j.answeredAt = LOCAL.lastAnswerAt = Date.now();
@@ -956,9 +965,12 @@ export async function think(ctx, a, qid, { system, user, kind = 'question', form
       const leaderModel = tier === 'leader' ? (claudeModel || ctx.cfg?.leaderModel || 'claude-opus-5-5') : null;
       // decisions think a little more; citizens and routine answers think as little as possible
       const level = ['low', 'medium', 'high'].includes(effort) ? effort : tier === 'leader' && ['decision', 'vote'].includes(kind) ? 'medium' : 'low';
-      const r = await ctx.llm.askDetailed({ model: a.model, system, user, claudeModel: leaderModel, effort: level, route: tier === 'leader' ? null : 'openrouter' });
+      // a practice (the President's and the Vice President's trade practice, kind 'trade', or any practice_* domain): room
+      // for its JSON (900 tokens) and kept whole up to PRACTICE_TEXT_MAX; never remembered (learn), it is graded only
+      const long = kind === 'trade' || isPracticeDomain(domain);
+      const r = await ctx.llm.askDetailed({ model: a.model, system, user, claudeModel: leaderModel, effort: level, route: tier === 'leader' ? null : 'openrouter', ...(long ? { maxTokens: 900, maxText: PRACTICE_TEXT_MAX } : {}) });
       charge(ctx, tier, r.cost || 0);
-      if (r.text) { learn(S, user, options, r.text); return { text: r.text, engine: r.via }; }
+      if (r.text) { if (!long) learn(S, user, options, r.text); return { text: r.text, engine: r.via }; }
     } else budgetState(ctx).denied[tier]++;
   }
   // 2b. an official whose paid thinking is paused for now still thinks, with the local brain

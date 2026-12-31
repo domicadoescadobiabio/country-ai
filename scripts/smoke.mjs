@@ -931,6 +931,12 @@ try {
     st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k2, parents: [pa.id, pb.id], day: L.day, grant: 200 } });
     st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k3, parents: [pa.id, pb.id], day: L.day, grant: 0 } });
     st.append({ day: L.day, kind: 'child_promoted', actor: 'state', data: { child: k2, day: L.day } });
+    // (Rakyat run 1811) a child born "Kael X", renamed twice (in ledger order), missing from the state: rebuilt from its
+    // child_born entry, then its last name from child_renamed
+    const k5 = U.childIdFor(pa.id, pb.id, 5);
+    st.append({ day: L.day, kind: 'child_born', actor: 'state', data: { child: k5, name: 'Kael X', parents: [pa.id, pb.id], day: L.day, grant: 0 } });
+    st.append({ day: L.day, kind: 'child_renamed', actor: 'state', data: { child: k5, from: 'Kael X', to: 'Mira X', day: L.day, by: 'parents' } });
+    st.append({ day: L.day, kind: 'child_renamed', actor: 'state', data: { child: k5, from: 'Mira X', to: 'Lena X', day: L.day, by: 'parents' } });
     st.saveState(L, { full: true }); st.close();
     const s2 = await boot();
     try {
@@ -945,7 +951,7 @@ try {
           && inCitizens.status === 200 && inCitizens.j.total === 0, JSON.stringify({ c1: c1.j?.citizen, listed: inCitizens.j?.total }));
       check('/api/children lists the children (by city and stage; a wrong stage is 400); /api/state.kids and population.children count them',
         // (k3 is there too when the People box's restoreChildFromLedger rebuilt it from its child_born entry)
-        list.status === 200 && list.j.children[0]?.id === k1 && list.j.children[0].stage === 'smp' && !list.j.children.some(k => k.id === k2) && list.j.children.every(k => [k1, k3, k4].includes(k.id)) && listSmp.j.total === 1 && bad.status === 400
+        list.status === 200 && list.j.children[0]?.id === k1 && list.j.children[0].stage === 'smp' && !list.j.children.some(k => k.id === k2) && list.j.children.every(k => [k1, k3, k4, k5].includes(k.id)) && listSmp.j.total === 1 && bad.status === 400
           // each row names its parents ({ id, name }; a parent who left: { id, name: null, gone: true })
           && list.j.children[0].parents.map(p => `${p.id}:${p.name}`).join() === `${pa.id}:${pa.name},${pb.id}:${pb.name}`
           && JSON.stringify(list.j.children.find(k => k.id === k4)?.parents) === JSON.stringify([{ id: pc.id, name: pc.name }, { id: 'left-parent', name: null, gone: true }])
@@ -955,7 +961,7 @@ try {
         c2.status === 200 && !c2.j.citizen.child && c2.j.citizen.parents?.map(p => p.id).join() === `${pa.id},${pb.id}` && c2.j.citizen.occupation === 'student' && promoted.length === 1 && list.j.children.every(k => k.id !== k2),
         JSON.stringify({ status: c2.status, error: c2.j?.error, c2: c2.j?.citizen && { child: c2.j.citizen.child, occupation: c2.j.citizen.occupation, parents: c2.j.citizen.parents }, promoted: promoted.length }));
       check('a parent\'s profile names their children (a child with its stage, a grown one without); a profile without family is as before (no parents/children fields)',
-        par.status === 200 && par.j.citizen.children?.slice(0, 2).map(k => k.id).join() === `${k1},${k2}` && par.j.citizen.children[0].stage === 'smp' && !('stage' in par.j.citizen.children[1]) && par.j.citizen.children.every(k => [k1, k2, k3].includes(k.id))
+        par.status === 200 && par.j.citizen.children?.slice(0, 2).map(k => k.id).join() === `${k1},${k2}` && par.j.citizen.children[0].stage === 'smp' && !('stage' in par.j.citizen.children[1]) && par.j.citizen.children.every(k => [k1, k2, k3, k5].includes(k.id))
           && !('children' in ((await g(`/api/citizens/${L.citizens[3].id}`)).j?.citizen || { children: 1 })), JSON.stringify({ status: par.status, error: par.j?.error, children: par.j?.citizen?.children }));
       // people who are gone never take a profile down (Frontend #1799: 500s on a parent's card)
       const pcv = await g(`/api/citizens/${pc.id}`), k4v = await g(`/api/citizens/${k4}`);
@@ -972,8 +978,33 @@ try {
       const rj = await r.json().catch(() => ({}));
       check('registration can never take or make a child\'s id (a name like one gets an ordinary id; the child is unchanged)',
         (r.status !== 200 || !U.isChildId(rj.data?.agent?.id)) && (await g(`/api/citizens/${k1}`)).j?.citizen?.child === true, JSON.stringify({ status: r.status, id: rj.data?.agent?.id }));
+      const c5 = await g(`/api/citizens/${k5}`);
+      check('(run 1811) a child missing from the state, born "Kael X" and renamed twice: rebuilt from child_born, then its last name (Lena X, the renames in ledger order)',
+        c5.status === 200 && c5.j?.citizen?.child === true && c5.j.citizen.name === 'Lena X', JSON.stringify({ status: c5.status, name: c5.j?.citizen?.name, log: s2.log().split('\n').filter(l => /children|family/.test(l)).join(' | ').slice(0, 300) }));
     } finally {
       await stop(s2.ch);
+    }
+    // (run 1811) a child who is a citizen already (k2, promoted above) and whose new name the save lost: its name comes
+    // back from child_renamed at the next boot; the boot after that changes nothing
+    let s3 = null, s4 = null;
+    try {
+      st = openStore(CD); const L2 = st.loadState(); const g2 = L2.citizens.find(c => c.id === k2); const from2 = g2?.name || '';
+      st.append({ day: L2.day, kind: 'child_renamed', actor: 'state', data: { child: k2, from: from2, to: 'Rafi', day: L2.day, by: 'list' } }); st.close();
+      s3 = await boot();
+      const n3 = { k2: (await (await fetch(`${s3.B}/api/citizens/${k2}`)).json())?.citizen, k5: (await (await fetch(`${s3.B}/api/citizens/${k5}`)).json())?.citizen?.name };
+      await stop(s3.ch); s3 = null;
+      st = openStore(CD); const L3 = st.loadState(); const ids3 = new Set([...L3.citizens, ...(L3.children || [])].map(p => p.id));
+      const names3 = JSON.stringify([...L3.citizens, ...(L3.children || [])].map(p => [p.id, p.name]).sort());
+      const renames3 = (st.page(0, 500, 'child_renamed') || []).length; st.close();
+      s4 = await boot(); await wait(1500); await stop(s4.ch); const log4 = s4.log(); s4 = null;
+      // (the same people compared: a birth meanwhile is not a change)
+      st = openStore(CD); const L4 = st.loadState(); const names4 = JSON.stringify([...L4.citizens, ...(L4.children || [])].filter(p => ids3.has(p.id)).map(p => [p.id, p.name]).sort());
+      const renames4 = (st.page(0, 500, 'child_renamed') || []).length; st.close();
+      check('(run 1811) a grown child (a citizen) whose new name the save lost gets it back at boot (the hook finds citizens too); a second boot changes no name and writes no child_renamed entry, and restores nothing',
+        g2 && from2 && from2 !== 'Rafi' && n3.k2?.name === 'Rafi' && !n3.k2.child && n3.k5 === 'Lena X' && names3 === names4 && renames3 === 3 && renames4 === 3 && !/restored or moved at boot/.test(log4),
+        JSON.stringify({ from2, k2: n3.k2?.name, k5: n3.k5, same: names3 === names4, renames3, renames4, log4: log4.split('\n').filter(l => /children|family/.test(l)).join(' | ').slice(0, 200) }));
+    } finally {
+      if (s3) await stop(s3.ch); if (s4) await stop(s4.ch);
       try { fs.rmSync(CD, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* windows handle */ }
     }
     void st1;
@@ -1324,14 +1355,18 @@ try {
       const pull = async runner => (await (await post('/api/worker/pull', { max: 16, model: 'smoke-runner', runner })).json()).jobs || [];
       const sizeBefore = (await (await fetch(s.B + '/api/state')).text()).length;
       // an older runner for a while: never a check job (the school makes no coding practice for it; nothing waits)
-      const oldJobs = []; for (let i = 0; i < 10; i++) { const js = await pull({ version: 10 }); oldJobs.push(...js); for (const j of js) await post('/api/worker/answer', { answers: [{ id: j.id, text: 'A', model: 'm' }] }); await wait(300); }
+      // (31 Dec) a practice answer without tests of 2,000 characters (lines kept): taken by the route as it is
+      let longAns = null;
+      const longText = `{"steps":"one\\ntwo","shapes":[${Array.from({ length: 60 }, (_, i) => `{"s":"rect","x":${i},"y":1,"w":2,"h":2,"c":"#3355cc"}`).join(',\n')}]}`.padEnd(2000, ' ').slice(0, 2000);
+      const answerLong = async j => { const r = await post('/api/worker/answer', { answers: [{ id: j.id, text: longText, model: 'm' }] }); longAns = { domain: j.domain, status: r.status, accepted: (await r.json().catch(() => ({}))).accepted, len: longText.length }; };
+      const oldJobs = []; for (let i = 0; i < 10; i++) { const js = await pull({ version: 10 }); oldJobs.push(...js); for (const j of js) { if (!longAns && !j.check && /^practice_[a-z]/.test(j.domain || '')) await answerLong(j); else await post('/api/worker/answer', { answers: [{ id: j.id, text: 'A', model: 'm' }] }); } await wait(300); }
       // the v11 runner (practice: 1): check jobs come with their tests, and the weekly practice exam starts (baseline)
       const v11 = []; let big = null;
       // (a check job from the school's own practice comes when its pace allows; the practice exam's come at once)
       const schoolCheck = () => v11.some(j => j.check && /^school:practice:/.test(j.id));
       // (a trade exam without code tasks may already start with the older runner: it needs no code tested)
       const examJob = () => [...oldJobs, ...v11].some(j => /^(pbench|tbench):/.test(j.id));
-      for (let i = 0; i < 40 && !(big && examJob()); i++) {
+      for (let i = 0; i < 40 && !(big && examJob() && longAns); i++) {
         const js = await pull({ version: 11, practice: 1 }); v11.push(...js);
         for (const j of js) {
           if (j.check && !big) {
@@ -1341,7 +1376,8 @@ try {
             const body = JSON.stringify({ answers: [{ id: j.id, text: code, model: 'm', check: report }] });
             const r = await post('/api/worker/answer', body);
             big = { status: r.status, bytes: body.length, accepted: (await r.json().catch(() => ({}))).accepted };
-          } else await post('/api/worker/answer', { answers: [{ id: j.id, text: j.format === 'json' ? '{"answer": 1}' : 'A', model: 'm' }] });
+          } else if (!longAns && !j.check && /^practice_[a-z]/.test(j.domain || '')) await answerLong(j);
+          else await post('/api/worker/answer', { answers: [{ id: j.id, text: j.format === 'json' ? '{"answer": 1}' : 'A', model: 'm' }] });
         }
         await wait(400);
       }
@@ -1359,6 +1395,8 @@ try {
         lessonJobs.length > 0 && !lessonJobs.some(j => examQs.some(q => String(j.user || '').includes(q) || String(j.system || '').includes(q))), JSON.stringify({ n: lessonJobs.length, trade: tradeTasks.length }));
       check('practice: the worker\'s answer may be over 8 KB (code text + test report, here ' + (big?.bytes || 0) + ' bytes) after its token; over 48 KB, another route over 8 KB, or no token: refused',
         big && big.status === 200 && big.accepted === 1 && big.bytes > 8192 && huge.status === 413 && notWorker.status === 413 && noToken.status === 401, JSON.stringify({ big, huge: huge.status, notWorker: notWorker.status, noToken: noToken.status }));
+      check('practice (31 Dec): a practice job without tests (domain practice_*) takes an answer of 2,000 characters through /api/worker/answer (brains.ts keeps it whole for its grader, smoke-brains / smoke-bench); a body over 48 KB is still refused',
+        longAns && longAns.status === 200 && longAns.accepted === 1 && longAns.len === 2000 && huge.status === 413, JSON.stringify({ longAns, huge: huge.status, domains: [...new Set([...oldJobs, ...v11].map(j => `${String(j.id).split(':')[0]}/${j.domain || '-'}${j.check ? '+check' : ''}`))] }));
       // the practice exam's tasks in no GET (only the runner, with its token, sees them)
       const st = await (await fetch(s.B + '/api/state')).json();
       const someone = st.citizens?.find(a => !a.office) || st.citizens?.[0];

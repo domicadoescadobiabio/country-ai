@@ -200,7 +200,7 @@ export function makeLLM(cfg: Record<string, any>, log: (kind: string, text: stri
     if (paused) usage.openrouterPaused!.skipped++;
     if (hasClaude && route !== 'openrouter') { // OpenRouter failed: the agent still thinks, with Claude
       usage.fallbacks++; lastCost = 0;
-      text = cleanText(await askClaude({ system, user, model: cfg.claudeModel, effort }), 900);
+      text = cleanText(await askClaude({ system, user, model: cfg.claudeModel, effort }), maxText); // (a practice's maxText too, 31 Dec)
       return { text: text || null, via: `claude:${cfg.claudeModel} (fallback)`, cost: cost + lastCost };
     }
     return { text: null, via: 'offline', cost };

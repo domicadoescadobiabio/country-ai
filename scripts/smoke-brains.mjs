@@ -821,6 +821,37 @@ try {
     workerAnswer('q-nochk', 'line one\nline two ' + 'x'.repeat(2000), 'm', fakes.passOverTotal);
     const g5 = await think(qctx, cit('p5'), 'q-nochk', { system: 's', user: 'u', kind: 'life', paid: false });
     check('practice: any other job is unchanged (one line, at most 900 characters, no check field)', g5?.text?.length === 900 && !g5.text.includes('\n') && !('check' in g5), JSON.stringify({ len: g5?.text?.length }));
+    // (31 Dec, a bug in production: the designer's first exam 0/10) a practice's answer without tests (domain
+    // practice_*: a drawing, a melody, a plan...) is JSON up to 900 tokens: kept whole up to 4,000 characters, its lines
+    // kept; every other answer still one line of 900; a giant one cut at 4,000 (and the route refuses a body over 48 KB)
+    {
+      const obj = { steps: '', shapes: Array.from({ length: 20 }, (_, i) => ({ s: 'rect', x: i * 9, y: 20 + i, w: 30, h: 20, c: '#3355cc' })) };
+      obj.steps = 'a'.repeat(2000 - JSON.stringify(obj, null, 1).length); const drawing = JSON.stringify(obj, null, 1);
+      _resetLocal(); workerPull(0, null, v11);
+      const ask = (who, qid, kind, domain) => think(qctx, cit(who), qid, { system: 's', user: 'Draw it', kind, format: 'json', paid: false, domain, distill: false });
+      const jobs = [['p6', 'q-long-des', 'bench', 'practice_designer', drawing], ['p7', 'q-long-life', 'life', null, 'line one\n' + 'y'.repeat(1991)], ['p8', 'q-long-giant', 'train', 'practice_designer', 'z'.repeat(50000)],
+        ['p9', 'q-long-trade', 'train', 'trade_designer', drawing], ['p10', 'q-long-caps', 'train', 'practice_Designer', drawing], ['p11', 'q-long-bare', 'train', 'practice_', drawing], ['p12', 'q-long-poster', 'train', 'practice_design', drawing]];
+      for (const [who, qid, kind, domain] of jobs) await ask(who, qid, kind, domain);
+      workerPull(16, null, v11);
+      for (const [, qid, , , text] of jobs) workerAnswer(qid, text, 'm');
+      const out = {}; for (const [who, qid, kind, domain] of jobs) out[qid] = (await ask(who, qid, kind, domain))?.text || '';
+      let parsed = null; try { parsed = JSON.parse(out['q-long-des']); } catch { parsed = null; }
+      check('practice (31 Dec): an answer of 2,000 characters to a practice_designer job comes back whole (its lines kept, valid JSON, every shape) and so does practice_design; a life answer of 2,000 is still cut to one line of 900; a giant one (50,000) is cut at 4,000; another prefix, capitals or practice_ alone stay at 900',
+        drawing.length === 2000 && drawing.includes('\n') && out['q-long-des'] === drawing && parsed?.shapes?.length === 20 && out['q-long-poster'] === drawing
+          && out['q-long-life'].length === 900 && !out['q-long-life'].includes('\n') && out['q-long-giant'].length === 4000
+          && out['q-long-trade'].length === 900 && out['q-long-caps'].length === 900 && out['q-long-bare'].length === 900,
+        JSON.stringify(Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.length]))));
+      // the paid path (the President's and the Vice President's trade practice, kind 'trade'; or a practice_* domain):
+      // room for 900 tokens, the text kept up to 4,000, never remembered; any other paid thought as before
+      _resetLocal(); _setLocalOffline();
+      const seen = []; const lctx = { S: { ...qS, foundedAt: Date.now() - 3600000 }, cfg: { dailyBudgetUsd: 25, dayMs: 86400000 }, llm: { enabled: true, askDetailed: async args => { seen.push(args); return { text: args.maxText ? `${drawing}`.slice(0, args.maxText) : 'short', via: 'openrouter:test', cost: 0.001 }; } } };
+      const rT = await think(lctx, cit('lp1'), 'q-trade-paid', { system: 's', user: 'Draw the kite (mkx-trade-q).', kind: 'trade', format: 'json', paid: true, effort: 'low', distill: false });
+      const rD = await think(lctx, cit('lp2'), 'q-dec-paid', { system: 's', user: 'Decide.', kind: 'decision' });
+      check('practice (31 Dec): a paid trade practice asks for 900 tokens and keeps the answer whole up to 4,000 characters (never remembered in the state); any other paid thought asks as before',
+        rT.text === drawing && seen[0]?.maxText === 4000 && seen[0]?.maxTokens === 900 && rD.text === 'short' && !('maxText' in (seen[1] || {})) && !('maxTokens' in (seen[1] || {})) && !JSON.stringify(lctx.S).includes('mkx-trade-q'),
+        JSON.stringify({ t: rT.text?.length, args: seen.map(a => [a.maxText, a.maxTokens]) }));
+      _resetLocal();
+    }
     // the dataset: a practice that passed its tests is kept with its lines; the practice exam's tasks never are
     const kept = []; const pctx = { S: { day: 1 }, cfg: {}, trainExample: e => { kept.push(e); return kept.length; } };
     B._resetPracticeBenchQuestions();
