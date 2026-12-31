@@ -710,24 +710,26 @@ const scrub = (s, max) => cleanText(String(s ?? '').replace(SECRETISH, '[redacte
 // case and spacing normalised) is hashed, and a question already kept is refused as a duplicate.
 // domain: the field of study, for one LoRA per field (math, biology, law...): given, or read from purpose
 // "school:<field>"; letters, digits and _ only, else 'general'. teacher_kind (claude / openrouter) comes from teacherEngine.
-const DOMAIN_RE = /^[a-z][a-z0-9_]{0,23}$/;
+// (profesi-50: practice_<trade> reaches 31 characters, e.g. practice_air_traffic_controller)
+const DOMAIN_RE = /^[a-z][a-z0-9_]{0,39}$/;
 export const cleanDomain = d => { const s = String(d ?? '').trim().toLowerCase(); return DOMAIN_RE.test(s) ? s : null; };
 // exported for ctx.trainKnown (server.mjs): the school asks before paying a teacher whether the question is kept already
 export const questionHash = q => crypto.createHash('sha256').update(String(q).split(/\n\s*[A-D]\)\s/)[0].toLowerCase().replace(/\s+/g, ' ').trim()).digest('hex');
 function datasetStats(ctx) { const T = trainBudgetState(ctx); return (T.dataset ||= { kept: 0, unverified: 0, wrong: 0, duplicate: 0 }); }
-// the practice exam's tasks (db/practice-bench.jsonl, pelajaran-praktik P6) never become training examples, whoever
-// passes them: their question texts, read once (a missing file: nothing to refuse)
-let BENCH_QS: string[] | null = null;
+// the practice exam's tasks (db/practice-bench.jsonl, pelajaran-praktik P6) and the trade exam's (db/trade-bench.jsonl,
+// pelajaran-profesi) never become training examples, whoever passes them: their question texts, read once (a missing
+// file: nothing to refuse from it; the trade file is tried again until it exists, the People box writes it)
+let BENCH_QS: string[] | null = null; let TRADE_QS_SEEN = false; let BENCH_QS_AT = 0;
 export function practiceBenchQuestions() {
-  if (BENCH_QS) return BENCH_QS;
+  if (BENCH_QS && (TRADE_QS_SEEN || Date.now() - BENCH_QS_AT < 60000)) return BENCH_QS;
+  BENCH_QS_AT = Date.now();
   const out: string[] = [];
-  try {
-    const f = process.env.PRACTICE_BENCH_FILE || new URL('../db/practice-bench.jsonl', import.meta.url);
-    for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) { if (!line.trim()) continue; try { const x = JSON.parse(line); if (typeof x?.q === 'string' && x.q.length >= 40) out.push(x.q.slice(0, 200)); } catch { /* a bad line */ } }
-  } catch { /* no file */ }
+  const read = (f: any) => { let ok = false; try { for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) { ok = true; if (!line.trim()) continue; try { const x = JSON.parse(line); if (typeof x?.q === 'string' && x.q.length >= 40) out.push(x.q.slice(0, 200)); } catch { /* a bad line */ } } } catch { /* no file */ } return ok; };
+  read(process.env.PRACTICE_BENCH_FILE || new URL('../db/practice-bench.jsonl', import.meta.url));
+  TRADE_QS_SEEN = read(process.env.TRADE_BENCH_FILE || new URL('../db/trade-bench.jsonl', import.meta.url));
   return (BENCH_QS = out);
 }
-export const _resetPracticeBenchQuestions = () => { BENCH_QS = null; }; // tests
+export const _resetPracticeBenchQuestions = () => { BENCH_QS = null; TRADE_QS_SEEN = false; BENCH_QS_AT = 0; }; // tests
 export function saveExample(ctx, { question, teacher, explanation = '', student = '', score = null, teacherEngine = '', studentEngine = '', purpose = 'train', domain = null, answerKey = null, verified = null } = {} as any) {
   // a practice example holds code: its lines are kept (secrets masked the same way); every other example is one line
   const lines = verified === 'tests';
@@ -745,11 +747,12 @@ export function saveExample(ctx, { question, teacher, explanation = '', student 
   } else if (verified === 'rubric' && sc != null) how = 'rubric';
   else if (verified === 'format') how = 'format'; // a behaviour example: the caller checked it has the shape a citizen's answer must have
   // a practice that passed its tests (pelajaran-praktik P6): the tests are the check, in a practice domain only
-  else if (verified === 'tests' && /^practice_(code|math|accounting|design)$/.test(String(domain ?? ''))) how = 'tests';
+  // (a practice subject, or one of the 54 trades: practice_<id>, plain ids only)
+  else if (verified === 'tests' && /^practice_[a-z][a-z_]{1,30}$/.test(String(domain ?? ''))) how = 'tests';
   else { D.unverified++; return false; }
   const pur = scrub(purpose, 30) || 'train';
   // the practice exam never trains the brain it measures (by purpose, and by its tasks' own words)
-  if (/^(bench|practice-bench|pbench)\b/i.test(pur) || practiceBenchQuestions().some(bq => String(question).includes(bq))) { D.bench = (D.bench || 0) + 1; return false; }
+  if (/^(bench|practice-bench|pbench|tbench|trade-bench)\b/i.test(pur) || practiceBenchQuestions().some(bq => String(question).includes(bq))) { D.bench = (D.bench || 0) + 1; return false; }
   const dom = cleanDomain(domain) || cleanDomain(pur.match(/^school:([a-z0-9_]+)/i)?.[1]) || 'general';
   const eng = scrub(teacherEngine, 80);
   const kind = /^claude:/.test(eng) ? 'claude' : /^openrouter:/.test(eng) ? 'openrouter' : 'other';

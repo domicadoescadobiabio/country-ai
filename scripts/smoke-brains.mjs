@@ -832,6 +832,15 @@ try {
     const s4 = saveExample(pctx, { question: 'You are Y.\nanother', teacher: code, purpose: 'bench', domain: 'practice_code', verified: 'tests', score: 1 });
     check('practice: saveExample keeps a practice that passed its tests (verified tests, a practice_* domain, the code\'s lines kept); tests outside a practice domain, a practice exam task and the exam\'s purpose are refused',
       s1 === true && kept[0]?.verified === 'tests' && kept[0].domain === 'practice_code' && kept[0].teacher.includes('\n  let n = 0;') && s2 === false && s3 === false && s4 === false && kept.length === 1, JSON.stringify({ s1, s2, s3, s4, n: kept.length }));
+    // (#2002, profesi-50) a trade practice that passed its tests is kept for every one of the 54 trades, its domain whole
+    // (practice_air_traffic_controller is 31 characters); a domain that is not practice_<plain id> is not a tests example
+    const { TRADE_IDS: T54 } = await import('../src/bench.ts');
+    const k54 = []; const tctx = { S: { day: 2 }, cfg: {}, trainExample: e => { k54.push(e); return k54.length; } };
+    const r54 = T54.map(id => [id, saveExample(tctx, { question: `You are X, a ${id}.\nA lesson of your trade number ${id}.`, teacher: `{"steps":"ok","answer":"${id}"}`, purpose: `trade:${id}`, domain: `practice_${id}`, verified: 'tests', score: 1 })]);
+    const bad = ['practice_', 'practice_Bad-Id', 'practice_a;b', 'trade_doctor', 'practice_' + 'x'.repeat(40)].map(d => saveExample(tctx, { question: `q ${d}`, teacher: 't', purpose: 'p', domain: d, verified: 'tests', score: 1 }));
+    check('practice (#2002): saveExample keeps a passed trade practice for all 54 trades with its domain practice_<trade> whole (the longest 31 characters); practice_ alone, odd characters, another prefix or an over-long id are refused',
+      T54.length === 54 && r54.every(([, ok]) => ok === true) && k54.length === 54 && k54.every((e, i) => e.domain === `practice_${T54[i]}` && e.verified === 'tests') && k54.some(e => e.domain === 'practice_air_traffic_controller') && bad.every(x => x === false),
+      JSON.stringify({ refused: r54.filter(([, ok]) => !ok).map(([id]) => id), kept: k54.length, bad }));
     _resetLocal();
   }
   const { cleanRunner: cr } = await import('../src/brains.ts');

@@ -106,6 +106,14 @@ export interface LoveCounts {
   adoptions: { asked: number; trials: number; official: number; ended: number; left: number };
   identityAsked: number;
 }
+/** pelajaran-profesi + profesi-50: the 54 trades (ids in src/bench.ts TRADE_GROUPS), a trade exam's result, a drawing
+ *  (shapes on a 400 x 300 canvas, colours #rrggbb; an animator's has 4 frames instead), a melody (MIDI pitches, beats) */
+export type TradeId = string;
+export interface TradeBenchEntry { day: number; date: string; ok: number; n: number; clean: { ok: number; n: number }; baseline?: boolean; model: string | null; minutes: number }
+export type DrawingShape = { s: 'rect'; x: number; y: number; w: number; h: number; c: string; n?: string } | { s: 'circle'; x: number; y: number; r: number; c: string; n?: string }
+  | { s: 'tri'; p: number[]; c: string; n?: string } | { s: 'line'; x1: number; y1: number; x2: number; y2: number; w: number; c: string; n?: string };
+export interface Drawing { id: string; title: string; bg: string; shapes?: DrawingShape[]; frames?: [DrawingShape[], DrawingShape[], DrawingShape[], DrawingShape[]]; by: { id: string; name: string } | null; day: number; guess: { asked: number; right: number } }
+export interface Melody { id: string; title: string; bpm: number; notes: { p: number; d: number }[]; by: { id: string; name: string } | null; day: number }
 /** sebab-akibat (src/effort.ts, the People box): a citizen's own effort record, a few dozen bytes. PRIVATE as stored
  *  (codes and counters); the public form is effortOf() on /api/citizens/:id */
 export interface EffortRecord { w: string; t: number; nx: number; s: number[]; q: number; rc?: number; y?: string; h?: string; f?: number; k?: number; ac?: number; [k: string]: unknown }
@@ -269,6 +277,16 @@ export interface State {
   children: Citizen[];
   /** the children's numbers, under 2 KB whatever their count (src/daily.ts keeps them): births, by stage, learning */
   kids?: { v: number; births?: { total: number; day?: number; today?: number }; byStage?: Record<string, number>; measure?: any };
+  /** pelajaran-praktik / pelajaran-profesi (src/practice.ts P(), src/trades.ts TR()): the school's practice record; tr =
+   *  the trades: by[<trade>] counters and bench (each trade exam's results, written by src/bench.ts), drawings = the
+   *  designers' drawings (published only through server.mjs drawingOut, checked again) */
+  practice?: { byKind?: Record<string, any>; creations?: any[]; posters?: any[]; bench?: any[];
+    tr?: { by?: Partial<Record<TradeId, { bench?: TradeBenchEntry[]; [k: string]: unknown }>>; drawings?: Drawing[]; melodies?: Melody[]; [k: string]: unknown }; [k: string]: unknown };
+  /** the weekly practice exam's run (src/bench.ts PB): ids and outcomes only, never a task; lastAskAt = the shared pace */
+  practiceBench?: { run: any; lastDay: number | null; runs: number; status?: string; lastAskAt?: number };
+  /** the trade exam's run (src/bench.ts TB): one trade at a time, ids and outcomes only; last = each trade's last exam day */
+  tradeBench?: { run: { trade: TradeId; day: number; startedAt: number; baseline: boolean; open: string[]; out: Record<string, 'ok' | 'fail'>; tries: Record<string, number> } | null;
+    last: Partial<Record<TradeId, number>>; runs: number; status?: string; today?: { day: number; started: number } };
   /** sebab-akibat (src/effort.ts E()): today's and this week's counters, the pay scale and school mean, the published view;
    *  /api/state.effort is effortView() of it */
   effort?: { since?: number | null; today?: { day: number; living: number; courses: number; wages: number }; week?: { from: number; changed: number };

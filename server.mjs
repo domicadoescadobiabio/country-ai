@@ -22,7 +22,7 @@ import { placeView as governmentPlace } from './src/president.ts'; // government
 import { placeView as peoplePlace, nowDoing, staffOnDuty } from './src/daily.ts'; // the people's buildings, the robot card and who is on duty (People box)
 import { jobOf, jobCounts, ALL_JOB_IDS, newsFeed } from './src/daily.ts'; // jobs and Republic News (People box, src/jobs.ts and src/news.ts)
 import { applyPolicies, policyList, policySummary, repairPolicyGrades } from './src/policies.ts'; // free policies (Nation box)
-import { benchTick, benchView, benchSummary, practiceBenchTick, practiceBenchStatus } from './src/bench.ts'; // the daily fixed exam of the local brain, and the weekly practice exam (Nation box)
+import { benchTick, benchView, benchSummary, practiceBenchTick, practiceBenchStatus, tradeBenchTick, tradeBenchStatus, TRADE_IDS, TRADE_GROUPS, TRADE_GROUP_OF, tradeTitle, tradesOn } from './src/bench.ts'; // the daily fixed exam of the local brain, and the weekly practice exam (Nation box)
 import { practiceOf, practiceView, FIELD_OF as PRACTICE_FIELD_OF } from './src/practice.ts'; // pelajaran-praktik: a citizen's "can do" levels on their profile, the school's gallery (People box)
 import { aspirationsTick, aspirationList, aspirationSummary, citizenAspirations, TOPICS as ASPIRATION_TOPICS, ASPIRATION_LIMITS } from './src/aspirations.ts'; // the people's aspirations (Nation box)
 import { creativeView as makersCreative } from './src/makers.ts'; // the creative numbers (People box, kreatif K8)
@@ -297,7 +297,7 @@ function liveState() {
   // stream: while school carries any of it, school stays on /api/state and ?parts=school only. Never a cut copy: the
   // page lays each key of an event whole over what /api/state gave it, so a school without its gallery would erase it
   const pr = c.school?.practice;
-  const gallery = pr && typeof pr === 'object' && ((Array.isArray(pr.creations) && pr.creations.length) || (Array.isArray(pr.posters) && pr.posters.length));
+  const gallery = pr && typeof pr === 'object' && ((Array.isArray(pr.creations) && pr.creations.length) || (Array.isArray(pr.posters) && pr.posters.length) || (Array.isArray(pr.drawings) && pr.drawings.length) || Number(pr.gallery?.drawings) > 0);
   let size = JSON.stringify(out).length;
   for (const k of Object.keys(c).sort()) {
     if (k in out || (k === 'school' && gallery)) continue;
@@ -483,15 +483,23 @@ function knowsOf(a) {
     const lv = fieldLevel(fieldSkill(a, f)); return [s, Number.isInteger(lv) && lv >= 1 && lv <= 5 ? lv : null];
   }));
 }
+// the citizen's trade (pelajaran-profesi stage 1, a.pr.t = { id, l, w, k }): { id, title, level 1-5 } of a known trade
+// only (the streak, the count and older trades in a.pr.told never leave); null with TRADES=off or without one
+// (the 54 trades of profesi-50.md: only those ids, the title from the trades module or the id in words)
+function tradeOfProfile(a) {
+  const t = a?.pr?.t; if (!tradesOn() || !t || typeof t !== 'object' || typeof t.id !== 'string' || !TRADE_IDS.includes(t.id)) return null;
+  const l = Number(t.l); return { id: t.id, title: tradeTitle(t.id), level: Number.isInteger(l) && l >= 1 && l <= 5 ? l : 1 };
+}
 function practiceSafe(a) {
-  let levels = null, knows = null;
+  let levels = null, knows = null, trade = null;
   try {
     const l = practiceOf(a)?.levels; const n = x => (Number.isInteger(x) && x >= 1 && x <= 5 ? x : 1);
     if (l) levels = { code: n(l.code), math: n(l.math), accounting: n(l.accounting), design: n(l.design) };
   } catch { levels = null; }
   try { knows = knowsOf(a); } catch { knows = null; }
+  try { trade = tradeOfProfile(a); } catch { trade = null; }
   const anyKnows = knows && Object.values(knows).some(v => v != null);
-  return levels || anyKnows ? { levels, knows: knows || { code: null, math: null, accounting: null, design: null } } : null;
+  return levels || anyKnows || trade ? { levels, knows: knows || { code: null, math: null, accounting: null, design: null }, trade } : null;
 }
 // sebab-akibat on a profile (src/effort.ts effortOf): only its two fixed keys, and never an error on a profile (a child,
 // a held citizen, an odd record: effort null with a short note)
@@ -712,6 +720,8 @@ async function step() {
     try { await benchTick(ctx); } catch (e) { logActivity('state', `bench: ${String(e?.message || e).slice(0, 80)}`); }
     // the weekly practice exam (pelajaran-praktik P6): at most 2 tasks a minute, local and free only, code to a runner that tests it
     try { await practiceBenchTick(ctx); } catch (e) { logActivity('state', `practice exam: ${String(e?.message || e).slice(0, 80)}`); }
+    // the trade exam (pelajaran-profesi stage 1): each trade's first exam before its lessons, then weekly; the same pace
+    try { await tradeBenchTick(ctx); } catch (e) { logActivity('state', `trade exam: ${String(e?.message || e).slice(0, 80)}`); }
     await timed('census', () => census());
     await timed('emitState', () => emitState()); // at most every SSE_STATE_MS, small, only when something changed
     emitNews(); // new Republic News headlines, as they are published
@@ -886,8 +896,140 @@ const GALLERY_IN_STATE = 4;
 // most once a minute (a pass over the citizens for the levels)
 let practiceCacheS = { at: 0, view: null };
 function practiceFull() {
-  if (!practiceCacheS.view || Date.now() - practiceCacheS.at > 60000) { let v = null; try { v = practiceView(S); } catch { v = null; } practiceCacheS = { at: Date.now(), view: v }; }
+  if (!practiceCacheS.view || Date.now() - practiceCacheS.at > 60000) {
+    let v = null; try { v = practiceView(S); } catch { v = null; }
+    // (pelajaran-profesi) up to DRAWINGS_FULL drawings and the trades, both checked again on the way out
+    // (profesi-50) all 54 trades' rows, the animators' 4-frame drawings among the drawings, and the melodies
+    if (v && typeof v === 'object') v = { ...v, drawings: drawingsOut(galleryList(v.drawings, storedDrawings()), DRAWINGS_FULL), trades: tradesOut(v.trades),
+      melodies: melodiesOut(galleryList(v.melodies, storedMelodies()), MELODIES_FULL) };
+    practiceCacheS = { at: Date.now(), view: v };
+  }
   return practiceCacheS.view;
+}
+// ---- a citizen's drawing on its way out (pelajaran-profesi, the designer's trade): the server assembles it from
+// plain shapes, and checks them again here whatever the store holds: only rect / circle / tri / line, every number
+// finite and clamped to the 400 x 300 canvas, every colour #rgb or #rrggbb (made #rrggbb), at most 24 shapes; a shape
+// that fails is left out, a drawing with none is left out. Never markup, never a label (n), never the brief
+const DRAWINGS_FULL = 24, DRAWINGS_IN_STATE = 4, SHAPES_MAX = 24;
+// where the trades keep them (src/trades.ts TR: S.practice.tr), for a view that does not carry them (TRADES on only)
+const storedDrawings = () => (tradesOn() && Array.isArray(S.practice?.tr?.drawings) ? S.practice.tr.drawings : []);
+// the gallery is read where the trades keep it (all its fields, an animator's frames too), else from the view; either
+// way it is checked again on the way out
+const galleryList = (fromView, stored) => (stored.length ? stored : Array.isArray(fromView) ? fromView : []);
+const COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+const colourOut = c => { if (typeof c !== 'string' || !COLOR_RE.test(c)) return null; let h = c.slice(1).toLowerCase(); if (h.length === 3) h = h.split('').map(x => x + x).join(''); return `#${h}`; };
+const numOut = (v, lo, hi) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(Math.min(hi, Math.max(lo, v)) * 10) / 10 : null);
+function shapeOut(x) {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const c = colourOut(x.c); if (!c) return null;
+  const all = (...v) => (v.some(n => n === null) ? null : v);
+  if (x.s === 'rect') { const v = all(numOut(x.x, 0, 400), numOut(x.y, 0, 300), numOut(x.w, 0, 400), numOut(x.h, 0, 300)); return v && { s: 'rect', x: v[0], y: v[1], w: v[2], h: v[3], c }; }
+  if (x.s === 'circle') { const v = all(numOut(x.x, 0, 400), numOut(x.y, 0, 300), numOut(x.r, 0, 300)); return v && { s: 'circle', x: v[0], y: v[1], r: v[2], c }; }
+  if (x.s === 'tri') { if (!Array.isArray(x.p) || x.p.length !== 6) return null; const p = x.p.map((n, i) => numOut(n, 0, i % 2 ? 300 : 400)); return p.includes(null) ? null : { s: 'tri', p, c }; }
+  if (x.s === 'line') { const v = all(numOut(x.x1, 0, 400), numOut(x.y1, 0, 300), numOut(x.x2, 0, 400), numOut(x.y2, 0, 300), numOut(x.w ?? 2, 0.5, 20)); return v && { s: 'line', x1: v[0], y1: v[1], x2: v[2], y2: v[3], w: v[4], c }; }
+  return null;
+}
+// a title as plain text: tags and any < > taken out, then cleaned like every public place text
+const plainTitle = (t, n) => placeText(String(t ?? '').replace(/<[^>]*>/g, '').replace(/[<>]/g, ''), n);
+// (profesi-50) an animator's drawing has exactly 4 frames, each 1-24 shapes checked like any drawing's: { frames } in
+// place of { shapes }; a frame left without a good shape, or not 4 frames, and the whole drawing is left out
+const FRAMES = 4;
+// (Frontend #1985) one gallery of every kind: drawing | animation | plan | layout | melody (anything else: drawing). Each
+// goes out with its own body, checked: shapes (a plan's rooms keep their name n, plain text, at most 16 characters),
+// an animation's 4 frames, a melody's notes and bpm
+const DRAW_KINDS = new Set(['drawing', 'animation', 'plan', 'layout', 'melody']);
+const roomName = n => { const t = String(n ?? '').replace(/<[^>]*>/g, '').replace(/[<>"'`&]/g, '').replace(/\s+/g, ' ').trim().slice(0, 16); return /^[\p{L}\p{N} .'-]{1,16}$/u.test(t) ? t : null; };
+function drawingOut(d) {
+  if (!d || typeof d !== 'object' || typeof d.id !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(d.id)) return null;
+  const kind = DRAW_KINDS.has(d.kind) ? d.kind : Array.isArray(d.frames) ? 'animation' : Array.isArray(d.notes) ? 'melody' : 'drawing';
+  const shapesOf = (list, labels = false) => (Array.isArray(list) ? list.slice(0, SHAPES_MAX).map(x => { const s = shapeOut(x); if (s && labels) { const n = roomName(x.n); if (n) s.n = n; } return s; }).filter(Boolean) : []);
+  let body;
+  if (kind === 'animation') {
+    if (!Array.isArray(d.frames) || d.frames.length !== FRAMES) return null;
+    const frames = d.frames.map(f => shapesOf(f)); if (frames.some(f => !f.length)) return null;
+    body = { frames };
+  } else if (kind === 'melody') {
+    const m = melodyBody(d); if (!m) return null;
+    body = m;
+  } else {
+    const shapes = shapesOf(d.shapes, kind === 'plan'); if (!shapes.length) return null;
+    body = { shapes };
+    // (Frontend #2006) a layout's phone page: checked exactly like its shapes (same kinds, canvas, colours, at most 24);
+    // none good, or none given: no phone (the laptop page still goes out)
+    if (kind === 'layout') { const phone = shapesOf(d.phone); if (phone.length) body.phone = phone; }
+  }
+  const asked = Number.isInteger(d.guess?.asked) && d.guess.asked >= 0 ? Math.min(d.guess.asked, 1e6) : 0;
+  const right = Number.isInteger(d.guess?.right) && d.guess.right >= 0 ? Math.min(d.guess.right, asked) : 0;
+  // (Frontend #2006) the trade it was made in: only an id of the 54 trades, else left out
+  const trade = typeof d.trade === 'string' && TRADE_IDS.includes(d.trade) ? { trade: d.trade } : {};
+  return { id: d.id, kind, title: plainTitle(d.title, 60), bg: colourOut(d.bg) || (kind === 'melody' ? '#0f172a' : '#ffffff'), ...body, ...trade, by: personRef(d.by?.id), day: Number.isInteger(d.day) ? d.day : null, guess: { asked, right } };
+}
+// ---- (profesi-50) a street musician's melody on its way out: numbers only. bpm a whole number 40-240 (100 when
+// missing), 4-64 notes, each { p: a MIDI pitch 21-108 (a whole number), d: beats 0.125-8 (in eighths of a beat) };
+// a note given as [p, d] is read the same; a note that fails is left out, a melody under 4 good notes is left out
+const MELODIES_FULL = 24, NOTES_MAX = 64;
+const storedMelodies = () => (tradesOn() && Array.isArray(S.practice?.tr?.melodies) ? S.practice.tr.melodies : []);
+// (a rest: p null, its length kept)
+function noteOut(n) {
+  const p = Array.isArray(n) ? n[0] : n?.p, d = Array.isArray(n) ? n[1] : n?.d;
+  if ((p !== null && (!Number.isInteger(p) || p < 21 || p > 108)) || typeof d !== 'number' || !Number.isFinite(d) || d < 0.125 || d > 8) return null;
+  return { p, d: Math.round(d * 8) / 8 };
+}
+// a melody's checked body: 4-64 notes of which at least 4 sounded, bpm 40-240 (100 when not a whole number in range)
+function melodyBody(m) {
+  if (!Array.isArray(m?.notes)) return null;
+  const notes = m.notes.slice(0, NOTES_MAX).map(noteOut).filter(Boolean); if (notes.filter(x => x.p !== null).length < 4) return null;
+  return { bpm: Number.isInteger(m.bpm) && m.bpm >= 40 && m.bpm <= 240 ? m.bpm : 100, notes };
+}
+function melodyOut(m) {
+  if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(m.id)) return null;
+  const b = melodyBody(m); if (!b) return null;
+  return { id: m.id, kind: 'melody', title: plainTitle(m.title, 60), ...b, by: personRef(m.by?.id), day: Number.isInteger(m.day) ? m.day : null };
+}
+function melodiesOut(list, n) {
+  const out = []; if (!Array.isArray(list)) return out;
+  for (const m of list.slice(0, 200)) { const x = melodyOut(m); if (x) out.push(x); if (out.length >= n) break; }
+  return out;
+}
+// the newest n drawings that pass (a bad one is skipped, not counted), looking at no more than 200
+function drawingsOut(list, n) {
+  const out = []; if (!Array.isArray(list)) return out;
+  for (const d of list.slice(0, 200)) { const x = drawingOut(d); if (x) out.push(x); if (out.length >= n) break; }
+  return out;
+}
+// the trades' view (practiceView, the People box): numbers and the fixed ids only; each trade's exam results from
+// S.practice.tr.by[<trade>].bench (src/bench.ts writes them there) when the view does not carry them
+function tradesOut(list) {
+  const nn = v => (Number.isInteger(v) && v >= 0 ? Math.min(v, 1e9) : 0);
+  const stored = Object.fromEntries(TRADE_IDS.map(id => [id, S.practice?.tr?.by?.[id]?.bench]).filter(([, b]) => Array.isArray(b) && b.length));
+  const benchOut = b => (Array.isArray(b) ? b.slice(-20).map(e => ({ day: Number.isInteger(e?.day) ? e.day : null, ok: nn(e?.ok), n: nn(e?.n), clean: { ok: nn(e?.clean?.ok), n: nn(e?.clean?.n) }, ...(e?.baseline ? { baseline: true } : {}) })) : []);
+  const byId = new Map((Array.isArray(list) ? list : []).filter(t => t && TRADE_IDS.includes(t.id)).map(t => [t.id, t]));
+  return TRADE_IDS.filter(id => byId.has(id) || Array.isArray(stored[id])).map(id => {
+    const t = byId.get(id) || {};
+    return { id, title: placeText(t.title, 40) || tradeTitle(id), group: TRADE_GROUP_OF[id] || null, people: nn(t.people), levels: Array.isArray(t.levels) ? t.levels.slice(0, 5).map(nn) : [0, 0, 0, 0, 0],
+      today: { asked: nn(t.today?.asked), first: nn(t.today?.first), fixed: nn(t.today?.fixed), failed: nn(t.today?.failed) }, clean: { asked: nn(t.clean?.asked), wrong: nn(t.clean?.wrong) },
+      bench: benchOut(Array.isArray(t.bench) && t.bench.length ? t.bench : stored[id]) };
+  });
+}
+// (profesi-50) /api/state's trades in short: totals per group (trades, people, today's practice, the clean cases, the
+// latest exams' right / asked summed) and the best and the weakest five by their latest exam (right / asked; ties by
+// the fixed order); the 54 full rows are GET /api/practice
+function tradeSummary(rows) {
+  const groups = Object.keys(TRADE_GROUPS).map(g => {
+    const mine = rows.filter(r => r.group === g);
+    const sum = f => mine.reduce((n, r) => n + f(r), 0);
+    const latest = r => r.bench[r.bench.length - 1] || null;
+    return { group: g, trades: TRADE_GROUPS[g].length, shown: mine.length, people: sum(r => r.people),
+      today: { asked: sum(r => r.today.asked), first: sum(r => r.today.first), fixed: sum(r => r.today.fixed), failed: sum(r => r.today.failed) },
+      clean: { asked: sum(r => r.clean.asked), wrong: sum(r => r.clean.wrong) },
+      exam: { examined: mine.filter(latest).length, ok: sum(r => latest(r)?.ok || 0), n: sum(r => latest(r)?.n || 0) } };
+  });
+  const scored = rows.map(r => ({ r, e: r.bench[r.bench.length - 1] })).filter(x => x.e && x.e.n > 0)
+    .map(x => ({ id: x.r.id, title: x.r.title, group: x.r.group, ok: x.e.ok, n: x.e.n, day: x.e.day, score: x.e.ok / x.e.n, order: TRADE_IDS.indexOf(x.r.id) }));
+  const strip = ({ score, order, ...x }) => x;
+  const best = [...scored].sort((a, b) => b.score - a.score || a.order - b.order).slice(0, 5).map(strip);
+  const weakest = [...scored].sort((a, b) => a.score - b.score || a.order - b.order).slice(0, 5).map(strip);
+  return { count: TRADE_IDS.length, groups, best, weakest };
 }
 function compactState() {
   const B = budgetState(ctx); const T = trainBudgetState(ctx);
@@ -912,8 +1054,14 @@ function compactState() {
   // their totals; the whole gallery (20 tools with their code, 12 posters: ~56 KB) is GET /api/practice, so /api/state
   // does not grow with it (a new object: the school's cached view is never changed)
   if (out.school?.practice && typeof out.school.practice === 'object') {
-    const p = out.school.practice; const cr = Array.isArray(p.creations) ? p.creations : [], po = Array.isArray(p.posters) ? p.posters : [];
-    out.school = { ...out.school, practice: { ...p, creations: cr.slice(0, GALLERY_IN_STATE), posters: po.slice(0, GALLERY_IN_STATE), gallery: { creations: cr.length, posters: po.length } } };
+    const p = out.school.practice; const cr = Array.isArray(p.creations) ? p.creations : [], po = Array.isArray(p.posters) ? p.posters : [], dr = galleryList(p.drawings, storedDrawings());
+    // (pelajaran-profesi) the newest DRAWINGS_IN_STATE drawings, checked on the way out; (profesi-50) the trades only in
+    // short (per group, the best and weakest five: no 54 rows here) and no melody (their count only)
+    const ml = galleryList(p.melodies, storedMelodies());
+    const { trades: tr, melodies: _m, ...rest } = p;
+    out.school = { ...out.school, practice: { ...rest, creations: cr.slice(0, GALLERY_IN_STATE), posters: po.slice(0, GALLERY_IN_STATE), drawings: drawingsOut(dr, DRAWINGS_IN_STATE),
+      ...('trades' in p ? { tradeSummary: tradeSummary(tradesOut(tr)) } : {}),
+      gallery: { creations: cr.length, posters: po.length, drawings: dr.length, melodies: ml.length } } };
   }
   // free policies and the daily fixed exam, as small numbers (they ride the live stream; the lists are on
   // /api/policies and /api/bench)
@@ -1591,7 +1739,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/bench') {
       if (archiveLimited(req, res)) return;
       // (pelajaran-praktik P6) the weekly practice exam's progress in numbers; its results are school.practice.bench
-      return send(res, 200, { ...benchView(S), practice: practiceBenchStatus(S) });
+      return send(res, 200, { ...benchView(S), practice: practiceBenchStatus(S), trades: tradeBenchStatus(S) });
     }
     if (req.method === 'GET' && p === '/api/news') {
       const nq = new URL(req.url, 'http://x').searchParams.get('n');

@@ -191,6 +191,192 @@ if (process.argv.includes('--weigh')) {
   process.exit(0);
 }
 
+// node scripts/smoke.mjs --trades-bench [citizens=11300] [seconds=60] [--practice-now]
+// Not a test: (a) a republic shaped as the live version 653920c saved it (no trade data: no practice.tr, no tradeBench,
+// no pr.t/told/tdue, nobody in the 19 wave-2 jobs, jobs.opened unset, no jobs_opened in the ledger) of that many
+// citizens; (b) the migration itself in process (openNewJobs on the loaded state: time, people moved, wallets changed);
+// (c) a real boot on it with TRADES on (boot time, the migration's ledger entry, jobs and wallets after) and a second
+// boot (nothing more may change); (d) `seconds` of real ticks (TICK_SECONDS as production) with TRADES on and off:
+// the longest wait for /api/health polled every 50 ms (the longest event-loop block, to within ~50 ms), the server's own
+// slow-step notes, the size of /api/state and of the saved state.
+if (process.argv.includes('--trades-bench')) {
+  const [pop = 11300, secs = 60] = process.argv.slice(process.argv.indexOf('--trades-bench') + 1).map(Number).filter(x => x > 0);
+  const { DatabaseSync } = await import('node:sqlite');
+  const { openStore } = await import('../src/db.ts');
+  const J = await import('../src/jobs.ts');
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const f = ms => `${(ms / 1000).toFixed(2)} s`;
+  const freePort = () => new Promise((resolve, reject) => { const s = net.createServer(); s.once('error', reject); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'country-tradesbench-'));
+  const dir = path.join(root, 'republic'); fs.mkdirSync(dir);
+  const start = async (where, extra = {}) => {
+    const port = await freePort(); const t0 = performance.now(); const lines = [];
+    const ch = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port), DATA_DIR: where, DAY_SECONDS: '86400', POPULATION: String(pop), OPENROUTER_API_KEY: '', ANTHROPIC_API_KEY: '', ADMIN_TOKEN: TOKEN, WORKER_TOKEN: '', ...extra } });
+    ch.stdout.on('data', d => { for (const l of String(d).split('\n')) if (/^\[(boot|step)\]/.test(l)) lines.push({ at: performance.now() - t0, l: l.slice(0, 260) }); });
+    ch.stderr.on('data', () => { /* quiet */ });
+    const base = `http://127.0.0.1:${port}`;
+    let up = false; for (let i = 0; i < 3000 && !up; i++) { try { up = (await fetch(base + '/api/health')).ok; } catch { /* not yet */ } if (!up) await sleep(100); }
+    if (!up) { ch.kill(); throw new Error('server did not come up'); }
+    return { ch, base, t0, upMs: performance.now() - t0, lines };
+  };
+  const health = async base => (await fetch(base + '/api/health')).json();
+  // stopped only after a save that came after `since` (the autosave runs every 4 s; a kill on Windows skips the handler)
+  const stop = async (s, waitMs = 9000) => { await sleep(waitMs); s.ch.kill(); await new Promise(r => { s.ch.once('exit', r); setTimeout(r, 8000); }); await sleep(500); };
+  const ledgerCount = (where, kind) => { const db = new DatabaseSync(path.join(where, 'country.db'), { readOnly: true }); try { return db.prepare('SELECT count(*) AS n FROM ledger WHERE kind = ?').get(kind).n; } finally { db.close(); } };
+  const load = where => { const st = openStore(where); try { return st.loadState(); } finally { st.close(); } };
+  const WAVE2 = new Set(J.JOBS.filter(j => j.wave === 2).map(j => j.id));
+  const OLD_OF = new Map([...WAVE2].map(id => { const j = J.jobById(id); return [id, J.JOBS.find(o => !o.isNew && !o.wave && o.fields.some(x => j.fields.includes(x)))?.id || 'data_cleaner']; }));
+  const T0 = Date.now();
+  try {
+    // (a) the republic as 653920c saved it
+    console.log(`(a) building ${pop} citizens (TRADES=off) ...`);
+    const g = await start(dir, { TRADES: 'off' });
+    for (let i = 0; i < 120; i++) { const h = await health(g.base); if ((h.save?.citizens || 0) >= pop) break; await sleep(1000); }
+    await stop(g, 6000);
+    { const st = openStore(dir); const S = st.loadState(); let back = 0, pr = 0;
+      for (const a of S.citizens) {
+        if (WAVE2.has(a.job)) { a.job = OLD_OF.get(a.job); back++; }
+        if (a.pr && typeof a.pr === 'object' && ('t' in a.pr || 'told' in a.pr || 'tdue' in a.pr)) { delete a.pr.t; delete a.pr.told; delete a.pr.tdue; pr++; }
+      }
+      if (S.practice) delete S.practice.tr; delete S.tradeBench; if (S.jobs) { delete S.jobs.opened; delete S.jobs.openedDay; }
+      st.saveState(S, { full: true }); st.close();
+      const db = new DatabaseSync(path.join(dir, 'country.db')); db.exec('DROP TRIGGER IF EXISTS ledger_no_delete'); const gone = db.prepare("DELETE FROM ledger WHERE kind = 'jobs_opened'").run().changes; db.close();
+      const size = fs.statSync(path.join(dir, 'country.db')).size;
+      console.log(`    built in ${f(Date.now() - T0)}: ${S.citizens.length} citizens, day ${S.day}; shaped as 653920c: ${back} moved back from the 19 wave-2 jobs, trade records cleared on ${pr}, practice.tr / tradeBench / jobs.opened removed, ${gone} jobs_opened ledger line removed (a test fixture only: the chain has a gap there); database ${(size / 1048576).toFixed(1)} MB`);
+    }
+    const S0 = load(dir);
+    const byId0 = new Map(S0.citizens.map(a => [a.id, a]));
+    // (b) the migration alone, in process: exact (no daily life beside it)
+    { const S = load(dir); const before = new Map(S.citizens.map(a => [a.id, a.wallet])); const recs = [];
+      const ctx = { S, record: (kind, by, data) => recs.push({ kind, data }), ledgerHas: () => false, say: () => {}, flush: () => {} };
+      const t = performance.now(); const r = J.openNewJobs(ctx); const ms = performance.now() - t;
+      const changed = S.citizens.filter(a => before.get(a.id) !== a.wallet).length;
+      const again = J.openNewJobs(ctx);
+      console.log(`(b) migration in process: openNewJobs ${ms.toFixed(1)} ms; ${r?.moved} citizens moved into ${Object.keys(r?.opened || {}).length} of 19 new jobs; wallets changed: ${changed} of ${S.citizens.length}; ledger lines: ${recs.map(x => x.kind).join(', ')}; a second call: ${again === null ? 'does nothing (null)' : JSON.stringify(again)}`);
+    }
+    // (c) a real boot with TRADES on, then a second boot
+    const b1 = await start(dir, { TRADES: 'on' });
+    let jo = 0, joAt = null; for (let i = 0; i < 600 && !jo; i++) { jo = ledgerCount(dir, 'jobs_opened'); if (jo) joAt = performance.now() - b1.t0; else await sleep(100); }
+    await stop(b1);
+    const S1 = load(dir);
+    const moved = S1.citizens.filter(a => byId0.get(a.id) && byId0.get(a.id).job !== a.job);
+    const intoNew = moved.filter(a => WAVE2.has(a.job)).length;
+    const wMoved = moved.filter(a => byId0.get(a.id).wallet !== a.wallet).length;
+    const rest = S1.citizens.filter(a => byId0.get(a.id) && byId0.get(a.id).job === a.job); const wRest = rest.filter(a => byId0.get(a.id).wallet !== a.wallet).length;
+    console.log(`(c) boot 1 (TRADES on): up in ${f(b1.upMs)}; jobs_opened in the ledger ${joAt == null ? 'NOT written' : `at ${f(joAt)} after start`} (${ledgerCount(dir, 'jobs_opened')} line); jobs.opened=${S1.jobs?.opened} day ${S1.jobs?.openedDay}`);
+    for (const x of b1.lines.filter(x => /^\[boot\]/.test(x.l))) console.log(`    server: ${x.l}`);
+    console.log(`    ${moved.length} citizens changed job, ${intoNew} of them into a wave-2 job; wallets changed: ${wMoved} of the ${moved.length} moved, ${wRest} of the ${rest.length} who kept their job (daily life runs beside the boot; the migration itself changes none, see (b))`);
+    const b2 = await start(dir, { TRADES: 'on' }); await stop(b2, 20000);
+    const S2 = load(dir); const byId1 = new Map(S1.citizens.map(a => [a.id, a]));
+    const jobs2 = S2.citizens.filter(a => byId1.get(a.id) && byId1.get(a.id).job !== a.job).length;
+    const w2new = S2.citizens.filter(a => WAVE2.has(a.job)).length, w1new = S1.citizens.filter(a => WAVE2.has(a.job)).length;
+    console.log(`    boot 2: up in ${f(b2.upMs)}; jobs_opened lines ${ledgerCount(dir, 'jobs_opened')}; jobs.opened=${S2.jobs?.opened} day ${S2.jobs?.openedDay}; citizens whose job changed ${jobs2}; wave-2 holders ${w1new} -> ${w2new}`);
+    for (const x of b2.lines.filter(x => /^\[boot\]/.test(x.l))) console.log(`    server: ${x.l}`);
+    // (d) the ticks, TRADES on and off, each from a copy of the same migrated republic
+    for (const mode of ['on', 'off']) {
+      const where = path.join(root, `ticks-${mode}`); fs.cpSync(dir, where, { recursive: true });
+      // --practice-now: a mock runner online (pulls and answers every second; practice is handed out only while a local
+      // brain is online), practice at 60 a minute (production 8) and the trades' practice without waiting for each
+      // trade's first exam
+      const NOW = process.argv.includes('--practice-now'); const WT = 'trades-bench-worker';
+      const s = await start(where, { TRADES: mode, ...(NOW ? { TRADES_BENCH_FIRST: 'off', WORKER_TOKEN: WT, PRACTICE_PER_MIN: '60' } : {}) });
+      const lat = []; const tEnd = performance.now() + (secs + 5) * 1000; const n0 = s.lines.length; let pulled = 0;
+      const runner = NOW ? (async () => {
+        const post = (p, body) => fetch(s.base + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': WT }, body: JSON.stringify(body) });
+        while (performance.now() < tEnd) {
+          try { const { jobs = [] } = await (await post('/api/worker/pull', { max: 16, model: 'bench-runner', runner: { version: 11, practice: 1 } })).json(); pulled += jobs.length;
+            if (jobs.length) await post('/api/worker/answer', { answers: jobs.map(j => ({ id: j.id, text: j.format === 'json' ? '{"answer": 1}' : 'A', model: 'm' })) });
+          } catch { /* the server is busy: next round */ }
+          await sleep(1000);
+        }
+      })() : null;
+      await sleep(5000); // past the boot's first ticks (the runner already online)
+      while (performance.now() < tEnd) { const t = performance.now(); try { await fetch(s.base + '/api/health'); } catch { /* counted as slow */ } lat.push(performance.now() - t); await sleep(50); }
+      await runner;
+      lat.sort((x, y) => x - y); const p = q => lat[Math.min(lat.length - 1, Math.floor(lat.length * q))];
+      const stBody = await (await fetch(s.base + '/api/state')).text(); const h = await health(s.base);
+      const steps = s.lines.slice(n0).filter(x => /^\[step\]/.test(x.l));
+      await stop(s, 6000);
+      const db = new DatabaseSync(path.join(where, 'country.db'), { readOnly: true }); let saved = 0, parts = {}, tr = 0, tb = 0, asked = 0;
+      try { const row = db.prepare('SELECT json FROM state WHERE id = 1').get(); saved = row ? row.json.length : 0; const sj = row ? JSON.parse(row.json) : {}; tr = JSON.stringify(sj.practice?.tr || null).length; tb = JSON.stringify(sj.tradeBench || null).length; asked = Object.values(sj.practice?.tr?.by || {}).reduce((s, b) => s + (Number(b?.asked) || 0), 0);
+        try { for (const r of db.prepare('SELECT key, length(json) AS n FROM state_parts').all()) { parts[r.key] = r.n; saved += r.n; if (r.key === 'practice') { const pj = JSON.parse(db.prepare("SELECT json FROM state_parts WHERE key = 'practice'").get().json); tr = JSON.stringify(pj.tr || null).length; asked = Object.values(pj.tr?.by || {}).reduce((s, b) => s + (Number(b?.asked) || 0), 0); } if (r.key === 'tradeBench') tb = r.n; } } catch { /* no parts */ }
+      } finally { db.close(); }
+      console.log(`(d) TRADES=${mode}, ${secs} s of ticks: /api/health ${lat.length} polls, longest ${p(1).toFixed(0)} ms, p99 ${p(0.99).toFixed(0)} ms, median ${p(0.5).toFixed(0)} ms; ${NOW ? `jobs the mock runner took ${pulled}; ` : ''}server slow-step notes ${steps.length}${steps.length ? ` (e.g. ${steps.slice(-2).map(x => x.l).join(' | ')})` : ''}`);
+      console.log(`    /api/state ${(stBody.length / 1024).toFixed(1)} KB raw; saved state (row + parts) ${(saved / 1024).toFixed(1)} KB, of it practice.tr ${(tr / 1024).toFixed(1)} KB (${asked} trade practices handed out), tradeBench ${(tb / 1024).toFixed(1)} KB; mem ${JSON.stringify(h.mem)}; last save ${JSON.stringify(h.save)}`);
+    }
+  } finally {
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ }
+  }
+  console.log(`done in ${f(Date.now() - T0)}`);
+  process.exit(0);
+}
+
+// node scripts/smoke.mjs --tr-size [days=30] [citizens=11300]
+// Not a test: S.practice.tr after `days` simulated days with the real src/trades.ts: every citizen one trade practice a
+// day (production: PRACTICE_PER_MIN 8 = 11,520 a day), half right first, a quarter fixed, a quarter failed; every drawing
+// and work of the gallery kept; 8 exam results a day; 1% change job (and trade) a day; some guesses. Prints, on days
+// 1, 10, 20 and 30, the JSON size of S.practice.tr, the longest list and the most keys at every path in it, and the
+// citizens' trade records (pr.t, pr.told, pr.tdue); then the saved size of the state and of the citizens' rows.
+if (process.argv.includes('--tr-size')) {
+  const [days = 30, pop = 11300] = process.argv.slice(process.argv.indexOf('--tr-size') + 1).map(Number).filter(x => x > 0);
+  process.env.TRADES = 'on'; process.env.TRADES_BENCH_FIRST = 'off';
+  const T = await import('../src/trades.ts');
+  const J = await import('../src/jobs.ts');
+  const { openStore } = await import('../src/db.ts');
+  let seed = 4242; const r = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const jobs = J.JOBS.map(j => j.id);
+  const S = { v: 1, day: 1, citizens: [], children: [], applications: {} };
+  for (let i = 0; i < pop; i++) S.citizens.push({ id: `c${String(i).padStart(6, '0')}`, name: `Citizen ${i}`, color: '#88aaff', city: 'neura', status: 'free', wallet: 100, debt: 0, office: i === 0 ? 'president' : i === 1 ? 'vice_president' : i < 40 ? 'police' : i < 80 ? 'military' : null, occupation: 'worker', origin: 'native', traits: {}, training: [], lessons: {}, job: jobs[i % jobs.length], pr: {} });
+  const shapes = n => Array.from({ length: n }, (_, i) => ({ s: 'rect', x: 10 * i, y: 10, w: 20, h: 20, c: '#3355cc', n: 'part' }));
+  const fakeWork = k => k.kind === 'floor' ? { rooms: Array.from({ length: 6 }, (_, i) => ({ x: i, y: 0, w: 2, h: 2, n: 'room' })), doors: [{ x: 1, y: 1 }] }
+    : k.kind === 'layout' ? { laptop: Array.from({ length: 8 }, (_, i) => ({ x: i * 100, y: 0, w: 90, h: 60, n: 'block' })), phone: Array.from({ length: 8 }, (_, i) => ({ x: 0, y: i * 100, w: 300, h: 90, n: 'block' })) }
+      : k.kind === 'frames' ? { frames: Array.from({ length: 4 }, () => Array.from({ length: 6 }, (_, i) => ({ x: 20 * i, y: 50, r: 10 }))) }
+        : { notes: Array.from({ length: 32 }, (_, i) => ({ p: 'C4', d: 1 })) };
+  // the longest list and the most keys at every path (by.<trade> and list items folded to *)
+  const walk = (v, p, out) => {
+    if (Array.isArray(v)) { const k = `${p}[]`; out[k] = Math.max(out[k] || 0, v.length); for (const x of v) walk(x, `${p}[*]`, out); }
+    else if (v && typeof v === 'object') { const k = `${p}{}`; out[k] = Math.max(out[k] || 0, Object.keys(v).length); for (const [kk, x] of Object.entries(v)) walk(x, p === '.by' || p === '.leader.who' ? `${p}.*` : `${p}.${kk}`, out); }
+    return out;
+  };
+  const kb = n => `${(n / 1024).toFixed(1)} KB`;
+  const t0 = performance.now(); let tasks = 0, kept = 0;
+  for (let d = 1; d <= days; d++) {
+    S.day = d;
+    for (const a of S.citizens) {
+      if (r() < 0.01) a.job = jobs[Math.floor(r() * jobs.length)];
+      const task = T.pickTradeTask(S, a, r, { codeOk: true }); if (!task) continue; tasks++;
+      const x = r(); const result = x < 0.5 ? 'first' : x < 0.75 ? 'fixed' : 'failed';
+      T.noteTrade(S, a, task, result, task.clean && r() < 0.1);
+      if (result !== 'failed' && (task.engine === 'draw' || task.engine === 'melody')) {
+        const k = task.key || {}; const w = ['floor', 'layout', 'frames'].includes(k.kind) || task.engine === 'melody' ? T.keepWork(S, a, task, fakeWork(k)) : T.keepDrawing(S, a, task, { bg: '#ffffff', shapes: shapes(12) });
+        if (w) kept++;
+      }
+      if (r() < 0.002 && S.practice?.tr?.drawings?.length) T.noteGuess(S, S.practice.tr.drawings[Math.floor(r() * S.practice.tr.drawings.length)].id, r() < 0.5);
+      if (a.office === 'president' && T.leaderPaidOk(S, a)) T.leaderSpent(S, a);
+    }
+    for (let i = 0; i < 8; i++) T.noteTradeBench(S, T.TRADE_IDS[((d - 1) * 8 + i) % T.TRADE_IDS.length], { day: d, ok: 7, n: 10, clean: { ok: 2, n: 3 } });
+    if ([1, 10, 20, days].includes(d)) {
+      const tr = S.practice.tr; const shape = walk(tr, '', {});
+      const top = Object.entries(shape).filter(([k]) => k.endsWith('[]') || k.endsWith('{}')).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, n]) => `${k}=${n}`).join(', ');
+      let told = 0, tdue = 0, prBytes = 0; for (const a of S.citizens) { told = Math.max(told, a.pr.told?.length || 0); tdue = Math.max(tdue, Object.keys(a.pr.tdue || {}).length); prBytes += JSON.stringify({ t: a.pr.t, told: a.pr.told, tdue: a.pr.tdue }).length; }
+      console.log(`day ${d}: ${tasks} practices so far (${kept} works kept), ${((performance.now() - t0) / 1000).toFixed(1)} s; practice.tr ${kb(JSON.stringify(tr).length)} (drawings ${tr.drawings.length}, ${kb(JSON.stringify(tr.drawings).length)}; by ${Object.keys(tr.by).length} trades, ${kb(JSON.stringify(tr.by).length)}); longest lists / most keys: ${top}`);
+      console.log(`        citizens' trade records: pr.told at most ${told} (bound 3), pr.tdue at most ${tdue} keys (bound 6), ${kb(prBytes)} in all, ${(prBytes / S.citizens.length).toFixed(0)} B a citizen`);
+    }
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'country-trsize-'));
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const st = openStore(dir); st.saveState(S, { full: true }); st.close();
+    const db = new DatabaseSync(path.join(dir, 'country.db'), { readOnly: true });
+    try { const row = db.prepare('SELECT json FROM state WHERE id = 1').get(); let part = null; try { part = db.prepare("SELECT length(json) AS n FROM state_parts WHERE key = 'practice'").get(); } catch { /* no parts */ }
+      const cit = db.prepare('SELECT sum(length(json)) AS n, count(*) AS c FROM citizens').get();
+      const inRow = row ? (JSON.parse(row.json).practice ? JSON.stringify(JSON.parse(row.json).practice).length : 0) : 0;
+      console.log(`saved: S.practice ${kb(part?.n || inRow)} (${part ? 'its own state part' : 'in the state row'}); citizens' rows ${(cit.n / 1048576).toFixed(1)} MB for ${cit.c} (trade records ${kb(S.citizens.reduce((s, a) => s + JSON.stringify({ t: a.pr.t, told: a.pr.told, tdue: a.pr.tdue }).length, 0))} of it)`);
+    } finally { db.close(); }
+  } finally { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
+  process.exit(0);
+}
+
 // Mock Anthropic API for agents that bring their own key: a "smart" model that answers from the handbook.
 const mock = http.createServer((req, res) => {
   let b = ''; req.on('data', c => { b += c; }); req.on('end', () => {
@@ -1129,6 +1315,9 @@ try {
     };
     const stop = async ch => { ch.kill(); await new Promise(r => { ch.once('exit', r); setTimeout(r, 3000); }); };
     const benchTasks = fs.readFileSync(path.join(ROOT, 'db', 'practice-bench.jsonl'), 'utf8').split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l));
+    // the trade exam's tasks (pelajaran-profesi): db/trade-bench.jsonl when the People box has written it
+    let tradeTasks = []; try { tradeTasks = fs.readFileSync(path.join(ROOT, 'db', 'trade-bench.jsonl'), 'utf8').split(/\r?\n/).filter(l => l.trim()).map(l => JSON.parse(l)); } catch { tradeTasks = []; }
+    const examQs = [...benchTasks, ...tradeTasks].map(b => String(b.q || '').slice(0, 50)).filter(q => q.length >= 30);
     try {
       let s = await boot();
       const post = (p, body, token = WT) => fetch(s.B + p, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { 'x-worker-token': token } : {}) }, body: typeof body === 'string' ? body : JSON.stringify(body) });
@@ -1140,7 +1329,9 @@ try {
       const v11 = []; let big = null;
       // (a check job from the school's own practice comes when its pace allows; the practice exam's come at once)
       const schoolCheck = () => v11.some(j => j.check && /^school:practice:/.test(j.id));
-      for (let i = 0; i < 40 && !(big && v11.some(j => /^pbench:/.test(j.id))); i++) {
+      // (a trade exam without code tasks may already start with the older runner: it needs no code tested)
+      const examJob = () => [...oldJobs, ...v11].some(j => /^(pbench|tbench):/.test(j.id));
+      for (let i = 0; i < 40 && !(big && examJob()); i++) {
         const js = await pull({ version: 11, practice: 1 }); v11.push(...js);
         for (const j of js) {
           if (j.check && !big) {
@@ -1159,9 +1350,13 @@ try {
       const noToken = await post('/api/worker/answer', { answers: [] }, '');
       const ckinds = v11.filter(j => j.check).map(j => j.id.split(':').slice(0, 2).join(':'));
       console.log(`  .. check jobs handed to the v11 runner: ${ckinds.length} (${[...new Set(ckinds)].join(', ')}); from the school's own practice: ${schoolCheck() ? 'yes' : 'not yet in this short run'}`);
-      check('practice: an older runner never gets a check job; a v11 runner (practice 1) gets check jobs with their tests (the practice exam\'s baseline starts at once)',
-        oldJobs.length > 0 && oldJobs.every(j => !j.check) && v11.some(j => j.check && Array.isArray(j.check.tests) && /^[A-Za-z_$]/.test(j.check.fn)) && v11.some(j => /^pbench:/.test(j.id)),
-        JSON.stringify({ old: oldJobs.length, oldChecks: oldJobs.filter(j => j.check).length, v11: v11.length, checks: ckinds, pbench: v11.filter(j => /^pbench:/.test(j.id)).length }));
+      check('practice: an older runner never gets a check job; a v11 runner (practice 1) gets check jobs with their tests (the exams\' baselines start at once: the practice exam\'s or a trade\'s, one shared pace)',
+        oldJobs.length > 0 && oldJobs.every(j => !j.check) && v11.some(j => j.check && Array.isArray(j.check.tests) && /^[A-Za-z_$]/.test(j.check.fn)) && examJob(),
+        JSON.stringify({ old: oldJobs.length, oldChecks: oldJobs.filter(j => j.check).length, v11: v11.length, checks: ckinds, exams: [...oldJobs, ...v11].filter(j => /^(pbench|tbench):/.test(j.id)).map(j => j.id.split(':')[0]) }));
+      // the exams' questions are only in their own jobs (to the runner, with its token): never in a lesson's prompt
+      const lessonJobs = [...oldJobs, ...v11].filter(j => !/^(pbench|tbench|bench):/.test(j.id));
+      check(`exams: no lesson handed to the runner carries an exam question (${lessonJobs.length} lesson jobs against ${examQs.length} exam questions: practice${tradeTasks.length ? ' and trade' : ''})`,
+        lessonJobs.length > 0 && !lessonJobs.some(j => examQs.some(q => String(j.user || '').includes(q) || String(j.system || '').includes(q))), JSON.stringify({ n: lessonJobs.length, trade: tradeTasks.length }));
       check('practice: the worker\'s answer may be over 8 KB (code text + test report, here ' + (big?.bytes || 0) + ' bytes) after its token; over 48 KB, another route over 8 KB, or no token: refused',
         big && big.status === 200 && big.accepted === 1 && big.bytes > 8192 && huge.status === 413 && notWorker.status === 413 && noToken.status === 401, JSON.stringify({ big, huge: huge.status, notWorker: notWorker.status, noToken: noToken.status }));
       // the practice exam's tasks in no GET (only the runner, with its token, sees them)
@@ -1169,7 +1364,7 @@ try {
       const someone = st.citizens?.find(a => !a.office) || st.citizens?.[0];
       const paths = ['/api/state', '/api/state?parts=school,bench', '/api/bench', '/api/citizens?size=200', `/api/citizens/${someone?.id}`, '/api/map', '/api/ledger?limit=500', '/api/decisions?limit=200'];
       const texts = []; for (const p of paths) texts.push([p, await (await fetch(s.B + p)).text()]);
-      const leaks = texts.filter(([, t]) => benchTasks.some(b => t.includes(b.q.slice(0, 50)) || (b.check && t.includes(JSON.stringify(b.check.tests).slice(0, 40))))).map(([p]) => p);
+      const leaks = texts.filter(([, t]) => examQs.some(q => t.includes(q)) || [...benchTasks, ...tradeTasks].some(b => b.check && t.includes(JSON.stringify(b.check.tests).slice(0, 40)))).map(([p]) => p);
       const prof = JSON.parse(texts[4][1]).citizen;
       const bv = JSON.parse(texts[2][1]);
       check('practice: the practice exam\'s tasks and keys appear in no GET; /api/bench shows its progress in numbers; a profile carries practice (levels 1-5, or null before a first practice)',
@@ -1189,6 +1384,35 @@ try {
       kn.school = { ...(kn.school || {}), fields: { programming: { s: 0.5, n: 4, last: Date.now() }, art: { s: 0.1, n: 1, last: Date.now() }, mkxfield: { s: 0.9, n: 2, last: Date.now() } } };
       kz.school = { ...(kz.school || {}), fields: {} }; delete kz.pr; delete kn.pr;
       for (const x of [kn, kz]) { x.status = 'jailed'; x.jailUntil = L.day + 5; }
+      // pelajaran-profesi: 30 drawings of 24 shapes each, some of them bad (an unknown shape, a colour name, markup, NaN, a
+      // number far off the canvas, a label); one drawing with only bad shapes; a trade exam's result; kn's trade (police 3)
+      const good = k => [{ s: 'rect', x: 10 + k, y: 20, w: 50, h: 40, c: '#abc', n: 'mkx-label' }, { s: 'circle', x: 200, y: 150, r: 30, c: '#11AA22' }, { s: 'tri', p: [0, 0, 50, 0, 25, 9999], c: '#ffffff' }, { s: 'line', x1: -50, y1: 10, x2: 380, y2: 10, w: 3, c: '#000' }];
+      const bad = [{ s: 'script', x: 1, y: 1, c: '#fff' }, { s: 'rect', x: 1, y: 1, w: 2, h: 2, c: 'red' }, { s: 'rect', x: 1, y: 1, w: 2, h: 2, c: '#fff"><script>' }, { s: 'circle', x: 'NaN', y: 1, r: 1, c: '#fff' }, { s: 'tri', p: [1, 2, 3], c: '#fff' }, { s: 'rect', x: 1e9, y: -1e9, w: 1, h: 1, c: '#fff' }];
+      // (where the trades keep them: src/trades.ts TR = S.practice.tr)
+      // (profesi-50) a first exam for every one of the 54 trades (score i % 7 of 6, police 6/10), an animator's drawing of
+      // 4 frames and one of 3 (left out), melodies with good and bad notes
+      const { TRADE_IDS: T54 } = await import('../src/bench.ts');
+      const by54 = Object.fromEntries(T54.map((id, i) => [id, { bench: [{ day: L.day, date: '2026-12-31', ok: id === 'police' ? 6 : i % 7, n: id === 'police' ? 10 : 6, clean: { ok: 0, n: id === 'police' ? 4 : 0 }, baseline: true, model: 'm', minutes: 3 }] }]));
+      const frame = k => [{ s: 'rect', x: 10 * k, y: 20, w: 50, h: 40, c: '#f00' }, { s: 'circle', x: 200, y: 150, r: 30 + k, c: '#00ff00', n: 'mkx-frame-label' }, { s: 'gear', x: 1, y: 1, c: '#fff' }];
+      const melodies = [{ id: 'melody-1', title: 'Evening <i>tune</i>', bpm: 96, notes: [{ p: 60, d: 1 }, [62, 0.5], { p: 64, d: 0.37 }, { p: 65, d: 2 }, { p: 200, d: 1 }, { p: 60.5, d: 1 }, { p: 67, d: 'long' }, { p: 'C4', d: 1 }, { p: 67, d: 99 }], by: { id: L.citizens[3].id }, day: L.day, key: 'mkx-melody-key' },
+        { id: 'melody-2', title: 'Too short', bpm: 9999, notes: [{ p: 60, d: 1 }, { p: 61, d: 1 }], by: { id: L.citizens[3].id }, day: L.day }];
+      L.practice.tr = { by: by54, melodies, animTest: [{ id: 'anim-4', title: 'A bouncing ball', bg: '#000', frames: [frame(0), frame(1), frame(2), frame(3)] }, { id: 'anim-3', title: 'Three frames', frames: [frame(0), frame(1), frame(2)] }],
+        drawings: Array.from({ length: 30 }, (_, i) => ({ id: `draw-1-${i}`, title: i === 0 ? 'A <b>lighthouse</b>' : `Drawing ${i}`, bg: i === 0 ? '#FFF' : 'navy', shapes: i === 1 ? bad.slice(0, 5) : [...good(i), ...good(i + 1), ...good(i + 2), ...good(i + 3), ...good(i + 4), ...bad.slice(0, 4)], by: { id: L.citizens[2].id, name: 'x' }, day: L.day, guess: { asked: 3, right: 9 }, brief: 'mkx-brief' })) };
+      // the animator's two go in front (the newest), so the 4-frame one is among the 24 shown
+      L.practice.tr.drawings.unshift(...L.practice.tr.animTest.map(d => ({ ...d, by: { id: L.citizens[2].id }, day: L.day, guess: { asked: 0, right: 0 } }))); delete L.practice.tr.animTest;
+      // (#1985) the gallery's other kinds: a floor plan (its rooms named, one name with markup) and a melody among the drawings (a rest kept)
+      L.practice.tr.drawings.splice(1, 0, { id: 'plan-1', kind: 'plan', title: 'Small house', by: { id: L.citizens[2].id }, day: L.day, shapes: [{ s: 'rect', x: 30, y: 30, w: 200, h: 130, c: '#fde68a', n: 'Living room' }, { s: 'rect', x: 230, y: 30, w: 140, h: 130, c: '#bfdbfe', n: '<b>Bath</b><script>' }, { s: 'line', x1: 110, y1: 160, x2: 140, y2: 160, w: 6, c: '#78350f', n: 'door' }] },
+        { id: 'mel-d', kind: 'melody', title: 'Morning tune', by: { id: L.citizens[2].id }, day: L.day, bpm: 100, notes: [60, 62, 64, null, 65, 67].map(p => ({ p, d: 0.5 })) });
+      L.practice.tr.drawings[1].trade = 'nope_trade'; // (#2006) a trade not among the 54: left out
+      // (#2006) two page layouts after the state's 4: one with its phone page (a label, an unknown shape, a number off the
+      // canvas, a colour by name, then more than 24 shapes) and a trade of the 54; one with only bad phone shapes and a
+      // trade with markup
+      const lr = (i, extra = {}) => ({ s: 'rect', x: 10 + i, y: 10 + i, w: 100, h: 40, c: '#334455', ...extra });
+      L.practice.tr.drawings.splice(5, 0,
+        { id: 'lay-1', kind: 'layout', title: 'Wallet page', trade: 'crypto_auditor', by: { id: L.citizens[2].id }, day: L.day, shapes: [lr(0, { n: 'header' }), lr(1)],
+          phone: [lr(0, { n: 'mkx-phone-label' }), { s: 'gear', x: 1, y: 1, c: '#fff' }, lr(2, { x: 999 }), lr(3, { c: 'red' }), ...Array.from({ length: 25 }, (_, i) => lr(4 + i))] },
+        { id: 'lay-2', kind: 'layout', title: 'Bare page', trade: '<b>crypto_auditor</b>', by: { id: L.citizens[2].id }, day: L.day, shapes: [lr(0)], phone: [{ s: 'gear', x: 1, y: 1, c: '#fff' }, lr(1, { c: 'red' })] });
+      kn.pr = { t: { id: 'police', l: 3, w: 2, k: 7 }, told: [{ id: 'military', l: 2 }] };
       store.saveState(L, { full: true }); store.close();
       s = await boot();
       const sse = await new Promise(resolve => { let buf = ''; const r = http.get(s.B + '/api/stream', res => { res.on('data', c => { buf += c; }); }); setTimeout(() => { r.destroy(); resolve(buf); }, 3500); });
@@ -1209,6 +1433,67 @@ try {
           && (pk1.school?.top || []).some(f => f.id === 'programming' && f.level === 3) && pk0 && pk0.practice === null
           && !JSON.stringify(pk1.practice).includes('mkx') && !('fields' in pk1.practice) && !('pr' in pk1),
         JSON.stringify({ knows: pk1?.practice, top: pk1?.school?.top, none: pk0?.practice }));
+      // pelajaran-profesi stage 1 views
+      const dState = sch?.practice?.drawings || [], dFull = pf?.practice?.drawings || [];
+      const shapeOk = x => ({ rect: ['s', 'x', 'y', 'w', 'h', 'c'], circle: ['s', 'x', 'y', 'r', 'c'], tri: ['s', 'p', 'c'], line: ['s', 'x1', 'y1', 'x2', 'y2', 'w', 'c'] })[x.s]?.join() === Object.keys(x).join()
+        && /^#[0-9a-f]{6}$/.test(x.c) && Object.entries(x).filter(([k]) => !['s', 'c', 'p'].includes(k)).every(([k, v]) => typeof v === 'number' && v >= 0 && v <= (/^(x|x1|x2|w)$/.test(k) ? 400 : 300))
+        && (x.s !== 'tri' || (x.p.length === 6 && x.p.every((v, i) => typeof v === 'number' && v >= 0 && v <= (i % 2 ? 300 : 400))));
+      const dJson = JSON.stringify(dFull);
+      // (read where the trades keep them, newest first: the 4-frame animation, then the drawings; the 3-frame one and the
+      // one with only bad shapes are skipped)
+      const d0 = dFull.find(d => d.id === 'draw-1-0'), anim = dFull.find(d => d.id === 'anim-4'), still = dFull.filter(d => d.kind === 'drawing');
+      check('drawings: /api/state carries the newest 4 and the total (34), GET /api/practice 24 that pass (the 3-frame animation and the one with only bad shapes skipped); every shape checked again: rect/circle/tri/line only, numbers clamped to the canvas, colours #rrggbb, no label, no markup, no brief',
+        dState.length === 4 && sch.practice.gallery?.drawings === 36 && dFull.length === 24 && !dFull.some(d => d.id === 'draw-1-1' || d.id === 'anim-3') && still.every(d => d.shapes.length === 20 && d.shapes.every(shapeOk))
+          && d0 && d0.shapes[0].c === '#aabbcc' && d0.shapes[2].p[5] === 300 && d0.shapes[3].x1 === 0 && d0.bg === '#ffffff' && still.every(d => d.bg === '#ffffff') && !dJson.includes('navy')
+          && !/mkx-label|mkx-brief|mkx-frame|<script|<b>|NaN|"red"|gear/.test(dJson) && d0.title === 'A lighthouse' && dFull.every(d => d.guess.right <= d.guess.asked) && d0.by?.id === L.citizens[2].id,
+        JSON.stringify({ state: dState.length, full: dFull.length, total: sch?.practice?.gallery, first: d0 }).slice(0, 600));
+      check('animations (profesi-50): an animator\'s drawing is 4 frames, each of checked shapes only (the unknown shape and the label gone), and no single "shapes"; one with 3 frames is left out',
+        anim && Array.isArray(anim.frames) && anim.frames.length === 4 && !('shapes' in anim) && anim.frames.every(f => f.length === 2 && f.every(shapeOk)) && anim.frames[3][1].r === 33 && anim.bg === '#000000'
+          && anim.frames[0][0].c === '#ff0000', JSON.stringify(anim).slice(0, 400));
+      const plan = dFull.find(d => d.id === 'plan-1'), melD = dFull.find(d => d.id === 'mel-d');
+      check('#1985: each drawing carries its kind (drawing, animation, plan, layout, melody) and its own checked body: a plan\'s rooms keep their names as plain text (the markup taken out), a melody among the drawings its notes (a rest kept) and bpm; /api/state\'s 4 carry the same',
+        d0?.kind === 'drawing' && anim?.kind === 'animation' && plan?.kind === 'plan' && plan.shapes[0].n === 'Living room' && plan.shapes[1].n === 'Bath' && plan.shapes[2].n === 'door' && !JSON.stringify(plan).includes('<')
+          && melD?.kind === 'melody' && melD.bpm === 100 && JSON.stringify(melD.notes) === JSON.stringify([60, 62, 64, null, 65, 67].map(p => ({ p, d: 0.5 }))) && !('shapes' in melD) && melD.bg === '#0f172a'
+          && dState.map(d => d.kind).join() === 'animation,plan,melody,drawing',
+        JSON.stringify({ plan, melD, state: dState.map(d => [d.id, d.kind]) }).slice(0, 600));
+      const lay1 = dFull.find(d => d.id === 'lay-1'), lay2 = dFull.find(d => d.id === 'lay-2');
+      check('#2006: a page layout carries its phone page, checked like its shapes (rect/circle/tri/line only, numbers clamped, colours #rrggbb, no label, at most 24 read); a layout without a good phone shape goes out without phone; trade only as one of the 54 ids (crypto_auditor kept; markup or an unknown id left out)',
+        T54.includes('crypto_auditor') && lay1?.kind === 'layout' && lay1.trade === 'crypto_auditor' && lay1.shapes.length === 2 && lay1.shapes.every(shapeOk)
+          && Array.isArray(lay1.phone) && lay1.phone.length === 22 && lay1.phone.every(shapeOk) && lay1.phone[1].x === 400 && !JSON.stringify(lay1).includes('mkx-phone')
+          && lay2?.kind === 'layout' && lay2.shapes.length === 1 && !('phone' in lay2) && !('trade' in lay2) && plan && !('trade' in plan) && !('phone' in plan) && !('phone' in d0),
+        JSON.stringify({ lay1, lay2, planTrade: plan?.trade }).slice(0, 700));
+      const mel = pf?.practice?.melodies || [];
+      check('melodies (profesi-50): GET /api/practice carries them as numbers only (bpm 40-240, notes { p: MIDI 21-108, d: beats in eighths }; a note as [p, d] read the same; bad notes left out; a melody under 4 good notes left out); /api/state only counts them',
+        mel.length === 1 && mel[0].id === 'melody-1' && mel[0].bpm === 96 && JSON.stringify(mel[0].notes) === JSON.stringify([{ p: 60, d: 1 }, { p: 62, d: 0.5 }, { p: 64, d: 0.375 }, { p: 65, d: 2 }])
+          && mel[0].title === 'Evening tune' && !JSON.stringify(mel).includes('mkx') && !('melodies' in sch.practice) && sch.practice.gallery?.melodies === 2,
+        JSON.stringify({ mel, gallery: sch?.practice?.gallery }));
+      const dBytes = JSON.stringify(dState).length, fBytes = dJson.length;
+      console.log(`  .. drawings: /api/state carries ${dBytes} bytes of them (4), /api/practice ${fBytes} bytes (24 at most); /api/state is now ${full.length} bytes`);
+      check('drawings keep /api/state small: the 4 there are under 8 KB; the live stream never carries a drawing', dBytes < 8192 && !sse.includes('draw-1-'), JSON.stringify({ dBytes, inSse: sse.includes('draw-1-') }));
+      const tr = pf?.practice?.trades || [], bt = (await (await fetch(s.B + '/api/bench')).json()).trades;
+      check('trades: GET /api/practice carries each trade\'s row with its exam results in numbers (police ok 6/10, clean 0/4, a baseline); /api/bench.trades the run\'s status; a profile carries practice.trade { id, title, level } and nothing more of the record',
+        tr.some(t => t.id === 'police' && t.bench?.[0]?.ok === 6 && t.bench[0].n === 10 && t.bench[0].clean.ok === 0 && t.bench[0].clean.n === 4 && t.bench[0].baseline === true && !('model' in t.bench[0]))
+          && typeof bt?.status === 'string' && bt.trades === 54
+          && JSON.stringify(pk1.practice.trade) === JSON.stringify({ id: 'police', title: 'Police', level: 3 }) && pk0.practice === null && !JSON.stringify(pk1).includes('told'),
+        JSON.stringify({ trades: tr.slice(0, 3), bench: bt, trade: pk1?.practice?.trade }));
+      // profesi-50: the 54 rows only on /api/practice; /api/state totals per group and the best / weakest five
+      const ts = sch.practice.tradeSummary, groupsWant = { core: 4, digital: 9, health: 4, law: 5, money: 7, knowledge: 8, creative: 6, build: 11 };
+      const rowsBytes = JSON.stringify(tr).length, sumBytes = JSON.stringify(ts || null).length;
+      console.log(`  .. trades: GET /api/practice carries the ${tr.length} rows in ${rowsBytes} bytes; /api/state carries their summary in ${sumBytes} bytes (8 groups, the best and weakest five)`);
+      check('trades (profesi-50): GET /api/practice has all 54 rows (each with its group); /api/state has no rows, only totals per group (8, the trades in each as designed) and the best and weakest five by their latest exam, in under 3 KB',
+        tr.length === 54 && tr.every(t => T54.includes(t.id) && Object.hasOwn(groupsWant, t.group)) && !('trades' in sch.practice) && ts?.count === 54
+          && ts.groups.length === 8 && ts.groups.every(g => groupsWant[g.group] === g.trades && g.exam.examined === g.trades) && ts.groups.reduce((n, g) => n + g.exam.n, 0) === 53 * 6 + 10
+          && ts.best.length === 5 && ts.weakest.length === 5 && ts.best.every(b => b.ok / b.n >= ts.weakest[0].ok / ts.weakest[0].n) && ts.weakest[0].ok === 0 && ts.best[0].ok === 6 && ts.best[0].n === 6 && sumBytes < 3072,
+        JSON.stringify({ rows: tr.length, sum: ts && { count: ts.count, groups: ts.groups.map(g => [g.group, g.trades, g.exam]), best: ts.best, weakest: ts.weakest } }).slice(0, 700));
+      // profesi-50: every job of the catalog (the new ones too) passes every whitelist: ?job=, its building, whereabouts
+      const jobs = (await (await fetch(s.B + '/api/jobs')).json()).jobs || [];
+      const jobStatus = []; for (const j of jobs) jobStatus.push([j.id, (await fetch(`${s.B}/api/citizens?job=${encodeURIComponent(j.id)}&size=1`)).status]);
+      // (a street job's place is "street": a place of the whereabouts, not a building with a view)
+      const places = [...new Set(jobs.map(j => j.place).filter(p => p && p !== 'street'))]; const placeStatus = []; for (const p of places) placeStatus.push([p, (await fetch(`${s.B}/api/place/${p}?city=${L.citizens[0].city}`)).status]);
+      const wh = await fetch(`${s.B}/api/whereabouts?city=${L.citizens[0].city}`);
+      check(`jobs: every job of the catalog (${jobs.length}, the new ones too) is accepted by ?job=, works in a building of a known type that opens (${places.length} types) or in the street, and whereabouts answers`,
+        jobs.length > 0 && jobStatus.every(([, st]) => st === 200) && jobs.every(j => j.place) && placeStatus.every(([, st]) => st === 200) && wh.status === 200,
+        JSON.stringify({ bad: jobStatus.filter(([, st]) => st !== 200), noPlace: jobs.filter(j => !j.place).map(j => j.id), places: placeStatus.filter(([, st]) => st !== 200), wh: wh.status }));
       await stop(s.ch);
     } finally { try { fs.rmSync(PD, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* windows handle */ } }
   }
@@ -1908,8 +2193,9 @@ try {
   check('jobs: ?job= filters by job id (catalog, unemployed, student, official) and anything else is 400', jPick && jF.citizens.length > 0 && jF.citizens.every(a => a.job.id === jPick.id) && Number.isInteger(jU.total) && jBad.every(s => s === 400),
     JSON.stringify({ job: jPick?.id, n: jF?.citizens?.length, unemployed: jU.total, bad: jBad }));
   const jSum = Object.values(jb.total || {}).reduce((n, v) => n + v, 0), jCities = Object.values(jb.byCity || {}).reduce((n, o) => n + Object.values(o).reduce((m, v) => m + v, 0), 0);
-  check('jobs: GET /api/jobs lists the catalog (59 jobs, 20 new) and counts per city and in total, everyone once, a few looking for work',
-    (jb.jobs || []).length === 59 && jb.jobs.filter(j => j.isNew).length === 20 && jb.jobs.every(j => j.id && j.title && Array.isArray(j.fields) && ['day', 'night', 'mixed'].includes(j.shift))
+  // (#2001: 78 jobs, 39 new: the 20 of 16 Nov and the 19 of profesi-50)
+  check('jobs: GET /api/jobs lists the catalog (78 jobs, 39 new) and counts per city and in total, everyone once, a few looking for work',
+    (jb.jobs || []).length === 78 && jb.jobs.filter(j => j.isNew).length === 39 && jb.jobs.every(j => j.id && j.title && Array.isArray(j.fields) && ['day', 'night', 'mixed'].includes(j.shift))
     && jSum === jAll.total && jCities === jSum && Number.isInteger(jb.unemployed) && jb.unemployedShare >= 0 && jb.unemployedShare < 0.1 && Number.isInteger(jb.hired) && Number.isInteger(jb.lost),
     JSON.stringify({ jobs: jb.jobs?.length, isNew: jb.jobs?.filter(j => j.isNew).length, sum: jSum, cities: jCities, citizens: jAll.total, unemployed: jb.unemployed, share: jb.unemployedShare }));
   check('jobs: /api/jobs says whether the jobs are given out (ready) and on which republic day (assignedDay)', jb.ready === true && Number.isInteger(jb.assignedDay) && jb.assignedDay >= 1 && jb.assignedDay <= occSt.day,

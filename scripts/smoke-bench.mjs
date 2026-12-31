@@ -145,6 +145,162 @@ check('without a question file the bench says so and does nothing', bench.benchV
   brains._resetLocal();
 }
 
+// --- the trade exam (pelajaran-profesi stage 1): src/trades.ts is loaded lazily (missing or unfinished: it waits); 10
+// tasks a trade; each trade's first exam at once (before its lessons: tradeBenchReady), then every 7 days in the quiet
+// hours; one pace shared with the practice exam (2 a minute, 2 out, in all); ledger trade_bench with the clean cases
+// apart; ids and outcomes only in the state, so a restart in the middle goes on; never a task in the state or the dataset
+{
+  const TRADES = ['president', 'military', 'police', 'designer'];
+  const ttasks = TRADES.flatMap(tr => Array.from({ length: 10 }, (_, i) => ({ id: `${tr.slice(0, 3)}${i}`, trade: tr, q: `Fixed ${tr} exam task ${i}: mkx-trade-q-${tr}-${i} answer exactly.`,
+    clean: (tr === 'military' || tr === 'police') && i < 4, ...(tr === 'military' && i === 9 ? { check: { v: 1, mode: 'fix', fn: 'guard', tests: [{ a: ['GET /'], w: true }, { a: ["' OR 1=1"], w: false }] } } : {}), key: `mkx-trade-key-${tr}-${i}` })));
+  const graded = [];
+  const fake = { tradeBenchTasks: () => ttasks, gradeTrade: (t, text, check) => { graded.push(t.id); if (t.check) return check ? { ok: check.runs?.[0]?.pass === t.check.tests.length } : { ok: false, untested: true }; return { ok: text === `RIGHT ${t.id}` }; } };
+  const TS = { day: 20, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] } }; // 01:00 republic time
+  const tledger = []; let tpaid = 0;
+  const tctx = { S: TS, cfg: { dayMs: DAY }, llm: { enabled: true, askDetailed: async () => { tpaid++; return { text: 'x', cost: 0.01 }; } }, record: (kind, by, data) => tledger.push({ kind, by, data }) };
+  const V11 = { version: 11, practice: 1 };
+  brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  bench._setTradesModule(null);
+  await bench.tradeBenchTick(tctx);
+  check('trade exam: while src/trades.ts is missing or unfinished it waits and breaks nothing (no job, no error)', bench.tradeBenchStatus(TS).status === 'waiting for the trades module' && brains.localStatus().queued === 0 && !TS.tradeBench.run && TRADES.every(id => !bench.tradeBenchReady(TS, id)),
+    JSON.stringify(bench.tradeBenchStatus(TS)));
+  bench._setTradesModule(fake);
+  // the stand-in runner: right on every task, except the police's clean cases (it accuses: the clean count shows it);
+  // the military patch task comes with its tests and passes them; practice exam tasks get a wrong answer
+  const handed = []; let shift = 0; const realNow = Date.now; Date.now = () => realNow() + shift;
+  const answerAll = () => { for (const j of brains.workerPull(16, 'qwen3:8b', V11)) {
+    const id = j.id.split(':').pop(); handed.push({ at: Date.now(), kind: j.id.split(':')[0], id, check: !!j.check });
+    if (j.id.startsWith('tbench:')) { const t = ttasks.find(x => x.id === id); const right = !(t.trade === 'police' && t.clean); brains.workerAnswer(j.id, right ? `RIGHT ${id}` : `WRONG ${id}`, 'qwen3:8b', t.check ? { v: 1, ok: true, runs: [{ pass: t.check.tests.length, total: t.check.tests.length, results: [] }], codes: [] } : undefined); }
+    else brains.workerAnswer(j.id, '{"answer": -1}', 'qwen3:8b');
+  } };
+  let restarted = null, rounds3 = 0, firstDone = null;
+  try {
+    // the practice exam runs at the same time on this state (its own baseline): both share one pace
+    while (rounds3++ < 800 && (TRADES.some(id => !bench.tradeBenchReady(TS, id)) || TS.practiceBench?.run || TS.practiceBench?.lastDay == null)) {
+      await bench.practiceBenchTick(tctx); await bench.tradeBenchTick(tctx);
+      // a restart in the middle of a trade's exam, with a task out at the runner: the state as saved and loaded, the local
+      // queue empty (the task handed out is lost with the old process)
+      if (!restarted && TS.tradeBench.run && Object.keys(TS.tradeBench.run.out).length >= 3 && TS.tradeBench.run.open.length) {
+        const before = { trade: TS.tradeBench.run.trade, day: TS.tradeBench.run.day, out: Object.keys(TS.tradeBench.run.out).length, open: [...TS.tradeBench.run.open] };
+        const saved = JSON.parse(JSON.stringify(TS)); for (const k of Object.keys(TS)) delete TS[k]; Object.assign(TS, saved);
+        brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11); restarted = { ...before, at: Date.now() };
+        await bench.practiceBenchTick(tctx); await bench.tradeBenchTick(tctx); // after the restart: the open one is asked again
+      }
+      answerAll();
+      await bench.practiceBenchTick(tctx); await bench.tradeBenchTick(tctx);
+      if (firstDone == null) { const ready = TRADES.filter(id => bench.tradeBenchReady(TS, id)); if (ready.length) firstDone = { ready, others: TRADES.filter(id => !ready.includes(id)) }; }
+      shift += 15000; brains.workerPull(0, 'qwen3:8b', V11);
+    }
+  } finally { Date.now = realNow; }
+  const e = id => TS.practice?.tr?.by?.[id]?.bench?.[0]; // where the trades' view reads it (trades.ts TR)
+  const res = Object.fromEntries(TRADES.map(id => [id, TS.practice?.tr?.by?.[id]?.bench || []]));
+  check('trade exam: each trade\'s first exam runs at once (01:00, before the quiet hours), one trade at a time, 10 tasks each; until it is done that trade\'s lessons wait (tradeBenchReady)',
+    TRADES.every(id => e(id)?.n === 10 && e(id).baseline === true && e(id).day === 20) && firstDone && firstDone.ready.length === 1 && firstDone.others.length === 3, JSON.stringify({ firstDone, res: Object.fromEntries(TRADES.map(id => [id, e(id)])) }));
+  check('trade exam: judged by gradeTrade with the clean cases apart (police accused every clean case: clean 0/4, all 6 others right; military 10/10 with its patch tested by the runner); ledger trade_bench with ok, n and clean',
+    e('police')?.ok === 6 && e('police').clean.ok === 0 && e('police').clean.n === 4 && e('military')?.ok === 10 && e('military').clean.n === 4 && e('president')?.ok === 10 && e('designer')?.clean.n === 0
+      && TRADES.every(id => tledger.some(l => l.kind === 'trade_bench' && l.data.trade === id && l.data.n === 10 && typeof l.data.ok === 'number' && l.data.clean && l.data.baseline === true))
+      && handed.filter(h => h.kind === 'tbench' && h.id === 'mil9').every(h => h.check) && handed.filter(h => h.kind === 'tbench' && h.id !== 'mil9').every(h => !h.check), JSON.stringify({ police: e('police'), military: e('military'), ledger: tledger.filter(l => l.kind === 'trade_bench').map(l => l.data) }));
+  const perMin = handed.map(h => handed.filter(x => x.at > h.at - 60000 && x.at <= h.at).length);
+  check('trade exam: one pace with the practice exam, at most 2 handed out in any minute in all (both exams ran together here)',
+    handed.some(h => h.kind === 'pbench') && handed.some(h => h.kind === 'tbench') && Math.max(...perMin) <= 2 && tpaid === 0, JSON.stringify({ n: handed.length, max: Math.max(...perMin), pbench: handed.filter(h => h.kind === 'pbench').length, tbench: handed.filter(h => h.kind === 'tbench').length }));
+  const after = restarted && res[restarted.trade]?.[0];
+  check('trade exam: a restart in the middle (the state saved and loaded, the local queue empty) goes on where it was: the same day, every task once in the result, the open ones asked again',
+    restarted && after && after.day === restarted.day && after.n === 10 && restarted.out >= 3 && handed.some(h => h.kind === 'tbench' && h.id === restarted.open[0] && h.at >= restarted.at)
+      && tledger.filter(l => l.kind === 'trade_bench' && l.data.trade === restarted.trade).length === 1,
+    JSON.stringify({ restarted, after }));
+  const tjson = JSON.stringify(TS);
+  check('trade exam: no task, key or answer in the state (ids and outcomes only); the status in numbers',
+    !tjson.includes('mkx-trade-q') && !tjson.includes('mkx-trade-key') && !tjson.includes('RIGHT ') && JSON.stringify(bench.tradeBenchStatus(TS)).length < 300 && !JSON.stringify(bench.tradeBenchStatus(TS)).includes('mkx'),
+    JSON.stringify(bench.tradeBenchStatus(TS)));
+  // a week later: in the quiet hours only, not a baseline
+  TS.day = 27; TS.foundedAt = Date.now() - 1 * 3600000; await bench.tradeBenchTick(tctx);
+  const wait1 = bench.tradeBenchStatus(TS).status;
+  TS.foundedAt = Date.now() - 4 * 3600000; await bench.tradeBenchTick(tctx);
+  check('trade exam: then every 7 days, in the quiet hours (day 27 at 01:00 waits; at 04:00 a trade starts again, not a baseline)',
+    wait1 === 'waiting for next week' && TS.tradeBench.run && TS.tradeBench.run.baseline === false && TS.tradeBench.run.day === 27, JSON.stringify({ wait1, run: TS.tradeBench.run }));
+  // the training export: the trade exam's questions are refused (db/trade-bench.jsonl, here a stand-in file)
+  const TF = path.join(DIR, 'trade-bench.jsonl'); fs.writeFileSync(TF, ttasks.map(t => JSON.stringify({ id: t.id, trade: t.trade, q: t.q })).join('\n') + '\n');
+  process.env.TRADE_BENCH_FILE = TF; brains._resetPracticeBenchQuestions();
+  const kept = []; const dctx = { S: { day: 1 }, cfg: {}, trainExample: x => { kept.push(x); return kept.length; } };
+  const s1 = brains.saveExample(dctx, { question: `You are X.\n${ttasks[12].q}`, teacher: 'RIGHT', purpose: 'practice:military', domain: 'practice_military', verified: 'tests', score: 1 });
+  const s2 = brains.saveExample(dctx, { question: 'You are X.\nA different lesson of the military trade, never in the exam.', teacher: 'RIGHT', purpose: 'practice:military', domain: 'practice_military', verified: 'tests', score: 1 });
+  const s3 = brains.saveExample(dctx, { question: 'You are X.\nanother', teacher: 'RIGHT', purpose: 'tbench', domain: 'practice_police', verified: 'tests', score: 1 });
+  check('trade exam: its questions never reach the training set (by their words, and by the purpose); a trade lesson that passed its tests does (practice_<trade>)', s1 === false && s2 === true && s3 === false && kept.length === 1 && kept[0].domain === 'practice_military', JSON.stringify({ s1, s2, s3 }));
+  delete process.env.TRADE_BENCH_FILE; brains._resetPracticeBenchQuestions();
+  process.env.TRADES = 'off'; const TO = { day: 30, foundedAt: Date.now(), citizens: [] }; await bench.tradeBenchTick({ ...tctx, S: TO });
+  check('TRADES=off: no trade exam, and lessons need not wait for one', bench.tradeBenchStatus(TO).status === 'trades are off' && !TO.tradeBench.run && bench.tradeBenchReady(TO, 'police'));
+  delete process.env.TRADES;
+  // the real src/trades.ts (the People box): its 40 exam tasks all pass the checks here (10 a trade, at least 4 clean for
+  // the military and the police) and the first trade's exam starts
+  bench._setTradesModule(undefined); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  let real = null; try { real = await import('../src/trades.ts'); } catch { real = null; }
+  if (real?.tradeBenchTasks) {
+    const all = real.tradeBenchTasks(); const RS = { day: 40, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] } };
+    await bench.tradeBenchTick({ ...tctx, S: RS });
+    const st = bench.tradeBenchStatus(RS);
+    const per = id => all.filter(t => t.trade === id); const cleanN = id => per(id).filter(t => t.clean).length;
+    const ids = [...new Set(all.map(t => t.trade))];
+    // (profesi-50: 10 tasks for the first four, 6 for every other trade; only the 54 ids; whatever the People box has so far)
+    check(`trade exam with the real src/trades.ts: all ${all.length} tasks of its ${ids.length} trades accepted (10 for president, military, police, designer, 6 for the others, only the 54 ids; at least 4 clean for military and police), the first trade's exam starts`,
+      st.tasks === all.length && ids.every(id => bench.TRADE_IDS.includes(id)) && ids.every(id => per(id).length === (TRADES.includes(id) ? 10 : 6))
+        && cleanN('military') >= 4 && cleanN('police') >= 4 && RS.tradeBench.run && RS.tradeBench.run.baseline === true,
+      JSON.stringify({ st: { ...st, last: undefined }, trades: ids.length, counts: Object.fromEntries(ids.map(id => [id, per(id).length])), clean: { military: cleanN('military'), police: cleanN('police') } }));
+  } else console.log('  .. (src/trades.ts not loadable here: the check with the real module is skipped)');
+  bench._setTradesModule(undefined); brains._resetLocal();
+}
+
+// --- profesi-50: 54 trades (the ids and groups of the design), 10 tasks for the first four and 6 for the rest; about 8
+// trades started a republic day in turn, each about once a week; the same shared pace; one ledger line per trade; the
+// day's count survives a restart
+{
+  check('profesi-50: the 54 trade ids in 8 groups (core 4, digital 9, health 4, law 5, money 7, knowledge 8, creative 6, build 11), each once',
+    bench.TRADE_IDS.length === 54 && new Set(bench.TRADE_IDS).size === 54 && Object.entries({ core: 4, digital: 9, health: 4, law: 5, money: 7, knowledge: 8, creative: 6, build: 11 }).every(([g, n]) => bench.TRADE_GROUPS[g]?.length === n)
+      && ['crypto_auditor', 'air_traffic_controller', 'animator', 'street_musician', 'tax_officer'].every(id => bench.TRADE_IDS.includes(id)), JSON.stringify(Object.fromEntries(Object.entries(bench.TRADE_GROUPS).map(([g, l]) => [g, l.length]))));
+  const core = ['president', 'military', 'police', 'designer'];
+  const tasks = bench.TRADE_IDS.flatMap(tr => Array.from({ length: core.includes(tr) ? 10 : 6 }, (_, i) => ({ id: `${tr.replace(/_/g, '').slice(0, 14)}${i}`, trade: tr, q: `Fixed ${tr} exam task ${i}: mkx-q54-${tr}-${i} answer exactly.`, clean: i % 2 === 0, format: 'json' })))
+    .concat([{ id: 'stranger0', trade: 'astronaut', q: 'A task of a trade that is not one of the 54, never asked.', format: 'json' }]);
+  const fake = { tradeBenchTasks: () => tasks, gradeTrade: (t, text) => ({ ok: text === `RIGHT ${t.id}` }), TRADE_TITLE: { crypto_auditor: 'Crypto auditor' } };
+  bench._setTradesModule(fake);
+  const S5 = { day: 100, foundedAt: Date.now() - 1 * 3600000, citizens: [], seats: {}, academy: { rooms: [] }, elections: { list: [] } };
+  const led = []; const c5 = { S: S5, cfg: { dayMs: DAY }, llm: { enabled: false }, record: (kind, by, data) => led.push({ kind, by, data }) };
+  const V11 = { version: 11, practice: 1 };
+  brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11);
+  let shift = 0; const realNow = Date.now; Date.now = () => realNow() + shift;
+  const startedByDay = {}, handed = []; let restartAt = null, stranger = false;
+  try {
+    for (let day = 100; day < 108; day++) {
+      S5.day = day; S5.foundedAt = Date.now() - 1 * 3600000; // 01:00 each day: first exams start at any hour
+      for (let i = 0; i < 260; i++) {
+        await bench.tradeBenchTick(c5);
+        for (const j of brains.workerPull(16, 'qwen3:8b', V11)) { const id = j.id.split(':').pop(); if (id === 'stranger0') stranger = true; handed.push({ at: Date.now(), id }); brains.workerAnswer(j.id, `RIGHT ${id}`, 'qwen3:8b'); }
+        await bench.tradeBenchTick(c5);
+        // a restart on the second day with some trades already started: the state saved and loaded, the queue empty
+        if (day === 101 && !restartAt && S5.tradeBench.today.started >= 3) { const saved = JSON.parse(JSON.stringify(S5)); for (const k of Object.keys(S5)) delete S5[k]; Object.assign(S5, saved); brains._resetLocal(); brains.workerPull(0, 'qwen3:8b', V11); restartAt = { day, started: S5.tradeBench.today.started }; }
+        shift += 15000; brains.workerPull(0, 'qwen3:8b', V11);
+        if (S5.tradeBench.status === 'done for today') break;
+      }
+      startedByDay[day] = S5.tradeBench.today.started;
+    }
+  } finally { Date.now = realNow; }
+  const examined = Object.keys(S5.tradeBench.last);
+  const lines = led.filter(l => l.kind === 'trade_bench');
+  check('profesi-50: about 8 trades started a day in turn (never more), in the fixed order; after 7 days all 54 had their first exam, each once',
+    Object.values(startedByDay).every(n => n <= 8) && startedByDay[100] === 8 && examined.length === 54 && lines.length === 54 && new Set(lines.map(l => l.data.trade)).size === 54
+      && lines.slice(0, 8).map(l => l.data.trade).join() === bench.TRADE_IDS.slice(0, 8).join() && lines.every(l => l.data.baseline === true), JSON.stringify({ startedByDay, examined: examined.length, lines: lines.length }));
+  check('profesi-50: one ledger line per finished trade with ok, n and the clean cases (10 tasks for the first four, 6 for the others); only the 54 ids (a stray trade\'s task is never asked)',
+    lines.every(l => l.data.n === (core.includes(l.data.trade) ? 10 : 6) && l.data.ok === l.data.n && l.data.clean.n === (core.includes(l.data.trade) ? 5 : 3)) && !stranger, JSON.stringify(lines.slice(0, 2).map(l => l.data)));
+  const perMin = handed.map(h => handed.filter(x => x.at > h.at - 60000 && x.at <= h.at).length);
+  check('profesi-50: at most 2 tasks handed out in any minute; a restart on a day keeps its count (no ninth trade that day)', Math.max(...perMin) <= 2 && restartAt && startedByDay[101] <= 8,
+    JSON.stringify({ max: Math.max(...perMin), restartAt, day101: startedByDay[101] }));
+  // a week after a trade's first exam it is due again, in the quiet hours, oldest first
+  S5.day = 107 + 1; S5.foundedAt = Date.now() - 4 * 3600000; S5.tradeBench.run = null; await bench.tradeBenchTick(c5);
+  check('profesi-50: then each trade again about once a week: day 108 (quiet hours) starts the oldest (president, examined day 100), not a first exam',
+    S5.tradeBench.run?.trade === 'president' && S5.tradeBench.run.baseline === false, JSON.stringify(S5.tradeBench.run));
+  check('profesi-50: a trade\'s title is the trades module\'s own, else its id in words', bench.tradeTitle('crypto_auditor') === 'Crypto auditor' && bench.tradeTitle('air_traffic_controller') === 'Air Traffic Controller' && bench.tradeTitle('gpu_mechanic') === 'GPU Mechanic');
+  check('profesi-50: the status in numbers only (trades 54, per day 8, started today, examined), never a task', (st => st.trades === 54 && st.perDay === 8 && st.examined === 54 && !JSON.stringify(st).includes('mkx'))(bench.tradeBenchStatus(S5)), JSON.stringify(bench.tradeBenchStatus(S5)).slice(0, 300));
+  bench._setTradesModule(undefined); brains._resetLocal();
+}
+
 fs.rmSync(DIR, { recursive: true, force: true });
 console.log(`\nsmoke:bench: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
